@@ -9,6 +9,7 @@ All notable changes to Forge are documented here. The format follows
 ### Added
 
 - Forge Anywhere "Make owner": the owner device can hand ownership of the account to another of your devices (phone, desktop or CLI host) instead of it always being the oldest device. `forge anywhere devices --make-owner <id>`, `m` on a device in the `/anywhere` TUI menu, and a crown action on the app's Devices page, each behind a confirmation and offered only on the owner device and only when the service advertises `owner_transfer`, so nothing changes against the currently deployed service. See docs/rfcs/anywhere-wire-v2-and-device-revoke.md.
+- One merge queue across daemons (docs/rfcs/shared-merge-queue.md). Daemons that watch PRs of the same GitHub repository take turns landing through a lease held in a ref of that repository (`refs/forge/merge-queue/<base>`, created and moved through the git refs API, which is atomic): only the lease holder updates, verifies and lands, the others hold their queue heads and say who is landing (`landing on ssu-dev: PR #123`). The holder renews every minute; a lease stale for ten minutes is taken over, so a dead daemon never blocks the queue. If GitHub refuses the lease the daemon lands on its own with a warning, as before. `[pr_watch] shared_queue = false` turns it off. The holder shows on `/queue`, `forge board`, `forge prs queue` and the Merge queue page on desktop and phone.
 
 ### Changed
 
