@@ -525,6 +525,17 @@ CREATE TABLE IF NOT EXISTS anywhere_sync_cursor (
 );
 -- Seeded by `seed_singleton_rows` (see above).
 
+-- Account-first catch-up for a device that joins far behind the feed. No row means the worker has
+-- not yet looked at the feed; the row is written lazily so opening the store stays write-free.
+-- This is an additive base-schema table, not a migration: `user_version` is unchanged, so the
+-- previous release still opens the database and simply ignores it.
+CREATE TABLE IF NOT EXISTS anywhere_sync_account_pass (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    state     TEXT NOT NULL CHECK (state IN ('catching_up', 'complete')),
+    cursor    INTEGER NOT NULL,
+    checked   INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS anywhere_sync_remote (
     cursor           INTEGER PRIMARY KEY,
     sender_device_id BLOB NOT NULL CHECK (length(sender_device_id) = 16),

@@ -18,7 +18,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     client, decode_base64_array, decode_hex_array, ensure_access_token, now_ms,
-    refresh_account_epoch, send_json, LocalState, StateStore,
+    refresh_account_epoch, LocalState, StateStore,
 };
 
 const SYNC_INTERVAL: Duration = Duration::from_secs(10);
@@ -31,6 +31,17 @@ const BATCH_SIZE: usize = 10;
 const DRAIN_BUDGET: Duration = Duration::from_secs(20);
 /// Parallel object GETs per feed page. Staging still happens in feed order.
 const DOWNLOAD_CONCURRENCY: usize = 8;
+/// Share of [`DRAIN_BUDGET`] the account-first pass gets while it runs; history gets the rest, so
+/// neither side starves the other.
+const ACCOUNT_PASS_BUDGET: Duration = Duration::from_secs(10);
+/// Feed entries per history page.
+const HISTORY_PAGE: usize = 100;
+
+mod account_pass;
+mod fetch;
+#[cfg(test)]
+use fetch::object_permanently_missing;
+use fetch::{fetch_feed, fetch_object};
 
 #[derive(Serialize)]
 struct StartUploadRequest<'a> {
@@ -81,7 +92,9 @@ struct Change {
     content_hash: String,
     ciphertext_bytes: u64,
     ciphertext_sha256: String,
-    download_url: String,
+    /// Absent for a feed entry whose object the service already deleted.
+    #[serde(default)]
+    download_url: Option<String>,
 }
 
 struct SyncIdentity {
@@ -202,9 +215,31 @@ async fn upload_batch() -> Result<()> {
         Ok(())
     }
     .await;
+    // Keys, skills, settings and MCP servers are a few thousand entries buried in a feed of
+    // hundreds of thousands of history rows, so a device joining late walks the feed's metadata
+    // for them first. A failure here must not stop history from progressing.
+    let account_config = config.anywhere.account_sync.clone();
+    let account_result = if account_config.any_enabled() {
+        account_pass::run(
+            &store,
+            &state_store,
+            &http,
+            &service_url,
+            &access_token,
+            ACCOUNT_PASS_BUDGET,
+        )
+        .await
+    } else {
+        Ok(())
+    };
+    let history_budget = if store.account_pass()?.catching_up() {
+        DRAIN_BUDGET - ACCOUNT_PASS_BUDGET
+    } else {
+        DRAIN_BUDGET
+    };
     let started = std::time::Instant::now();
     while download_changes(&store, &state_store, &http, &service_url, &access_token).await? {
-        if started.elapsed() >= DRAIN_BUDGET {
+        if started.elapsed() >= history_budget {
             break;
         }
     }
@@ -231,6 +266,9 @@ async fn upload_batch() -> Result<()> {
     let account_sync_config = config.anywhere.account_sync.clone();
     if !account_sync_config.any_enabled() {
         forge_config::account_sync::clear_sync_badge();
+    } else if !store.account_pass()?.decided {
+        // Never reconcile before knowing whether this device is missing account records.
+        super::account_sync::record_cycle(account_result.as_ref().err().map(|e| format!("{e:#}")));
     } else {
         match super::account_sync::run_cycle(&store, &state, &account_sync_config).await {
             Ok(()) => {
@@ -259,7 +297,7 @@ async fn upload_batch() -> Result<()> {
     // payloads forever. Keep this bounded so a long-lived daemon amortizes old cleanup without a
     // latency or write-lock spike; conflicts and each local record's newest revision are retained.
     store.prune_terminal_sync_rows(1_000)?;
-    upload_result
+    upload_result.and(account_result)
 }
 
 /// Reads and stages one feed page. Returns whether the page held any changes, so the caller can
@@ -273,24 +311,31 @@ async fn download_changes(
 ) -> Result<bool> {
     use futures::StreamExt as _;
     let cursor = store.sync_download_cursor()?;
-    let feed: ChangeFeed = send_json(
-        http.get(format!(
-            "{service_url}/v1/sync/changes?cursor={cursor}&limit=100"
-        ))
-        .bearer_auth(access_token),
-    )
-    .await
-    .context("load encrypted sync changes")?;
+    let feed = fetch_feed(http, service_url, access_token, cursor, HISTORY_PAGE).await?;
     let had_changes = !feed.changes.is_empty();
+    let at_head = feed.changes.len() < HISTORY_PAGE;
     let mut missing = 0usize;
+    // The account-first pass may have staged some of these already; the apply step is idempotent
+    // either way, so only the download is saved.
+    let cursors: Vec<i64> = feed.changes.iter().map(|change| change.cursor).collect();
+    let staged: std::collections::HashSet<i64> =
+        store.staged_remote_cursors(&cursors)?.into_iter().collect();
     let mut fetched = futures::stream::iter(feed.changes)
-        .map(|change| async move {
-            let object = fetch_object(http, &change).await;
-            (change, object)
+        .map(|change| {
+            let have = staged.contains(&change.cursor);
+            async move {
+                let object = if have {
+                    Ok(Some(Vec::new()))
+                } else {
+                    fetch_object(http, &change).await
+                };
+                (change, object, have)
+            }
         })
         .buffered(DOWNLOAD_CONCURRENCY);
-    while let Some((change, object)) = fetched.next().await {
+    while let Some((change, object, have)) = fetched.next().await {
         match object? {
+            Some(_) if have => {}
             Some(bytes) => stage_change(store, state_store, change, &bytes)?,
             None => missing += 1,
         }
@@ -302,47 +347,10 @@ async fn download_changes(
         );
     }
     store.advance_sync_download_cursor(feed.next_cursor)?;
+    if at_head && !store.account_pass()?.complete {
+        store.complete_account_pass(feed.next_cursor)?;
+    }
     Ok(had_changes)
-}
-
-/// A presigned GET that answers 404/410 names an object storage no longer holds, so no retry can
-/// ever fetch it. Failing the pass on it pinned the feed cursor there for good: a device that
-/// joined later (cursor 0) replayed into an early change whose object was gone and never got past
-/// it, and the failure backoff starved its own uploads to ten entries per five minutes. Other
-/// statuses (an expired signature, a 5xx) stay errors because a later poll can succeed.
-fn object_permanently_missing(status: reqwest::StatusCode) -> bool {
-    status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE
-}
-
-/// The change's encrypted object, or `None` when storage no longer holds it.
-async fn fetch_object(http: &reqwest::Client, change: &Change) -> Result<Option<Vec<u8>>> {
-    if change.ciphertext_bytes > MAX_SYNC_UPLOAD_ENVELOPE_BYTES {
-        bail!(
-            "encrypted sync download exceeds {} MiB",
-            MAX_SYNC_UPLOAD_ENVELOPE_BYTES / (1024 * 1024)
-        );
-    }
-    let response = http
-        .get(&change.download_url)
-        .send()
-        .await
-        .context("download encrypted sync object")?;
-    if object_permanently_missing(response.status()) {
-        tracing::warn!(
-            cursor = change.cursor,
-            record_kind = %change.record_kind,
-            revision = change.revision,
-            "Anywhere sync object is missing from storage; skipping this change"
-        );
-        return Ok(None);
-    }
-    let bytes = response
-        .error_for_status()
-        .context("R2 rejected encrypted sync download")?
-        .bytes()
-        .await
-        .context("read encrypted sync object")?;
-    Ok(Some(bytes.to_vec()))
 }
 
 fn stage_change(
@@ -351,6 +359,16 @@ fn stage_change(
     change: Change,
     bytes: &[u8],
 ) -> Result<()> {
+    store.stage_remote_sync_record(&verified_record(state_store, change, bytes)?)?;
+    Ok(())
+}
+
+/// Verify, decrypt and authenticate one downloaded change against its feed metadata.
+fn verified_record(
+    state_store: &StateStore,
+    change: Change,
+    bytes: &[u8],
+) -> Result<RemoteSyncRecord> {
     if bytes.len() as u64 != change.ciphertext_bytes {
         bail!("encrypted sync download length does not match change metadata");
     }
@@ -421,7 +439,7 @@ fn stage_change(
     if record.operation == SyncOperation::Tombstone && !record.payload.is_empty() {
         bail!("decrypted sync tombstone contains an unexpected payload");
     }
-    store.stage_remote_sync_record(&RemoteSyncRecord {
+    Ok(RemoteSyncRecord {
         cursor: change.cursor,
         sender_device_id,
         record_kind: change.record_kind,
@@ -432,8 +450,7 @@ fn stage_change(
         base_hash: record.base_hash,
         content_hash: record.content_hash,
         payload: record.payload,
-    })?;
-    Ok(())
+    })
 }
 
 async fn upload_entry(
@@ -927,7 +944,7 @@ mod tests {
             content_hash: URL_SAFE_NO_PAD.encode(entry.content_hash.clone()),
             ciphertext_bytes: prepared.envelope.len() as u64,
             ciphertext_sha256: URL_SAFE_NO_PAD.encode(prepared.ciphertext_sha256),
-            download_url: String::new(),
+            download_url: None,
         };
         stage_change(&b, &state_store, change, &prepared.envelope).expect("stage");
         b.apply_staged_portable_records([0x99; 16], 10)
