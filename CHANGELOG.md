@@ -10,6 +10,7 @@ All notable changes to Forge are documented here. The format follows
 
 - Forge Anywhere "Make owner": the owner device can hand ownership of the account to another of your devices (phone, desktop or CLI host) instead of it always being the oldest device. `forge anywhere devices --make-owner <id>`, `m` on a device in the `/anywhere` TUI menu, and a crown action on the app's Devices page, each behind a confirmation and offered only on the owner device and only when the service advertises `owner_transfer`, so nothing changes against the currently deployed service. See docs/rfcs/anywhere-wire-v2-and-device-revoke.md.
 - One merge queue across daemons (docs/rfcs/shared-merge-queue.md). Daemons that watch PRs of the same GitHub repository take turns landing through a lease held in a ref of that repository (`refs/forge/merge-queue/<base>`, created and moved through the git refs API, which is atomic): only the lease holder updates, verifies and lands, the others hold their queue heads and say who is landing (`landing on ssu-dev: PR #123`). The holder renews every minute; a lease stale for ten minutes is taken over, so a dead daemon never blocks the queue. If GitHub refuses the lease the daemon lands on its own with a warning, as before. `[pr_watch] shared_queue = false` turns it off. The holder shows on `/queue`, `forge board`, `forge prs queue` and the Merge queue page on desktop and phone.
+- The expert on call can answer `ask_user` questions while you are away. `[harness.expert] answer_questions = "unattended"` (default `"off"`; needs an expert model) lets it answer a question that nobody has answered for `answer_after_secs` (default 300) in a session with no client attached, instead of the run blocking until you return. Your answer always wins, and one that arrives first means the expert is never asked. Never for permission prompts, for a question the model marks `requires_human` (a new `ask_user` field), a secret, or one about credentials, money or destructive actions. The transcript says `Answered by expert (<model>): <answer> - <reason>`, a push tells you, and the turn record lists the `question` trigger. See docs/features/advisor.md.
 
 ### Changed
 
@@ -18,11 +19,11 @@ All notable changes to Forge are documented here. The format follows
 ### Security
 
 - Forge Anywhere device revoke: any of your devices can revoke another, and only the owner device (the account's oldest active device) can revoke the owner, so a compromised secondary device cannot lock the owner out. The owner is tagged in `forge anywhere devices`, the `/anywhere` TUI menu (where `x` now revokes a device behind a confirmation) and the app's Devices page, which hides revoke where the service would refuse. Enforced by the service once its next release is deployed.
+
 ### Fixed
 
 - Esc in the local terminal app now leaves the same "Interrupted by you" note the daemon does, so a stopped turn is not mistaken for a crash by `/turns`, `forge turns` and the resume path.
 - `pr-watch.json` and `drains.json` follow `FORGE_DB` (`<FORGE_DB>.daemon/`), so isolated runs no longer read or write the real data directory's PR Watch state.
-- The expert on call can answer `ask_user` questions while you are away. `[harness.expert] answer_questions = "unattended"` (default `"off"`; needs an expert model) lets it answer a question that nobody has answered for `answer_after_secs` (default 300) in a session with no client attached, instead of the run blocking until you return. Your answer always wins, and one that arrives first means the expert is never asked. Never for permission prompts, for a question the model marks `requires_human` (a new `ask_user` field), a secret, or one about credentials, money or destructive actions. The transcript says `Answered by expert (<model>): <answer> - <reason>`, a push tells you, and the turn record lists the `question` trigger. See docs/features/advisor.md.
 
 ## [2.29.0] - 2026-11-13
 
