@@ -135,7 +135,28 @@ fn parse_value(v: &Value) -> Vec<Row> {
 /// How many rated rows nearest in intelligence inform one coding estimate.
 const CODING_NEIGHBOURS: usize = 15;
 
-/// Estimate a coding index AA has not published from the rows that carry both indices.
+/// Coding index as a function of the intelligence index, for a feed in which NO row carries a
+/// coding index (AA stopped publishing it; the free list returns it always null).
+///
+/// `A * (1 - exp(-(x / B)^D))`, fitted by least squares to the 258 rows of the 2026-10-27 published
+/// mirror (the last feed with a real coding index) as `(intelligence, coding)` pairs. Leave-one-out
+/// mean absolute error on those rows is 4.38 (2.04 for intelligence >= 30); the median-ratio
+/// estimator below scores 4.63 (2.25) and `coding = intelligence` 21.5 (31.8). The curve is
+/// strictly increasing with an asymptote of `A` (< 100), so distinct intelligence values never tie
+/// and no model reaches the ceiling. Above the fitted range (intelligence > 53.4) it is an
+/// extrapolation. Refit it only from a feed that has real coding indices again.
+const CODING_CURVE_A: f64 = 82.571_280_864_472_27;
+const CODING_CURVE_B: f64 = 23.450_370_185_830_376;
+const CODING_CURVE_D: f64 = 1.408_143_850_181_171_2;
+
+fn coding_curve(intel: f64) -> f64 {
+    let x = intel.max(0.0);
+    CODING_CURVE_A * (1.0 - (-(x / CODING_CURVE_B).powf(CODING_CURVE_D)).exp())
+}
+
+/// Estimate a coding index AA has not published from the rows that carry both indices; with no
+/// such row, from [`coding_curve`]. A partly rated feed (an old cache) keeps the neighbour-ratio
+/// estimate: it is local to the feed's own scale, which a global curve cannot be.
 ///
 /// The two indices sit on different scales (a frontier model reads ~50 intelligence, ~77 coding),
 /// so substituting the intelligence index ranked most of the feed about 20 points low on code-heavy
@@ -146,7 +167,7 @@ const CODING_NEIGHBOURS: usize = 15;
 /// index: above the measured range the ratio is an extrapolation, not evidence.
 fn estimate_coding(intel: f64, rated: &[(f64, f64)]) -> f64 {
     if rated.is_empty() {
-        return intel;
+        return coding_curve(intel);
     }
     let mut nearest: Vec<&(f64, f64)> = rated.iter().collect();
     nearest.sort_by(|a, b| (a.0 - intel).abs().total_cmp(&(b.0 - intel).abs()));
@@ -522,6 +543,48 @@ mod tests {
             opus.coding, 81.6,
             "capped at the best measured coding index"
         );
+    }
+
+    #[test]
+    fn coding_curve_is_strictly_increasing_and_below_100() {
+        let mut prev = coding_curve(0.0);
+        assert_eq!(prev, 0.0);
+        for i in 1..=1000 {
+            let y = coding_curve(i as f64 / 10.0);
+            assert!(y > prev, "tie or dip at intelligence {}", i as f64 / 10.0);
+            prev = y;
+        }
+        assert!(prev < CODING_CURVE_A);
+    }
+
+    #[test]
+    fn coding_curve_spot_values() {
+        for (x, want) in [(10.0, 21.5), (30.0, 62.5), (47.5, 77.0), (57.6, 80.2)] {
+            assert!(
+                (coding_curve(x) - want).abs() < 0.1,
+                "{x}: {}",
+                coding_curve(x)
+            );
+        }
+    }
+
+    #[test]
+    fn an_unrated_feed_gets_the_curve_with_no_ties() {
+        let rows: Vec<Row> = [57.6, 57.0, 53.4, 53.3, 31.7, 5.0]
+            .iter()
+            .map(|i| (format!("m{i}"), *i, None))
+            .collect();
+        let r = resolve_coding(&rows);
+        assert!(r.iter().all(|(_, _, _, est)| *est));
+        let mut codings: Vec<f64> = r.iter().map(|x| x.2).collect();
+        codings.sort_by(f64::total_cmp);
+        codings.dedup();
+        assert_eq!(
+            codings.len(),
+            rows.len(),
+            "distinct intelligence, distinct coding"
+        );
+        assert!(codings.iter().all(|c| *c < 100.0));
     }
 
     #[test]

@@ -98,9 +98,18 @@ fn a_feed_without_any_coding_index_is_not_partly_rated() {
 }
 
 #[test]
-fn with_no_coding_index_published_coding_equals_intelligence() {
+fn with_no_coding_index_published_coding_comes_from_the_curve() {
     let rows: Vec<Row> = vec![("GPT-6 Sol (max)".into(), 47.5, None)];
     let b = rows_to_scores(&rows);
     let s = b.score_for("codex-oauth::gpt-6-sol").unwrap();
-    assert_eq!((s.intelligence, s.coding), (47.5, 47.5));
+    assert_eq!(s.intelligence, 47.5);
+    assert!((s.coding - 77.0).abs() < 0.1, "{}", s.coding);
+}
+
+#[test]
+fn a_mixed_unrated_and_rated_feed_keeps_real_values_and_flags_estimates() {
+    let rows: Vec<Row> = vec![("A".into(), 50.0, Some(78.0)), ("B".into(), 40.0, None)];
+    let r = resolve_coding(&rows);
+    assert_eq!((r[0].2, r[0].3), (78.0, false));
+    assert!(r[1].3);
 }
