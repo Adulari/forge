@@ -21,9 +21,11 @@ choice, not a name-pattern guess.
 ## Decision
 
 Add an optional **benchmark score layer** sourced from the **Artificial Analysis Data API**
-(`https://artificialanalysis.ai/api/v2/data/llms/models`, `x-api-key`). Per model it exposes
-`artificial_analysis_intelligence_index` (composite of MMLU-Pro, GPQA, LiveCodeBench, SciCode,
-HLE, … — a widely-cited 0–100 index) and `artificial_analysis_coding_index`. It covers both
+(`https://artificialanalysis.ai/api/v2/language/models/free`, `x-api-key`, paged with `?page=N`;
+the earlier `/api/v2/data/llms/models` was retired on 2026-11-04 and returns 410). Per model it
+exposes `artificial_analysis_intelligence_index` (a composite, versioned index) and, until AA
+stopped publishing it, `artificial_analysis_coding_index` (now always null: coding is then
+estimated, and with no rated row at all equals the intelligence index). It covers both
 closed frontier and open models and is refreshed continuously.
 
 - **Sources, in precedence order** (`crates/forge-cli/src/benchmarks.rs`):

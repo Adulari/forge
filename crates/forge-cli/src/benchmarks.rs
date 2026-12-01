@@ -39,7 +39,13 @@ const PARTIAL_TTL_SECS: i64 = 24 * 3600;
 const MIRROR_TTL_SECS: i64 = 6 * 3600;
 /// A model the cache cannot score, or a failed attempt, is retried at most this often.
 const RETRY_SECS: i64 = 3600;
-const API_URL: &str = "https://artificialanalysis.ai/api/v2/data/llms/models";
+/// The free language-models list (`x-api-key`, any tier's key works). It carries the intelligence
+/// index but, since AA stopped publishing it, never a coding index. The Pro list adds nothing
+/// Forge ranks on. The v2 `data/llms/models` path this replaced returns 410 Gone.
+const API_URL: &str = "https://artificialanalysis.ai/api/v2/language/models/free";
+/// Safety bound on pages followed per fetch (the list was 2 pages of 200 at the time of writing;
+/// the free tier has 100 requests per 24 h).
+const MAX_PAGES: u32 = 10;
 
 fn now() -> i64 {
     SystemTime::now()
@@ -74,10 +80,15 @@ fn find_f64(v: &Value, key: &str) -> Option<f64> {
 /// (Opus ≈ 56), but some versions report 0–1 fractions. A per-value `x <= 1.5 → x*100` rule
 /// wrongly inflated genuinely weak models (a real 1.3 coding score became 130). So we look at the
 /// max index across all rows: only if EVERYTHING is ≤ 1.5 do we treat the dataset as 0–1 and scale.
+#[cfg(test)]
 fn parse_rows(body: &str) -> Vec<Row> {
     let Ok(v) = serde_json::from_str::<Value>(body) else {
         return Vec::new();
     };
+    parse_value(&v)
+}
+
+fn parse_value(v: &Value) -> Vec<Row> {
     let entries = v
         .get("data")
         .and_then(Value::as_array)
@@ -169,6 +180,12 @@ fn resolve_coding(rows: &[Row]) -> Vec<(String, f64, f64, bool)> {
         .collect()
 }
 
+/// Some rows carry a coding index and some do not: a feed still filling in. A feed where NO row
+/// has one (AA no longer publishes it) is not worth re-fetching daily.
+fn partly_rated(rows: &[Row]) -> bool {
+    rows.iter().any(|(_, _, c)| c.is_none()) && rows.iter().any(|(_, _, c)| c.is_some())
+}
+
 fn rows_to_scores(rows: &[Row]) -> BenchmarkScores {
     let mut b = BenchmarkScores::new();
     for (name, intel, coding, _) in resolve_coding(rows) {
@@ -177,21 +194,64 @@ fn rows_to_scores(rows: &[Row]) -> BenchmarkScores {
     b
 }
 
-async fn fetch_api(url: &str, key: &str) -> Option<Vec<Row>> {
-    let resp = forge_provider::bundled_http_client()
-        .get(url)
-        .header("x-api-key", key)
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        tracing::debug!("benchmark API returned {}", resp.status());
-        return None;
+/// Fetch every page of the list and parse the combined entries (the 0–1 vs 0–100 scale is decided
+/// over the whole dataset, so pages are merged before parsing). Errors name the HTTP status or the
+/// schema problem so a retired or changed endpoint is diagnosable from the workflow log.
+async fn fetch_api(url: &str, key: &str) -> Result<Vec<Row>, String> {
+    let client = forge_provider::bundled_http_client();
+    let mut entries: Vec<Value> = Vec::new();
+    for page in 1..=MAX_PAGES {
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let page_url = format!("{url}{sep}page={page}");
+        let resp = client
+            .get(&page_url)
+            .header("x-api-key", key)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| format!("request to {url} failed: {e}"))?;
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| format!("reading the response from {url} failed: {e}"))?;
+        if !status.is_success() {
+            let snippet: String = body.chars().take(200).collect();
+            return Err(format!(
+                "{url} (page {page}) returned HTTP {status}: {}",
+                snippet.trim()
+            ));
+        }
+        let v: Value = serde_json::from_str(&body)
+            .map_err(|e| format!("{url} (page {page}) returned a body that is not JSON: {e}"))?;
+        match v
+            .get("data")
+            .and_then(Value::as_array)
+            .or_else(|| v.as_array())
+        {
+            Some(a) => entries.extend(a.iter().cloned()),
+            None => {
+                return Err(format!(
+                    "{url} (page {page}) has no `data` array; the response schema changed"
+                ))
+            }
+        }
+        let has_more = v
+            .pointer("/pagination/has_more")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !has_more {
+            break;
+        }
     }
-    let body = resp.text().await.ok()?;
-    let rows = parse_rows(&body);
-    (!rows.is_empty()).then_some(rows)
+    let total = entries.len();
+    let rows = parse_value(&Value::Array(entries));
+    if rows.is_empty() {
+        return Err(format!(
+            "{url} returned {total} entries but none had a name and `artificial_analysis_intelligence_index`; the response schema changed"
+        ));
+    }
+    Ok(rows)
 }
 
 /// Where each source lives. Production values come from [`Endpoints::live`]; tests point them at
@@ -278,12 +338,15 @@ async fn resolve(ep: &Endpoints, model_ids: &[String], force: bool) -> Option<Be
                 Some(c) if c.source != Source::OwnKey => may_retry(c),
                 Some(c) => {
                     c.age > SAFETY_TTL_SECS
-                        || (c.age > PARTIAL_TTL_SECS && c.rows.iter().any(|(_, _, c)| c.is_none()))
+                        || (c.age > PARTIAL_TTL_SECS && partly_rated(&c.rows))
                         || has_new_model(c)
                 }
             };
         if needs {
-            if let Some(rows) = fetch_api(&ep.api_url, key).await {
+            let fetched = fetch_api(&ep.api_url, key)
+                .await
+                .map_err(|e| tracing::debug!("benchmark API: {e}"));
+            if let Ok(rows) = fetched {
                 let scores = rows_to_scores(&rows);
                 save_cache(
                     &ep.cache,
@@ -385,6 +448,8 @@ pub(crate) fn provenance_line() -> Option<String> {
     ))
 }
 
+#[cfg(test)]
+mod api_tests;
 #[cfg(test)]
 mod ensure_tests;
 
