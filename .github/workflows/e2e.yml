@@ -29,6 +29,9 @@ jobs:
     name: real turn (${{ matrix.label }})
     strategy:
       fail-fast: false
+      # The three legs share one Groq key and its 8000 TPM window; run them one at a time so they
+      # do not eat each other's budget (the failing runs show `Used 4144` before our first request).
+      max-parallel: 1
       matrix:
         # `label` stays a plain string for the artifact/log names below; `runner` is what
         # actually goes to runs-on and differs for the Arch leg (self-hosted array vs
@@ -162,26 +165,51 @@ jobs:
       # broken. Keep this probe read-only and deterministic: the model must call read_file once,
       # then answer with the sentinel. Stream-json gives us an unambiguous, machine-readable
       # record of both sides of the round-trip without exposing the provider's full transcript.
+      #
+      # Groq's free tier caps openai/gpt-oss-20b at 8000 tokens per minute AND rejects any single
+      # request over that cap with 413. Forge's full request here (system prompt, this repo's
+      # AGENTS.md, ~19 tool schemas) is ~7.7K tokens, and the read_file result of the real
+      # Cargo.toml pushed the second request to ~10K, so the round-trip could never fit. The probe
+      # therefore runs from a scratch workspace (no project instructions, a tiny Cargo.toml) with
+      # sub-agents and run_code switched off through Forge's own config env, which drops the
+      # request to ~5K tokens. It still exercises the real tool_use -> tool_result -> answer loop.
+      # Both requests together exceed one TPM window, so the second one may be answered with a
+      # 429; Forge's built-in pinned-model backoff (6 attempts, up to ~63s each, bounded) waits
+      # for the window to reset. That wait is intended; a blind retry is not added here.
       - name: real tool round-trip
+        env:
+          FORGE_MESH__SUBAGENTS__ENABLED: "false"
+          FORGE_CODEMODE__ENABLED: "false"
         run: |
           set -o pipefail
-          cargo run --release --locked -q --bin forge -- run \
-            "Use the read_file tool exactly once to read Cargo.toml. Do not quote its contents. After the tool result, reply with exactly TOOL_OK." \
-            --model "$E2E_MODEL" --mode bypass --output-format stream-json \
-            2>&1 | tee tool-turn-${{ matrix.label }}.jsonl
+          root="$PWD"
+          forge_bin="${CARGO_TARGET_DIR:-$root/target}/release/forge"
+          if [ -x "$forge_bin.exe" ]; then forge_bin="$forge_bin.exe"; fi
+          scratch="$RUNNER_TEMP/e2e-tool-ws"
+          rm -rf "$scratch"
+          mkdir -p "$scratch"
+          printf '[package]\nname = "e2e-probe"\nversion = "0.0.0"\n' > "$scratch/Cargo.toml"
+          log="$root/tool-turn-${{ matrix.label }}.jsonl"
+          (
+            cd "$scratch"
+            "$forge_bin" run \
+              "Use the read_file tool exactly once to read Cargo.toml. Do not quote its contents. After the tool result, reply with exactly TOOL_OK." \
+              --model "$E2E_MODEL" --mode bypass --output-format stream-json \
+              2>&1 | tee "$log"
+          )
 
           if ! grep -q '"type":"assistant".*"type":"tool_use".*"name":"read_file"' \
-              tool-turn-${{ matrix.label }}.jsonl; then
+              "$log"; then
             echo "::error::real tool turn did not emit a read_file tool_use on ${{ matrix.label }}"
             exit 1
           fi
           if ! grep -q '"type":"user".*"type":"tool_result".*"tool_name":"read_file".*"is_error":false' \
-              tool-turn-${{ matrix.label }}.jsonl; then
+              "$log"; then
             echo "::error::real tool turn did not complete read_file successfully on ${{ matrix.label }}"
             exit 1
           fi
           if ! grep -q '"type":"result".*"result":"TOOL_OK"' \
-              tool-turn-${{ matrix.label }}.jsonl; then
+              "$log"; then
             echo "::error::real tool turn did not return exact TOOL_OK on ${{ matrix.label }}"
             exit 1
           fi
