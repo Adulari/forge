@@ -87,6 +87,9 @@ pub(crate) fn print_status(status: &AccountSyncStatus) {
         println!("Account sync: not signed in to Forge Anywhere");
         return;
     }
+    if let Some(catch_up) = &status.catch_up {
+        println!("  {}", catch_up.message);
+    }
     if let Some(line) = status.outbox.line() {
         println!("  {line}");
     }

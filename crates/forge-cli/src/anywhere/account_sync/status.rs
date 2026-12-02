@@ -106,9 +106,29 @@ impl OutboxStatus {
     }
 }
 
+/// Account items are still being fetched ahead of chat history on a device that joined far behind.
+#[derive(Debug, Serialize)]
+pub(crate) struct CatchUpStatus {
+    /// Feed entries the account-first pass has inspected so far.
+    pub checked: u64,
+    pub message: String,
+}
+
+impl CatchUpStatus {
+    pub(crate) fn new(checked: u64) -> Self {
+        Self {
+            checked,
+            message: format!("catching up: account items first ({checked} checked)"),
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct AccountSyncStatus {
     pub outbox: OutboxStatus,
+    /// Present only while the account-first pass has not reached the feed head.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catch_up: Option<CatchUpStatus>,
     pub signed_in: bool,
     pub anywhere_enabled: bool,
     pub last_sync_at: Option<i64>,
@@ -136,6 +156,7 @@ pub(crate) fn status_snapshot(store: &Store) -> Result<AccountSyncStatus> {
             store,
             vault,
             device_id,
+            hold_uploads: false,
         }),
         _ => None,
     };
@@ -214,7 +235,9 @@ pub(crate) fn status_snapshot(store: &Store) -> Result<AccountSyncStatus> {
             toggle_requires_direct: category == Category::Keys,
         });
     }
+    let pass = store.account_pass()?;
     Ok(AccountSyncStatus {
+        catch_up: pass.catching_up().then(|| CatchUpStatus::new(pass.checked)),
         outbox: OutboxStatus::from_parts(
             store.sync_outbox_backlog()?,
             forge_config::account_sync::read_outbox_failure(),
@@ -305,6 +328,7 @@ pub(crate) fn status_fixture() -> AccountSyncStatus {
         reason: "needs `npx`, not installed here".into(),
     });
     AccountSyncStatus {
+        catch_up: None,
         outbox: OutboxStatus::default(),
         signed_in: true,
         anywhere_enabled: true,

@@ -71,6 +71,46 @@ yourself works as before.
   the oldest key epoch the device holds, so rotation does not rename records. Key values are sealed
   again under `HKDF(data key, "forge-vault-v1")`.
 
+## A new device gets account items before chat history
+
+The sync feed is one ordered list, and a device that joins replays it from cursor 0. On an account with
+hundreds of thousands of history rows, the keys, skills, settings and MCP servers sit far down that
+list and would arrive hours after the first message.
+
+So while a device is far behind, an **account-first pass** runs next to the ordinary replay:
+
+- It walks the feed's metadata (`GET /v1/sync/changes`, 500 entries per page, the service maximum) on
+  its own persisted cursor. Every entry already names its `record_kind`, so only `user_setting`,
+  `skill`, `command` and `agent` entries (the kinds in `Category::record_kinds`) are downloaded and
+  staged. History objects are not downloaded by this pass.
+- Staged records go through the same apply step and the same reconcile as always. The history cursor
+  does not move; the replay still visits every entry later. A record staged twice is harmless: the
+  second staging finds the revision already there (or re-stages it after pruning) and apply compares
+  `(logical_clock, device)` against the materialized version, so an older revision replayed after a
+  newer one is superseded and a tombstone is not undone by an older upsert.
+- Each cycle splits its 20 s download budget: 10 s for this pass and 10 s for history. When the pass
+  reaches the feed head the two cursors are merged in effect: it never runs again and history gets the
+  whole budget. The pass only runs while at least one account-sync category is on.
+- State lives in `anywhere_sync_account_pass`, a table in the base schema (no migration, `user_version`
+  unchanged), so the previous release still opens the database and ignores it. Restarting at any point
+  resumes at the persisted cursor.
+
+**Uploads wait for the pass.** Until the pass has reached the head once, reconcile still applies
+everything it downloads but uploads nothing and writes no tombstones. A device that has not seen the
+account's records sees a local item as new and an item it never received as absent, so it could upload a
+stale copy over a newer account record (clocks start at 1 for what it believes is a new record) or
+tombstone something it simply has not downloaded. The held work is recomputed from the same state
+afterwards, so nothing is lost. Uploads also wait while account records are staged but not yet applied.
+
+A device that is already caught up when it upgrades (its history cursor is at the feed head) records
+that on its first pass with a single one-entry request, never walks the feed and never pauses uploads. A
+device in the middle of a replay starts the walk at its current history cursor, because everything before
+it was replayed already.
+
+`forge anywhere sync` prints `catching up: account items first (N checked)`
+while the pass runs, and the `GET /api/anywhere/sync` document carries `catch_up: {checked, message}`
+only during that time. The `/anywhere` terminal menu and the mobile and desktop apps do not show it yet.
+
 ## Safety
 
 - Turning `keys` on needs a local action (terminal, `/config`, or a direct connection). The Anywhere
