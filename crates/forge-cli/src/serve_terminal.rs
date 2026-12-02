@@ -438,40 +438,52 @@ fn spawn_terminal(
     let master = pair.master;
 
     let (output_tx, mut output_rx) = mpsc::channel::<Vec<u8>>(OUTPUT_CHANNEL_CHUNKS);
-    let reader_task = tokio::task::spawn_blocking(move || {
-        let mut buffer = [0u8; READ_CHUNK_BYTES];
-        loop {
-            match std::io::Read::read(&mut reader, &mut buffer) {
-                Ok(0) => break,
-                Ok(read) => {
-                    if output_tx.blocking_send(buffer[..read].to_vec()).is_err() {
-                        break;
+    // Plain threads: runtime shutdown waits on blocking-pool tasks, and any process holding the pty
+    // open would keep these blocked forever.
+    let reader_thread = std::thread::Builder::new()
+        .name("terminal-reader".into())
+        .spawn(move || {
+            let mut buffer = [0u8; READ_CHUNK_BYTES];
+            loop {
+                match std::io::Read::read(&mut reader, &mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        if output_tx.blocking_send(buffer[..read].to_vec()).is_err() {
+                            break;
+                        }
                     }
+                    Err(_) => break,
                 }
-                Err(_) => break,
             }
-        }
-    });
+        });
 
     let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(COMMAND_CHANNEL_CHUNKS);
-    let writer_task = tokio::task::spawn_blocking(move || {
-        let mut writer = writer;
-        while let Some(chunk) = input_rx.blocking_recv() {
-            use std::io::Write;
-            if writer.write_all(&chunk).is_err() || writer.flush().is_err() {
-                break;
+    let writer_thread = std::thread::Builder::new()
+        .name("terminal-writer".into())
+        .spawn(move || {
+            let mut writer = writer;
+            while let Some(chunk) = input_rx.blocking_recv() {
+                use std::io::Write;
+                if writer.write_all(&chunk).is_err() || writer.flush().is_err() {
+                    break;
+                }
             }
-        }
-    });
+        });
 
     let (exit_tx, mut exit_rx) = mpsc::channel::<Option<i64>>(1);
-    let wait_task = tokio::task::spawn_blocking(move || {
-        let code = child
-            .wait()
-            .ok()
-            .map(|status| i64::from(status.exit_code()));
-        let _ = exit_tx.blocking_send(code);
-    });
+    let wait_thread = std::thread::Builder::new()
+        .name("terminal-wait".into())
+        .spawn(move || {
+            let code = child
+                .wait()
+                .ok()
+                .map(|status| i64::from(status.exit_code()));
+            let _ = exit_tx.blocking_send(code);
+        });
+    if let Err(error) = reader_thread.and(writer_thread).and(wait_thread) {
+        let _ = killer.kill();
+        return Err(format!("failed to start a terminal thread: {error}"));
+    }
 
     let (commands, mut command_rx) = mpsc::channel(COMMAND_CHANNEL_CHUNKS);
     let (events, _) = broadcast::channel(BROADCAST_CHANNEL_EVENTS);
@@ -561,9 +573,6 @@ fn spawn_terminal(
             actions::terminate_group(pid);
         }
         drop(master);
-        reader_task.abort();
-        writer_task.abort();
-        wait_task.abort();
         let _ = killer.kill();
     });
 
@@ -1013,6 +1022,38 @@ mod tests {
         assert!(registry.close(&key("killed", "term-1")).await);
         wait_for_exit(&killed).await;
         assert_eq!(killed.summary().exit_code, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_process_holding_the_pty_does_not_hold_up_runtime_shutdown() {
+        // The pty's reader returns only once every process on the slave side lets go. On the
+        // blocking pool that made dropping the runtime wait for them: a test hung for 80 minutes
+        // on a prewarmed shell, and a daemon would hang the same way on exit.
+        let cwd = tempfile::tempdir().unwrap();
+        let dir = cwd.path().display().to_string();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let pid = runtime.block_on(async {
+                let handle =
+                    spawn_terminal(key("held", "term-1"), dir, 80, 24, Some("sleep 30")).unwrap();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                handle.pid
+            });
+            drop(runtime);
+            let _ = done_tx.send(pid);
+        });
+        let pid = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("dropping the runtime waited on the terminal's process");
+        if let Some(pid) = pid.filter(|pid| *pid > 1) {
+            // SAFETY: kill(2) on the test's own pty process group; no memory is touched.
+            unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+        }
     }
 
     #[tokio::test]

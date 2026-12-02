@@ -208,9 +208,16 @@ fn partly_rated(rows: &[Row]) -> bool {
 }
 
 fn rows_to_scores(rows: &[Row]) -> BenchmarkScores {
+    // Only the curve's estimates are flagged: a neighbour-ratio estimate in a partly rated feed is
+    // on the measured coding scale, so it stays comparable with the rows that were measured.
+    let from_curve = !rows.iter().any(|(_, _, c)| c.is_some());
     let mut b = BenchmarkScores::new();
-    for (name, intel, coding, _) in resolve_coding(rows) {
-        b.insert(&name, intel, coding);
+    for (name, intel, coding, estimated) in resolve_coding(rows) {
+        if estimated && from_curve {
+            b.insert_estimated_coding(&name, intel, coding);
+        } else {
+            b.insert(&name, intel, coding);
+        }
     }
     b
 }
@@ -585,6 +592,31 @@ mod tests {
             "distinct intelligence, distinct coding"
         );
         assert!(codings.iter().all(|c| *c < 100.0));
+    }
+
+    #[test]
+    fn only_curve_estimates_are_flagged_as_estimated() {
+        let unrated: Vec<Row> = vec![("GPT-6 Sol (max)".into(), 47.5, None)];
+        let s = rows_to_scores(&unrated)
+            .score_for("codex-oauth::gpt-6-sol")
+            .unwrap();
+        assert!(s.coding_estimated);
+        assert_eq!(
+            s.quality(true),
+            47.5,
+            "code-heavy work is judged on intelligence"
+        );
+
+        // A neighbour-ratio estimate sits on the measured coding scale, next to measured rows.
+        let partly: Vec<Row> = vec![
+            ("GPT-5.6 Sol (max)".into(), 47.0, Some(77.4)),
+            ("GPT-6 Sol (max)".into(), 47.5, None),
+        ];
+        let s = rows_to_scores(&partly)
+            .score_for("codex-oauth::gpt-6-sol")
+            .unwrap();
+        assert!(!s.coding_estimated);
+        assert_eq!(s.quality(true), s.coding);
     }
 
     #[test]
