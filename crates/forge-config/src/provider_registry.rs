@@ -234,6 +234,14 @@ pub const CUSTOM_OPENAI_PROVIDERS: &[CustomProvider] = &[
         seed_models: &[],
     },
     CustomProvider {
+        namespace: "subq",
+        endpoint: "https://api.subq.ai/v1/",
+        env_var: "SUBQ_API_KEY",
+        free: false,
+        label: "SubQ — pay per token (Savant, 4M-token context)",
+        seed_models: &["subq-savant-1.4"],
+    },
+    CustomProvider {
         namespace: "cerebras",
         endpoint: "https://api.cerebras.ai/v1/",
         env_var: "CEREBRAS_API_KEY",

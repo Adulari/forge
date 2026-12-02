@@ -3250,9 +3250,22 @@ pub fn compact_cap_for(model: &str) -> Option<u64> {
             .map(|c| c.compact_cap)
             .unwrap_or_else(|_| default_compact_cap())
     });
-    by_model_or_provider(configured, model)
-        .copied()
-        .filter(|cap| *cap > 0)
+    resolve_compact_cap(configured, model)
+}
+
+/// SubQ Savant's whole point is a 4M-token window at a flat $0.10/M ($0.01/M cached); the global
+/// 217,600 ceiling would fold it at 5% of that window. 3.2M is the window's own 80% trigger, so
+/// the window decides. This lives in code rather than in [`default_compact_cap`] because a user
+/// who writes ANY `[compact_cap]` table replaces that default wholesale — and the window must be
+/// honoured with no config at all.
+const SUBQ_COMPACT_CAP: u64 = 3_200_000;
+
+fn resolve_compact_cap(configured: &HashMap<String, u64>, model: &str) -> Option<u64> {
+    match by_model_or_provider(configured, model) {
+        // An explicit entry wins, and an explicit `0` opts back out to the global ceiling.
+        Some(cap) => Some(*cap).filter(|cap| *cap > 0),
+        None => (provider_of(model) == "subq").then_some(SUBQ_COMPACT_CAP),
+    }
 }
 
 /// Permission rules accumulate across scopes (Claude Code semantics): a figment merge replaces
@@ -5942,6 +5955,49 @@ reason = "no privilege escalation"
         assert!(qwencloud.seed_models.is_empty());
         // The native-provider collision was rejected (not added as a custom row).
         assert!(find("openai").is_none());
+    }
+
+    #[test]
+    fn subq_is_not_folded_at_the_global_ceiling_even_when_the_user_has_a_compact_cap_table() {
+        let owners_table = HashMap::from([("bedrock".to_string(), 1_000_000)]);
+        assert_eq!(
+            resolve_compact_cap(&owners_table, "subq::subq-savant-1.4"),
+            Some(3_200_000)
+        );
+        assert_eq!(resolve_compact_cap(&owners_table, "openai::gpt-5.6"), None);
+        // An explicit entry wins; `0` opts back out to the global ceiling.
+        let pinned = HashMap::from([("subq".to_string(), 500_000)]);
+        assert_eq!(
+            resolve_compact_cap(&pinned, "subq::subq-savant-1.4"),
+            Some(500_000)
+        );
+        let opted_out = HashMap::from([("subq".to_string(), 0)]);
+        assert_eq!(
+            resolve_compact_cap(&opted_out, "subq::subq-savant-1.4"),
+            None
+        );
+    }
+
+    #[test]
+    fn subq_is_built_in_and_the_owners_temporary_custom_block_does_not_duplicate_it() {
+        let cp = custom_provider("subq").expect("subq registered");
+        assert_eq!(cp.endpoint, "https://api.subq.ai/v1/");
+        assert_eq!(cp.env_var, "SUBQ_API_KEY");
+        assert!(!cp.free);
+        assert_eq!(cp.seed_models, &["subq-savant-1.4"]);
+        assert!(known_key_providers().any(|p| p == "subq"));
+
+        // The machine-local `[[providers.custom]] namespace = "subq"` block used before the
+        // built-in row existed: it loses to the built-in, leaving exactly one row.
+        let reg = build_custom_registry(&[RuntimeCustomProvider {
+            namespace: "subq".into(),
+            endpoint: "https://api.subq.ai/v1/".into(),
+            env_var: "SUBQ_API_KEY".into(),
+            free: false,
+            label: "".into(),
+            seed_models: vec!["subq-savant-1.4".into()],
+        }]);
+        assert_eq!(reg.iter().filter(|p| p.namespace == "subq").count(), 1);
     }
 
     #[test]
