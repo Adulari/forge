@@ -438,10 +438,8 @@ fn spawn_terminal(
     let master = pair.master;
 
     let (output_tx, mut output_rx) = mpsc::channel::<Vec<u8>>(OUTPUT_CHANNEL_CHUNKS);
-    // Plain threads, not the runtime's blocking pool: these block on the pty and the shell, which
-    // outside processes can hold open (a shell that ignores EOF, a daemon its rc file started).
-    // A runtime waits for every blocking-pool task when it shuts down, so one such terminal left
-    // a test runtime, or the daemon's, waiting forever. A detached thread ends with the process.
+    // Plain threads: runtime shutdown waits on blocking-pool tasks, and any process holding the pty
+    // open would keep these blocked forever.
     let reader_thread = std::thread::Builder::new()
         .name("terminal-reader".into())
         .spawn(move || {
@@ -482,11 +480,7 @@ fn spawn_terminal(
                 .map(|status| i64::from(status.exit_code()));
             let _ = exit_tx.blocking_send(code);
         });
-    if let Some(error) = [reader_thread.err(), writer_thread.err(), wait_thread.err()]
-        .into_iter()
-        .flatten()
-        .next()
-    {
+    if let Err(error) = reader_thread.and(writer_thread).and(wait_thread) {
         let _ = killer.kill();
         return Err(format!("failed to start a terminal thread: {error}"));
     }
