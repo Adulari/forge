@@ -721,6 +721,37 @@ pub type EventSink<'a> = dyn FnMut(StreamEvent) + Send + 'a;
 mod options;
 pub use options::{CheckpointContext, CompletionOptions, ResponseFormat, BRIDGE_WORKSPACE_ENV};
 
+/// Models that serve multi-million-token prompts and may send nothing at all while they prefill.
+fn is_long_prefill_model(model: &str) -> bool {
+    model.starts_with("subq::")
+}
+
+/// The most silence a COLD prompt of `prompt_tokens` can legitimately cost before the first
+/// response byte, for a model that prefills multi-million-token prompts without keepalives.
+///
+/// SubQ documents keepalive comments only for its Responses API; on chat completions a 4M-token
+/// prefill may send nothing for a long time, so the generic 120 s first-event deadline would kill a
+/// healthy request. A fixed 120 s floor plus a quarter of a millisecond per prompt token (about
+/// 370 s at 1M tokens, 1,120 s at 4M) is generous against the provider's published 5M-tokens/min
+/// ingest rate. `None` for every other model: their own deadlines stand.
+pub fn prefill_allowance(model: &str, prompt_tokens: u64) -> Option<std::time::Duration> {
+    is_long_prefill_model(model)
+        .then(|| std::time::Duration::from_secs(120 + prompt_tokens / 4_000))
+}
+
+/// A cheap upper-ish estimate of a prompt's size for deadline sizing (4 bytes ~ 1 token, rounded
+/// toward more tokens). Not for billing or context accounting.
+pub(crate) fn rough_prompt_tokens(messages: &[Message]) -> u64 {
+    messages
+        .iter()
+        .map(|m| {
+            let calls: usize = m.tool_calls.iter().map(|c| c.args.to_string().len()).sum();
+            let reasoning = m.reasoning.as_ref().map_or(0, String::len);
+            (m.content.len() + calls + reasoning) as u64 / 3
+        })
+        .sum()
+}
+
 pub(crate) fn effective_output_token_cap(
     provider_cap: Option<u32>,
     per_call_cap: Option<u32>,

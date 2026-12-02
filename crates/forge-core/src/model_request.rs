@@ -226,7 +226,12 @@ pub(super) async fn request_provider_response(
             let first_event = if stream_idle > base_idle {
                 stream_idle
             } else {
-                std::time::Duration::from_secs(session.config.mesh.first_event_timeout_secs)
+                crate::first_event_deadline(
+                    active_model,
+                    stream_idle,
+                    std::time::Duration::from_secs(session.config.mesh.first_event_timeout_secs),
+                    completion_opts.response_chain_prefix_tokens,
+                )
             };
             let guarded = crate::stream_with_first_event_timeout(
                 fut,

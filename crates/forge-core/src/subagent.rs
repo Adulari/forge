@@ -447,7 +447,12 @@ async fn run_agent_loop(
             let first_event = if idle > stream_idle {
                 idle
             } else {
-                std::time::Duration::from_secs(ctx.config.mesh.first_event_timeout_secs)
+                crate::first_event_deadline(
+                    &active_model,
+                    idle,
+                    std::time::Duration::from_secs(ctx.config.mesh.first_event_timeout_secs),
+                    crate::completion_prefix_tokens(&transcript, step_specs),
+                )
             };
             match crate::stream_with_first_event_timeout(
                 completion,

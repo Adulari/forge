@@ -67,6 +67,16 @@ async fn call_summarizer(
     idle: std::time::Duration,
     timeout: std::time::Duration,
 ) -> Result<forge_provider::ModelResponse, SummarizerFailure> {
+    // Summarizing a multi-million-token transcript on a model that prefills silently needs the same
+    // first-event and overall allowance as a normal turn, or the compaction that makes room dies
+    // as "stalled" before the provider has read the prompt.
+    let prefill_tokens = ((system.len() + payload.len()) / 3) as u64;
+    let first_event = crate::first_event_deadline(model, idle, idle, prefill_tokens);
+    let timeout = if first_event > idle {
+        timeout.max(first_event.saturating_mul(2))
+    } else {
+        timeout
+    };
     let messages = [Message::system(system), Message::user(payload)];
     let activity = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let activity_for_sink = std::sync::Arc::clone(&activity);
@@ -79,7 +89,7 @@ async fn call_summarizer(
     let completion = provider.complete_with(model, &messages, &[], options, &mut sink);
     match tokio::time::timeout(
         timeout,
-        stream_with_idle_timeout(completion, &activity, None, idle),
+        stream_with_first_event_timeout(completion, &activity, None, idle, first_event),
     )
     .await
     {
