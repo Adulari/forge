@@ -6,6 +6,11 @@ All notable changes to Forge are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Code-heavy turns no longer drop frontier models to a lower effort level they measure clearly worse at. Since Artificial Analysis stopped publishing a coding index, Forge estimates it from the intelligence index with a curve that flattens at the top, so rungs three intelligence points apart looked less than a point apart and fell inside the one-point band. Effort choice and model ranking now read the intelligence index wherever the coding index is only that estimate.
+- A test or daemon no longer hangs on shutdown when a terminal's shell, or something it started, keeps the terminal open. The terminal's reader, writer and exit watcher ran on the async runtime's blocking pool, which shutdown waits for; they now run on their own threads. This was the cause of an intermittent 80-minute CI hang in `serve_issues`.
+
 ## [2.30.0] - 2026-12-02
 
 ### Added

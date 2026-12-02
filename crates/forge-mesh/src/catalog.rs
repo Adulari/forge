@@ -490,13 +490,9 @@ fn is_capable_alternative(id: &str, tier: TaskTier, bench: Option<&BenchmarkScor
 const COMPLEX_CONSERVE_MAX_BENCH_GAP: f64 = 5.0;
 
 fn benchmark_metric(id: &str, code_heavy: bool, bench: Option<&BenchmarkScores>) -> Option<f64> {
-    bench.and_then(|scores| scores.score_for(id)).map(|score| {
-        if code_heavy {
-            score.coding
-        } else {
-            score.intelligence
-        }
-    })
+    bench
+        .and_then(|scores| scores.score_for(id))
+        .map(|score| score.quality(code_heavy))
 }
 
 fn is_conservation_alternative(
@@ -1097,7 +1093,7 @@ impl ModelCatalog {
                             })
                     })
                     .or_else(|| self.bench.as_ref().and_then(|b| b.score_for(m)))
-                    .map(|s| if code_heavy { s.coding } else { s.intelligence });
+                    .map(|s| s.quality(code_heavy));
                 ScoredModel {
                     id: m,
                     route_score: score,
@@ -1216,13 +1212,11 @@ impl ModelCatalog {
                     quota,
                     self.bench.as_ref(),
                 );
-                let bench_score = self.bench.as_ref().and_then(|b| b.score_for(m)).map(|s| {
-                    if code_heavy {
-                        s.coding
-                    } else {
-                        s.intelligence
-                    }
-                });
+                let bench_score = self
+                    .bench
+                    .as_ref()
+                    .and_then(|b| b.score_for(m))
+                    .map(|s| s.quality(code_heavy));
                 ScoreRow {
                     model: m.clone(),
                     provider: provider_of(m).to_string(),
