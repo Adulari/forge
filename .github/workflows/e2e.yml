@@ -174,14 +174,18 @@ jobs:
       # sub-agents and run_code switched off through Forge's own config env, which drops the
       # request to ~5K tokens. It still exercises the real tool_use -> tool_result -> answer loop.
       # Both requests together exceed one TPM window, so the second one may be answered with a
-      # 429; Forge's built-in pinned-model backoff (6 attempts, up to ~63s each, bounded) waits
-      # for the window to reset. That wait is intended; a blind retry is not added here.
+      # 429; Forge's built-in pinned-model backoff (6 attempts, up to ~66s each, bounded) waits
+      # for the window to reset. That wait is intended; a blind retry is not added here. The
+      # preceding "real turn" step spends ~5-8K tokens of the same window, so this step first sleeps
+      # one window (65s, fixed, not a retry) to start from an empty budget instead of burning the
+      # backoff attempts on it.
       - name: real tool round-trip
         env:
           FORGE_MESH__SUBAGENTS__ENABLED: "false"
           FORGE_CODEMODE__ENABLED: "false"
         run: |
           set -o pipefail
+          sleep 65
           root="$PWD"
           forge_bin="${CARGO_TARGET_DIR:-$root/target}/release/forge"
           if [ -x "$forge_bin.exe" ]; then forge_bin="$forge_bin.exe"; fi
@@ -193,23 +197,32 @@ jobs:
           (
             cd "$scratch"
             "$forge_bin" run \
-              "Use the read_file tool exactly once to read Cargo.toml. Do not quote its contents. After the tool result, reply with exactly TOOL_OK." \
+              "Call the read_file tool once with the path Cargo.toml. After you receive the result, reply with exactly TOOL_OK and nothing else." \
               --model "$E2E_MODEL" --mode bypass --output-format stream-json \
               2>&1 | tee "$log"
           )
 
-          if ! grep -q '"type":"assistant".*"type":"tool_use".*"name":"read_file"' \
-              "$log"; then
+          # stream-json objects are serialised with alphabetically sorted keys, so "type" comes after
+          # "name"/"result"/"tool_name" on the same line. Require every field on ONE line, in any
+          # order, so a tool_use / tool_result / final result from different events cannot combine.
+          line_has_all() {
+            local file="$1" out pattern
+            shift
+            out=$(cat "$file")
+            for pattern in "$@"; do
+              out=$(printf '%s\n' "$out" | grep -F -- "$pattern" || true)
+            done
+            test -n "$out"
+          }
+          if ! line_has_all "$log" '"type":"assistant"' '"type":"tool_use"' '"name":"read_file"'; then
             echo "::error::real tool turn did not emit a read_file tool_use on ${{ matrix.label }}"
             exit 1
           fi
-          if ! grep -q '"type":"user".*"type":"tool_result".*"tool_name":"read_file".*"is_error":false' \
-              "$log"; then
+          if ! line_has_all "$log" '"type":"user"' '"type":"tool_result"' '"tool_name":"read_file"' '"is_error":false'; then
             echo "::error::real tool turn did not complete read_file successfully on ${{ matrix.label }}"
             exit 1
           fi
-          if ! grep -q '"type":"result".*"result":"TOOL_OK"' \
-              "$log"; then
+          if ! line_has_all "$log" '"type":"result"' '"result":"TOOL_OK"'; then
             echo "::error::real tool turn did not return exact TOOL_OK on ${{ matrix.label }}"
             exit 1
           fi
