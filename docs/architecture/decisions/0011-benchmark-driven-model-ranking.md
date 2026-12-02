@@ -21,9 +21,11 @@ choice, not a name-pattern guess.
 ## Decision
 
 Add an optional **benchmark score layer** sourced from the **Artificial Analysis Data API**
-(`https://artificialanalysis.ai/api/v2/data/llms/models`, `x-api-key`). Per model it exposes
-`artificial_analysis_intelligence_index` (composite of MMLU-Pro, GPQA, LiveCodeBench, SciCode,
-HLE, … — a widely-cited 0–100 index) and `artificial_analysis_coding_index`. It covers both
+(`https://artificialanalysis.ai/api/v2/language/models/free`, `x-api-key`, paged with `?page=N`;
+the earlier `/api/v2/data/llms/models` was retired on 2026-11-04 and returns 410). Per model it
+exposes `artificial_analysis_intelligence_index` (a composite, versioned index) and, until AA
+stopped publishing it, `artificial_analysis_coding_index` (now always null: coding is then
+estimated by `coding_curve` in `benchmarks.rs`: `82.57 * (1 - exp(-(x/23.45)^1.408))`, strictly increasing and fitted to the last feed that had real coding indices, leave-one-out error 4.4 points. A feed where some rows still have a real coding index keeps the neighbour-ratio estimate). It covers both
 closed frontier and open models and is refreshed continuously.
 
 - **Sources, in precedence order** (`crates/forge-cli/src/benchmarks.rs`):
@@ -33,7 +35,7 @@ closed frontier and open models and is refreshed continuously.
      `https://github.com/adulari/forge/releases/download/benchmarks-data/benchmarks.json`. A
      scheduled workflow (`.github/workflows/benchmarks-mirror.yml`, every 3 hours) fetches the feed
      with a repository secret, transforms it to Forge's own schema (`forge benchmarks
-     --export-mirror`: coding indices Artificial Analysis has not published yet are estimated and
+     --export-mirror`: coding indices Artificial Analysis has not published are estimated and
      flagged `coding_estimated`), validates it (non-empty, 0–100, not shrunk by more than half), and
      publishes it as an asset of the rolling `benchmarks-data` prerelease. The document carries the
      attribution block. Requests send `If-None-Match`; the TTL is 6 hours, and a catalog model with

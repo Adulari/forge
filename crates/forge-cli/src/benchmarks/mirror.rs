@@ -174,9 +174,9 @@ pub(crate) async fn export(path: &Path, previous: Option<&Path>) -> Result<()> {
     let Some(key) = forge_config::benchmark_api_key() else {
         bail!("ARTIFICIALANALYSIS_API_KEY is not set");
     };
-    let Some(rows) = super::fetch_api(super::API_URL, &key).await else {
-        bail!("the Artificial Analysis API returned no usable models");
-    };
+    let rows = super::fetch_api(super::API_URL, &key)
+        .await
+        .map_err(|e| anyhow::anyhow!("the Artificial Analysis API fetch failed: {e}"))?;
     let doc = build_mirror(&rows, now(), now());
     let published = export_checked(&doc, previous)?;
     std::fs::write(path, serde_json::to_vec_pretty(&doc)?)
