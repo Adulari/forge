@@ -153,6 +153,11 @@ pub fn ladder(provider: &str, model: &str) -> &'static [EffortLevel] {
         // KIMI_LADDER). Keyed on the namespace because `k3` names no vendor family for the model
         // check below to find.
         "kimi" => KIMI_LADDER,
+        // SubQ Savant documents low / high (default) / max, maps minimal→low, medium→high and
+        // xhigh→max itself, and answers `none` with a 400 (reasoning cannot be switched off).
+        // Offering only its three own rungs keeps `medium`/`xhigh` off the wire and means a pin
+        // can never resolve to "off": a pin below the floor lands on `low`.
+        "subq" => KIMI_LADDER,
         // Bedrock accepts `reasoning_effort` for its Moonshot models and ignores it: low, max and
         // a nonsense value produced byte-identical output lengths (22,517 tokens each, measured
         // 2026-09-23). Offering a rung there would be a control that does nothing.
@@ -278,7 +283,8 @@ pub fn model_rejects_temperature(model: &str) -> bool {
     let m = model.to_lowercase();
     // The provider asks with genai's id, where Bedrock's namespace is already `bedrock_api`.
     let bedrock = m.starts_with("bedrock::") || m.starts_with("bedrock_api::");
-    if m.starts_with("kimi::") || (bedrock && m.contains("moonshot")) {
+    // SubQ Savant answers any temperature but 1 with 400 `unsupported_value`.
+    if m.starts_with("kimi::") || m.starts_with("subq::") || (bedrock && m.contains("moonshot")) {
         return true;
     }
     ["o1", "o1-", "o3", "o3-", "o4", "o4-", "gpt-5", "gpt-6"]
@@ -371,6 +377,19 @@ pub fn wire_name(level: EffortLevel) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subq_savant_is_asked_only_for_its_own_three_rungs_and_never_off() {
+        use EffortLevel::*;
+        let sent = |level| resolve_id("subq::subq-savant-1.4", Some(level)).sent;
+        assert_eq!(sent(Low), Some(Low));
+        assert_eq!(sent(Medium), Some(Low));
+        assert_eq!(sent(High), Some(High));
+        assert_eq!(sent(XHigh), Some(High));
+        assert_eq!(sent(WhiteHot), Some(WhiteHot));
+        assert_eq!(resolve_id("subq::subq-savant-1.4", None).sent, None);
+        assert_eq!(ladder("subq", "subq-savant-latest"), KIMI_LADDER);
+    }
 
     #[test]
     fn a_published_per_model_ladder_overrides_the_family_guess() {
@@ -515,6 +534,11 @@ mod tests {
     fn rejecting_a_temperature_is_a_narrower_claim_than_having_a_rung() {
         // The conflation that caused the gap. Claude and Gemini take BOTH a rung and a
         // temperature; only OpenAI's line refuses the temperature outright.
+        assert!(model_rejects_temperature("subq::subq-savant-1.4"));
+        assert!(model_rejects_temperature("subq::subq-savant-latest"));
+        assert!(!model_rejects_temperature(
+            "openrouter::subq/subq-savant-1.4"
+        ));
         assert!(model_rejects_temperature("openai::gpt-5.6-luna"));
         assert!(model_rejects_temperature("codex-oauth::gpt-6-astra"));
         for id in ["anthropic::claude-opus-5", "gemini::gemini-3.8-flash"] {
