@@ -96,6 +96,10 @@ jobs:
       # [advisories].ignore). Real vulnerabilities are fixed via lockfile/dependency bumps and
       # are never ignored. The remaining exceptions are documented unmaintained-crate warnings
       # with no known vulnerability or compatible replacement.
+      # One exception, RUSTSEC-2026-0620 (curve25519-dalek), in code Forge does not build: the copy Forge compiles is 5.1.0 or newer, which is
+      # fixed. Cargo.lock also lists 4.1.3 through zipsign-api, an optional part of self_update that
+      # is not enabled, and 4.x has no patched release. cargo-deny has no such ignore and only checks
+      # crates in the build graph. Remove this once zipsign-api drops curve25519-dalek 4.
       - name: cargo audit
         run: |
           cargo audit --deny warnings \
@@ -106,7 +110,8 @@ jobs:
             --ignore RUSTSEC-2026-0371 \
             --ignore RUSTSEC-2026-0372 \
             --ignore RUSTSEC-2026-0441 \
-            --ignore RUSTSEC-2026-0543
+            --ignore RUSTSEC-2026-0543 \
+            --ignore RUSTSEC-2026-0620
           cargo audit --file vendor/genai-0.6.5/Cargo.lock --deny warnings \
             --ignore RUSTSEC-2024-0436 \
             --ignore RUSTSEC-2026-0441 \

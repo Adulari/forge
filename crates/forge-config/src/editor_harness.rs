@@ -28,10 +28,13 @@ pub(crate) fn group_and_label(path: &str) -> Option<(&'static str, &'static str)
         "harness.expert.triggers.stall" => Some(("Behaviour", "Expert on stalls")),
         "harness.expert.triggers.done" => Some(("Behaviour", "Expert at DONE")),
         "harness.expert.triggers.tool" => Some(("Behaviour", "Expert on request")),
+        "harness.expert.answer_questions" => Some(("Behaviour", "Expert answers questions")),
+        "harness.expert.answer_after_secs" => Some(("Behaviour", "Expert answers after")),
         "tui.session_strip" => Some(("Interface", "Session strip")),
         "tui.sidebar" => Some(("Interface", "Sidebar")),
         "anywhere.allow_ship_over_relay" => Some(("Anywhere", "Ship over Anywhere")),
         "pr_watch.queue" => Some(("PR Watch", "Merge queue")),
+        "pr_watch.shared_queue" => Some(("PR Watch", "Shared merge queue")),
         "pr_watch.review_on_error" => Some(("PR Watch", "Merge when the review fails")),
         "mesh.headless_outage_wait" => Some(("Mesh & Cost", "Headless runs wait out outages")),
         _ => None,
@@ -41,6 +44,7 @@ pub(crate) fn group_and_label(path: &str) -> Option<(&'static str, &'static str)
 pub(crate) fn options(path: &str) -> Option<Vec<&'static str>> {
     Some(match path {
         "harness.scouts" => vec!["off", "tool", "auto"],
+        "harness.expert.answer_questions" => vec!["off", "unattended"],
         "pr_watch.review_on_error" => vec!["allow", "block"],
         _ => return None,
     })
@@ -77,8 +81,11 @@ pub(crate) fn help(path: &str) -> Option<&'static str> {
         "harness.expert.triggers.stall" => "Consult the expert before Forge nudges or stops a turn that is going in circles.",
         "harness.expert.triggers.done" => "Send the DONE review to the expert instead of the advisor model.",
         "harness.expert.triggers.tool" => "Let the model call consult_expert with a question of its own.",
+        "harness.expert.answer_questions" => "off: an ask_user question waits for you. unattended: when nobody is attached and the question has waited the grace period, the expert answers it and says so in the transcript and a push. Never for permission prompts or questions about secrets, money or destructive actions. Needs an expert model. Default off.",
+        "harness.expert.answer_after_secs" => "Seconds a question waits, still unattended, before the expert answers it (default 300). An answer from you first always wins.",
         "harness.advisor.timeout_secs" => "Seconds before an advisor call is abandoned and the turn finishes as it would have (default 120).",
         "pr_watch.queue" => "Land merge-mode PRs one at a time per repository through the merge queue, each tested against the main the previous one produced. Off merges each PR on its own. Default on.",
+        "pr_watch.shared_queue" => "Let every daemon that watches PRs of the same GitHub repository take turns landing: the one landing holds a lease (a ref under refs/forge/merge-queue/ in that repository, renewed every minute, stale after ten) and the others hold their queue heads and show who is landing. If GitHub refuses the lease the daemon lands on its own with a warning. Needs the merge queue on. Default on.",
         "pr_watch.review_on_error" => "What a reviewer failure does to a PR about to merge. allow: merge anyway and note it. block: do not merge, retry the review, and block the PR after 3 failures on one head. Default allow.",
         "mesh.headless_outage_wait" => "Let a headless forge run wait out a provider outage (up to the outage wait, 8 hours) like chat and the daemon do. Off, it fails fast with end reason provider_down. forge run --wait-for-outage opts one run in. Default off.",
         "anywhere.allow_ship_over_relay" => "Let your paired phone ship while you are away: commit a session's files, push the branch (never forced), open or reuse the PR and queue it for merge, through the Anywhere relay. Off by default because it commits and pushes in your repositories without you at this machine. Switch it on from this machine only; the relay cannot change it.",
