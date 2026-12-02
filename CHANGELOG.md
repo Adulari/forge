@@ -6,6 +6,8 @@ All notable changes to Forge are documented here. The format follows
 
 ## [Unreleased]
 
+## [2.31.0] - 2026-12-02
+
 ### Added
 
 - SubQ Savant is a built-in provider: `forge auth subq`, then `subq::subq-savant-1.4` (or `subq-savant-latest`). Forge knows its full 4,000,000-token context window without any config, so long sessions are no longer cut down to the 32K guess, and automatic compaction waits for the window instead of folding the conversation at 217,600 tokens. Pricing is built in ($0.10 per million input tokens, $0.01 cached, $0.50 output), reasoning effort is sent as SubQ's own low, high or max (never off, which SubQ rejects), and Forge no longer fails every turn with "temperature must be 1". Replies get at least 16,000 output tokens so reasoning cannot swallow the answer. A very large first prompt is allowed minutes of silence before the first token instead of being dropped as stalled after two. SubQ's "model busy" (429) and "overloaded" (529) answers are retried, an empty balance is reported as an account problem, and a model your key may not use is skipped. If you registered SubQ yourself as a custom provider, the built-in one takes over; you can delete your block.
@@ -14,6 +16,10 @@ All notable changes to Forge are documented here. The format follows
 
 - Code-heavy turns no longer drop frontier models to a lower effort level they measure clearly worse at. Since Artificial Analysis stopped publishing a coding index, Forge estimates it from the intelligence index with a curve that flattens at the top, so rungs three intelligence points apart looked less than a point apart and fell inside the one-point band. Effort choice and model ranking now read the intelligence index wherever the coding index is only that estimate.
 - A test or daemon no longer hangs on shutdown when a terminal's shell, or something it started, keeps the terminal open. The terminal's reader, writer and exit watcher ran on the async runtime's blocking pool, which shutdown waits for; they now run on their own threads. This was the cause of an intermittent 80-minute CI hang in `serve_issues`.
+
+### Security
+
+- `pin-project-lite` moves from 0.2.17, which was yanked upstream, to 0.2.19.
 
 ## [2.30.0] - 2026-12-02
 
