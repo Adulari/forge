@@ -444,15 +444,12 @@ async fn run_agent_loop(
                     .complete(&active_model, &transcript, step_specs, &mut sink)
             };
             let idle = crate::effective_stream_idle(&*ctx.provider, &active_model, stream_idle);
+            let secs = ctx.config.mesh.first_event_timeout_secs;
+            let prompt = crate::completion_prefix_tokens(&transcript, step_specs);
             let first_event = if idle > stream_idle {
                 idle
             } else {
-                crate::first_event_deadline(
-                    &active_model,
-                    idle,
-                    std::time::Duration::from_secs(ctx.config.mesh.first_event_timeout_secs),
-                    crate::completion_prefix_tokens(&transcript, step_specs),
-                )
+                crate::first_event_deadline(&active_model, idle, secs, prompt)
             };
             match crate::stream_with_first_event_timeout(
                 completion,

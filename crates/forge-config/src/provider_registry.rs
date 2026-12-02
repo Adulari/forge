@@ -234,10 +234,6 @@ pub const CUSTOM_OPENAI_PROVIDERS: &[CustomProvider] = &[
         seed_models: &[],
     },
     CustomProvider {
-        // SubQ Savant: pay-per-token, OpenAI-compatible chat completions with a 4M-token window
-        // that `/models` does not report (it is known to Forge — see
-        // `forge_mesh::pricing::authoritative_context_limit`). Only `temperature: 1` is accepted,
-        // see `forge_types::effort::model_rejects_temperature`; reasoning cannot be turned off.
         namespace: "subq",
         endpoint: "https://api.subq.ai/v1/",
         env_var: "SUBQ_API_KEY",

@@ -71,7 +71,7 @@ async fn call_summarizer(
     // first-event and overall allowance as a normal turn, or the compaction that makes room dies
     // as "stalled" before the provider has read the prompt.
     let prefill_tokens = ((system.len() + payload.len()) / 3) as u64;
-    let first_event = crate::first_event_deadline(model, idle, idle, prefill_tokens);
+    let first_event = crate::first_event_deadline(model, idle, idle.as_secs(), prefill_tokens);
     let timeout = if first_event > idle {
         timeout.max(first_event.saturating_mul(2))
     } else {

@@ -223,15 +223,12 @@ pub(super) async fn request_provider_response(
             let stream_idle = crate::effective_stream_idle(&**provider, active_model, base_idle);
             // CLI bridges own a longer idle budget (process spawn, MCP boot, `--resume` load), so
             // the first-event deadline must not undercut it.
+            let secs = session.config.mesh.first_event_timeout_secs;
+            let prompt = completion_opts.response_chain_prefix_tokens;
             let first_event = if stream_idle > base_idle {
                 stream_idle
             } else {
-                crate::first_event_deadline(
-                    active_model,
-                    stream_idle,
-                    std::time::Duration::from_secs(session.config.mesh.first_event_timeout_secs),
-                    completion_opts.response_chain_prefix_tokens,
-                )
+                crate::first_event_deadline(active_model, stream_idle, secs, prompt)
             };
             let guarded = crate::stream_with_first_event_timeout(
                 fut,

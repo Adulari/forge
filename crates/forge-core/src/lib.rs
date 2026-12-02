@@ -4936,9 +4936,10 @@ where
 pub(crate) fn first_event_deadline(
     model: &str,
     idle: std::time::Duration,
-    configured: std::time::Duration,
+    configured_secs: u64,
     prompt_tokens: u64,
 ) -> std::time::Duration {
+    let configured = std::time::Duration::from_secs(configured_secs);
     let base = if configured.is_zero() || configured >= idle {
         idle
     } else {
@@ -10219,7 +10220,7 @@ mod tests {
     #[test]
     fn a_cold_multi_million_token_prompt_gets_a_longer_first_event_window() {
         let idle = std::time::Duration::from_secs(180);
-        let cfg = std::time::Duration::from_secs(120);
+        let cfg = 120;
         let secs = |d: std::time::Duration| d.as_secs();
         // Everyone else keeps the configured deadline, however large the prompt.
         assert_eq!(
