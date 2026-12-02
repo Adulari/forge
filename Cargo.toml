@@ -4,7 +4,7 @@ members = ["crates/*"]
 exclude = ["vendor/genai-0.6.5"]
 
 [workspace.package]
-version = "2.29.0"
+version = "2.30.0"
 edition = "2021"
 rust-version = "1.88"
 license = "AGPL-3.0-only"
