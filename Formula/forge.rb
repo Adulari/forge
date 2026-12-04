@@ -8,28 +8,28 @@
 class Forge < Formula
   desc "Multi-provider mesh AI coding CLI"
   homepage "https://github.com/Adulari/forge"
-  version "2.30.0"
+  version "2.31.0"
   license "AGPL-3.0-only"
 
   on_macos do
     on_arm do
       url "https://github.com/Adulari/forge/releases/download/v#{version}/forge-aarch64-apple-darwin.tar.gz"
-      sha256 "f55d3d531ba3078bad3bd4a66e22cbe5c6bb2e910196145319859b0211034b11"
+      sha256 "e7d0842ebdace29eb377a315fcc1eb5f3a293a78675e1f9e19c7983f4b1af13c"
     end
     on_intel do
       url "https://github.com/Adulari/forge/releases/download/v#{version}/forge-x86_64-apple-darwin.tar.gz"
-      sha256 "1fa03adb0f23339a52b4f85430cf7a029e5f31db9c83bfbd7ad57d2b56b9c16d"
+      sha256 "88dea6251eacb2255112e88cd093acbe138c0700d5ee167fe51c18eb2c1b1e3f"
     end
   end
 
   on_linux do
     on_intel do
       url "https://github.com/Adulari/forge/releases/download/v#{version}/forge-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "39feacfe25ac63bc8eb0bfe45812f3756c8fec19eea192f48c74e5fe2c44c5af"
+      sha256 "89f4ab4194422292266ff9ab5b7308e8895bc5f6cd9099258568b6f0d5848022"
     end
     on_arm do
       url "https://github.com/Adulari/forge/releases/download/v#{version}/forge-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "497f00da01541b627114068d16ba4a0b26ceaf8c620bdccf686feafb4423bee0"
+      sha256 "edec6a4d8fae4ed3b190082d29469b53bd9e8ed407693d77be7f6cc66669bd2d"
     end
   end
 

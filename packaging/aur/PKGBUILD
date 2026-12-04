@@ -3,7 +3,7 @@
 # binary, shell completions, and man page. Build-from-source users want a `forge` (source) AUR
 # package instead; this is the `-bin` variant.
 pkgname=forge-bin
-pkgver=2.30.0
+pkgver=2.31.0
 pkgrel=1
 pkgdesc="Fast, model-agnostic AI coding harness and CLI in Rust (prebuilt binary)"
 arch=('x86_64' 'aarch64')
@@ -20,8 +20,8 @@ source_aarch64=("forge-${pkgver}-aarch64.tar.gz::${url}/releases/download/v${pkg
 # Placeholders — run `updpkgsums` (pacman-contrib) against the published release to fill these,
 # or copy them from the release's checksums.txt. 'SKIP' disables verification; replace before
 # publishing to the AUR.
-sha256sums_x86_64=('39feacfe25ac63bc8eb0bfe45812f3756c8fec19eea192f48c74e5fe2c44c5af')
-sha256sums_aarch64=('497f00da01541b627114068d16ba4a0b26ceaf8c620bdccf686feafb4423bee0')
+sha256sums_x86_64=('89f4ab4194422292266ff9ab5b7308e8895bc5f6cd9099258568b6f0d5848022')
+sha256sums_aarch64=('edec6a4d8fae4ed3b190082d29469b53bd9e8ed407693d77be7f6cc66669bd2d')
 
 package() {
     local _dir="${srcdir}/forge-${CARCH}-unknown-linux-gnu"
