@@ -405,19 +405,27 @@ fn shrinking_by_more_than_half_is_refused() {
         .collect();
     std::fs::write(&previous, build_mirror(&big, 1, 1).to_string()).unwrap();
     let small = build_mirror(&big[..3], 2, 2);
-    let err = export_checked(&small, Some(&previous))
+    let err = export_checked(&small, Some(&previous), false)
         .unwrap_err()
         .to_string();
     assert!(err.contains("refusing to publish"), "{err}");
     assert_eq!(
-        export_checked(&build_mirror(&big, 2, 2), Some(&previous)).unwrap(),
+        export_checked(&build_mirror(&big, 2, 2), Some(&previous), false).unwrap(),
         10
     );
 
+    std::fs::write(&previous, build_mirror(&big, 1, 1).to_string()).unwrap();
+    assert_eq!(
+        export_checked(&small, Some(&previous), true).unwrap(),
+        3,
+        "allow_shrink bypasses the baseline"
+    );
+    assert!(export_checked(&build_mirror(&[], 1, 1), Some(&previous), true).is_err());
+
     std::fs::write(&previous, "garbage").unwrap();
-    assert!(export_checked(&small, Some(&previous)).is_ok());
-    assert!(export_checked(&small, Some(&dir.path().join("missing.json"))).is_ok());
-    assert!(export_checked(&build_mirror(&[], 1, 1), None).is_err());
+    assert!(export_checked(&small, Some(&previous), false).is_ok());
+    assert!(export_checked(&small, Some(&dir.path().join("missing.json")), false).is_ok());
+    assert!(export_checked(&build_mirror(&[], 1, 1), None, false).is_err());
 }
 
 #[test]

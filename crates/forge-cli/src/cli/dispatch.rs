@@ -430,7 +430,8 @@ pub(crate) async fn dispatch(command: Command) -> Result<()> {
             refresh,
             export_mirror,
             previous,
-        } => benchmarks_cmd(refresh, export_mirror, previous).await,
+            allow_shrink,
+        } => benchmarks_cmd(refresh, export_mirror, previous, allow_shrink).await,
         Command::Local { sub } => local_cmd(sub).await,
         Command::Doctor { fix } => {
             let fails = doctor::run(fix).await?;

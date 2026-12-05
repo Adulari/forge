@@ -113,3 +113,44 @@ fn a_mixed_unrated_and_rated_feed_keeps_real_values_and_flags_estimates() {
     assert_eq!((r[0].2, r[0].3), (78.0, false));
     assert!(r[1].3);
 }
+
+#[tokio::test]
+async fn a_rate_limited_page_is_retried_after_the_advertised_wait() {
+    let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let seen = calls.clone();
+    let body = page(1, false, &model("A", 50.0));
+    let server = serve(Arc::new(move |_: &str| {
+        if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+            http(
+                429,
+                &[("retry-after", "0")],
+                r#"{"error":"Rate limit exceeded"}"#,
+            )
+        } else {
+            http(200, &[], &body)
+        }
+    }))
+    .await;
+    let rows = fetch_api(&format!("{}/free", server.base), "k")
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn a_persistent_rate_limit_still_surfaces_as_an_error() {
+    let server = serve(Arc::new(|_: &str| {
+        http(
+            429,
+            &[("retry-after", "0")],
+            r#"{"error":"Rate limit exceeded"}"#,
+        )
+    }))
+    .await;
+    let err = fetch_api(&format!("{}/free", server.base), "k")
+        .await
+        .unwrap_err();
+    assert!(err.contains("429"), "{err}");
+    assert_eq!(server.hits("/free"), 1 + RATE_LIMIT_RETRIES as usize);
+}
