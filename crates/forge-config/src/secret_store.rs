@@ -163,6 +163,11 @@ pub fn set_all(key: &str, value: &str) -> Result<(), ConfigError> {
     memory::set_all(key, value)
 }
 
+#[cfg(any(not(feature = "test-secrets"), test))]
+mod keyring_io;
+#[cfg(any(not(feature = "test-secrets"), test))]
+use keyring_io::{kr_delete, kr_read, kr_write};
+
 /// Store `value` under `key`: OS keyring first, encrypted file on keyring failure/unavailability.
 #[cfg(not(feature = "test-secrets"))]
 pub fn set(key: &str, value: &str) -> Result<(), ConfigError> {
@@ -180,20 +185,39 @@ pub fn set(key: &str, value: &str) -> Result<(), ConfigError> {
 
 #[cfg(any(not(feature = "test-secrets"), test))]
 fn set_inner(key: &str, value: &str) -> Result<(), ConfigError> {
-    if keyring_available() {
-        let key = key.to_string();
-        let value = value.to_string();
-        if matches!(
-            keyring_call("write", move || {
-                keyring::Entry::new(KEYRING_SERVICE, &key)
-                    .and_then(|entry| entry.set_password(&value))
-            }),
-            Some(Ok(()))
-        ) {
-            return Ok(());
-        }
+    let stored = keyring_available() && keyring_store(key, value);
+    if stored {
+        return Ok(());
     }
-    file_set(key, value)
+    let result = file_set(key, value);
+    // `get` reads the keyring first: an older copy left there would shadow the file forever.
+    if result.is_ok() && keyring_available() {
+        keyring_drop(key);
+    }
+    result
+}
+
+/// Write `value` to the keyring and read it back. A Secret Service that mangles the value (a
+/// multi-line key list cut at the first newline) must not keep a copy that `get` prefers over the
+/// file: on a mismatch the entry is deleted and `false` returned so the caller stores the file copy.
+#[cfg(any(not(feature = "test-secrets"), test))]
+fn keyring_store(key: &str, value: &str) -> bool {
+    if !matches!(kr_write(key, value), Some(Ok(()))) {
+        return false;
+    }
+    if matches!(kr_read(key), Some(Ok(v)) if v == value) {
+        return true;
+    }
+    tracing::warn!(
+        "OS keyring did not return secret `{key}` as written — using the encrypted file"
+    );
+    keyring_drop(key);
+    false
+}
+
+#[cfg(any(not(feature = "test-secrets"), test))]
+fn keyring_drop(key: &str) {
+    let _ = kr_delete(key);
 }
 
 /// Read the secret for `key`: env-independent. Keyring first, then the encrypted file.
@@ -248,10 +272,7 @@ pub fn get_each(key: &str) -> Vec<String> {
 fn each_get(key: &str) -> Vec<String> {
     let mut found = Vec::new();
     if keyring_available() {
-        let name = key.to_string();
-        if let Some(Ok(v)) = keyring_call("read", move || {
-            keyring::Entry::new(KEYRING_SERVICE, &name).and_then(|entry| entry.get_password())
-        }) {
+        if let Some(Ok(v)) = kr_read(key) {
             if !v.is_empty() {
                 found.push(v);
             }
@@ -286,19 +307,11 @@ fn all_set(key: &str, value: &str) -> Result<(), ConfigError> {
     if keyring_holds && file_get(key).as_deref() == Some(value) {
         return Ok(());
     }
-    let mut stored = false;
-    if keyring_available() {
-        let name = key.to_string();
-        let secret = value.to_string();
-        stored |= matches!(
-            keyring_call("write", move || {
-                keyring::Entry::new(KEYRING_SERVICE, &name)
-                    .and_then(|entry| entry.set_password(&secret))
-            }),
-            Some(Ok(()))
-        );
-    }
+    let stored = keyring_available() && keyring_store(key, value);
     let file = file_set(key, value);
+    if !stored && file.is_ok() && keyring_available() {
+        keyring_drop(key);
+    }
     let result = match (stored, file) {
         (_, Ok(())) => Ok(()),
         (true, Err(error)) => {
@@ -315,10 +328,7 @@ fn all_set(key: &str, value: &str) -> Result<(), ConfigError> {
 
 #[cfg(any(not(feature = "test-secrets"), test))]
 fn keyring_value(key: &str) -> Option<String> {
-    let key = key.to_string();
-    match keyring_call("read", move || {
-        keyring::Entry::new(KEYRING_SERVICE, &key).and_then(|entry| entry.get_password())
-    }) {
+    match kr_read(key) {
         Some(Ok(v)) if !v.is_empty() => Some(v),
         _ => None,
     }
@@ -327,10 +337,7 @@ fn keyring_value(key: &str) -> Option<String> {
 #[cfg(any(not(feature = "test-secrets"), test))]
 fn get_uncached(key: &str) -> Option<String> {
     if keyring_available() {
-        let key = key.to_string();
-        if let Some(Ok(v)) = keyring_call("read", move || {
-            keyring::Entry::new(KEYRING_SERVICE, &key).and_then(|entry| entry.get_password())
-        }) {
+        if let Some(Ok(v)) = kr_read(key) {
             if !v.is_empty() {
                 return Some(v);
             }
@@ -437,10 +444,7 @@ pub fn delete(key: &str) -> Result<bool, ConfigError> {
 fn delete_inner(key: &str) -> Result<bool, ConfigError> {
     let mut removed = false;
     if keyring_available() {
-        let key = key.to_string();
-        match keyring_call("delete", move || {
-            keyring::Entry::new(KEYRING_SERVICE, &key).and_then(|entry| entry.delete_credential())
-        }) {
+        match kr_delete(key) {
             Some(Ok(())) => removed = true,
             Some(Err(keyring::Error::NoEntry)) => {}
             Some(Err(_)) | None => {} // unreachable/timed out — fall through to the file store
@@ -544,6 +548,16 @@ fn keyring_call<T: Send + 'static>(
     result
 }
 
+#[cfg(test)]
+fn test_keyring_installed() -> bool {
+    fake_keyring::installed()
+}
+
+#[cfg(all(not(test), not(feature = "test-secrets")))]
+fn test_keyring_installed() -> bool {
+    false
+}
+
 /// Whether the OS keyring backend is reachable — probed ONCE, with a timeout, and cached for the
 /// process. This exists because on some boxes (WSL / headless Linux with an activatable-but-dead
 /// `org.freedesktop.secrets`) a keyring call **blocks forever** instead of returning an error,
@@ -555,7 +569,7 @@ fn keyring_call<T: Send + 'static>(
 fn keyring_available() -> bool {
     // Unit tests drive the real file path; they must never probe or write the user's keyring.
     if cfg!(test) {
-        return false;
+        return test_keyring_installed();
     }
     if KEYRING_TIMED_OUT.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
@@ -802,6 +816,9 @@ fn file_delete(key: &str) -> Result<bool, ConfigError> {
 // =============================================================================================
 
 #[cfg(test)]
+mod fake_keyring;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -912,6 +929,92 @@ mod tests {
         assert_eq!(cached_get("slot-set-all").as_deref(), Some("new"));
         assert_eq!(each_get("slot-set-all"), vec!["new".to_string()]);
         assert!(change_stamp().is_some());
+    }
+
+    use fake_keyring::Quirk;
+
+    fn add_key(provider: &str, key: &str) -> usize {
+        let mut keys: Vec<String> = get_uncached(provider)
+            .map(|s| s.split('\n').map(str::to_string).collect())
+            .unwrap_or_default();
+        if !keys.iter().any(|k| k == key) {
+            keys.push(key.to_string());
+        }
+        set_inner(provider, &keys.join("\n")).unwrap();
+        keys.len()
+    }
+
+    fn listed(provider: &str) -> Vec<String> {
+        cached_get(provider)
+            .map(|s| s.split('\n').map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+
+    fn remove_key(provider: &str, key: &str) {
+        let kept: Vec<String> = listed(provider).into_iter().filter(|k| k != key).collect();
+        read_cache().invalidate(provider);
+        set_inner(provider, &kept.join("\n")).unwrap();
+        read_cache().invalidate(provider);
+    }
+
+    fn assert_two_keys_survive(quirk: Quirk) {
+        let _dir = isolated_file_store();
+        fake_keyring::install(quirk);
+        assert_eq!(add_key("slot-multi", "key-one"), 1);
+        assert_eq!(add_key("slot-multi", "key-two"), 2);
+        read_cache().invalidate("slot-multi");
+        assert_eq!(listed("slot-multi"), vec!["key-one", "key-two"]);
+        assert_eq!(fresh_get("slot-multi").as_deref(), Some("key-one\nkey-two"));
+        assert_eq!(
+            fake_keyring::held("slot-multi"),
+            None,
+            "a keyring copy that cannot hold the list must not shadow the file"
+        );
+        remove_key("slot-multi", "key-one");
+        assert_eq!(listed("slot-multi"), vec!["key-two"]);
+    }
+
+    #[test]
+    fn a_keyring_that_truncates_at_the_newline_does_not_hide_the_second_key() {
+        assert_two_keys_survive(Quirk::TruncateAtNewline);
+        assert_eq!(
+            fake_keyring::held("slot-multi").as_deref(),
+            Some("key-two"),
+            "once the list is one line again the keyring holds it faithfully"
+        );
+    }
+
+    #[test]
+    fn a_keyring_that_rejects_multiline_writes_loses_its_stale_one_key_copy() {
+        assert_two_keys_survive(Quirk::RejectMultiline);
+        assert_eq!(fake_keyring::held("slot-multi").as_deref(), Some("key-two"));
+    }
+
+    #[test]
+    fn set_all_drops_a_stale_keyring_copy_when_the_keyring_rejects_the_write() {
+        let _dir = isolated_file_store();
+        fake_keyring::install(Quirk::RejectMultiline);
+        all_set("slot-all", "one").unwrap();
+        all_set("slot-all", "one\ntwo").unwrap();
+        assert_eq!(fake_keyring::held("slot-all"), None);
+        assert_eq!(each_get("slot-all"), vec!["one\ntwo".to_string()]);
+    }
+
+    #[test]
+    fn a_single_line_secret_still_lands_in_a_faithful_keyring() {
+        let _dir = isolated_file_store();
+        fake_keyring::install(Quirk::TruncateAtNewline);
+        set_inner("slot-single", "only-key").unwrap();
+        assert_eq!(
+            fake_keyring::held("slot-single").as_deref(),
+            Some("only-key")
+        );
+        assert_eq!(file_get("slot-single"), None, "no file copy needed");
+        fake_keyring::install(Quirk::None);
+        assert_eq!(add_key("slot-faithful", "a"), 1);
+        assert_eq!(add_key("slot-faithful", "b"), 2);
+        assert_eq!(fake_keyring::held("slot-faithful").as_deref(), Some("a\nb"));
+        assert_eq!(file_get("slot-faithful"), None);
     }
 
     #[test]
