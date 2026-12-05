@@ -163,6 +163,23 @@ jobs:
             gh issue create --title "$TITLE" --body-file body.md
           fi
 
+      - name: Close the tracking issue after a clean run
+        if: always() && steps.hunt.outputs.status == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TITLE: Flaky tests detected by the scheduled flake hunt
+        run: |
+          set -euo pipefail
+          # The report step above only ever opens or comments; without this a fixed flake leaves
+          # the issue open forever (#1444). A later flake opens a fresh issue.
+          number=$(gh issue list --state open --limit 100 --json number,title \
+            --jq '[.[] | select(.title == env.TITLE)] | .[0].number // empty')
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "Clean flake hunt: $RUN_URL. Closing; a new flake reopens tracking in a fresh issue."
+            gh issue close "$number" --reason completed
+          fi
+
       - name: Fail the run so a flake is visible in the Actions list
         if: always() && steps.hunt.outputs.status != '0'
         run: exit 1
