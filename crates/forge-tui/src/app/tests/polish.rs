@@ -115,3 +115,26 @@ fn tui_prefs_clamp_the_wheel_speed() {
     assert_eq!(app.scroll_step(), 20);
     assert_eq!(app.polish.cursor, CursorShape::Underline);
 }
+
+fn status_row(app: &App, width: u16) -> String {
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 1)).unwrap();
+    term.draw(|f| crate::app::render::status_line::render_statusline(f, f.area(), app))
+        .unwrap();
+    let buf = term.backend().buffer().clone();
+    (0..width)
+        .map(|x| buf[(x, 0)].symbol().to_string())
+        .collect()
+}
+
+#[test]
+fn a_failing_daemon_shows_a_chip_that_shrinks_and_never_overflows() {
+    let mut a = app();
+    assert!(!status_row(&a, 120).contains("daemon"));
+    a.daemon_failing = Some(3);
+    assert!(status_row(&a, 120).contains("daemon failing x3"));
+    for w in 1..=120 {
+        status_row(&a, w);
+    }
+    a.daemon_failing = None;
+    assert!(!status_row(&a, 120).contains("daemon"));
+}

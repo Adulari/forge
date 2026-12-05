@@ -519,6 +519,13 @@ fn fit_row(app: &App, width: u16) -> Fitted {
         let need =
             spans_width(&left) + spans_width(&right) + margin + usize::from(!right.is_empty()) * 2;
         if need <= width as usize {
+            let mut right = right;
+            if let Some(chip) = daemon_chip(app, width as usize - need) {
+                if !right.is_empty() {
+                    right.insert(0, Span::raw("  "));
+                }
+                right.insert(0, chip);
+            }
             return Fitted {
                 left,
                 right,
@@ -568,6 +575,19 @@ fn widget_spans(
         spans.extend(item.spans);
     }
     Some(spans)
+}
+
+/// The failing-daemon chip, long form when there is room and a bare mark otherwise; `None` when
+/// the daemon is fine or even the mark does not fit.
+fn daemon_chip(app: &App, room: usize) -> Option<Span<'static>> {
+    let failures = app.daemon_failing?;
+    let long = format!("{} daemon failing x{failures}", g().warn);
+    let short = format!("{} daemon", g().warn);
+    let mark = g().warn.to_string();
+    [long, short, mark]
+        .into_iter()
+        .find(|text| text.width() + 2 <= room)
+        .map(|text| Span::styled(text, styles::warn()))
 }
 
 pub(crate) fn render_statusline(frame: &mut Frame, area: Rect, app: &App) {

@@ -80,8 +80,14 @@ fn gather() -> (Vec<ProviderInfo>, Vec<String>) {
 
 pub(crate) fn open(app: &mut forge_tui::App, keep: Option<&str>) {
     let (providers, disabled) = gather();
-    let rows = rows(&providers, &disabled);
+    show(app, rows(&providers, &disabled), keep);
+}
+
+/// Put `rows` on the picker, or close it when nothing is left: an empty menu must not leave the
+/// rows (and the key) that were just removed on screen.
+fn show(app: &mut forge_tui::App, rows: Vec<PickerRow>, keep: Option<&str>) {
     if rows.is_empty() {
+        app.picker.close();
         app.note("access: no provider keys stored and nothing disabled (set a key with `forge auth <provider>`)");
         return;
     }
@@ -156,7 +162,7 @@ pub(crate) fn delete(app: &mut forge_tui::App, row: &PickerRow) {
         )),
         Err(error) => app.note(&format!("access: {error}")),
     }
-    open(app, None);
+    open(app, Some(&format!("provider:{provider}")));
 }
 
 #[cfg(test)]
@@ -197,5 +203,15 @@ mod tests {
         assert!(rows[3].title.starts_with("[off]"));
         assert!(rows[3].subtitle.contains("switches it on"));
         assert!(rows[4].subtitle.contains("environment"));
+    }
+
+    #[test]
+    fn removing_the_last_row_closes_the_menu_instead_of_leaving_the_old_rows() {
+        let mut app = forge_tui::App::default();
+        let before = rows(&[info("openai", &["…AAA1"], false)], &[]);
+        show(&mut app, before, None);
+        assert_eq!(app.picker.kind, Some(PickerKind::Access));
+        show(&mut app, rows(&[info("openai", &[], false)], &[]), None);
+        assert_eq!(app.picker.kind, None, "nothing left to show");
     }
 }
