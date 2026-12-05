@@ -49,6 +49,7 @@ pub use job_view::{job_tail, job_views, stop_job, JobView};
 pub use live::{scope_live_tail, LiveTail, LIVE_TAIL_LINES};
 mod poll;
 mod proc_util;
+mod survivors;
 mod wait;
 mod watch;
 pub use background::{scope_job_exit_sink, JobExit, JobExitSink, JobMatch};
