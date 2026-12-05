@@ -237,6 +237,7 @@ fn claude_migration(
     if dry_run {
         println!("Claude Code import plan (nothing is written):");
         println!("{}", cc_migrate::render(&plan, None, !hooks));
+        print_installed_plugins(home);
         return Ok(());
     }
     let only: std::collections::HashSet<String> = plan
@@ -247,7 +248,20 @@ fn claude_migration(
     let applied = cc_migrate::apply(&ctx, &plan, Some(&only));
     println!("Claude Code hooks, memory and settings:");
     println!("{}", cc_migrate::render(&plan, Some(&applied), !hooks));
+    print_installed_plugins(home);
     Ok(())
+}
+
+/// Claude Code plugins on this machine and the command that installs each; never installed here.
+fn print_installed_plugins(home: &std::path::Path) {
+    let found = super::cc_plugin::discover_installed(home);
+    if found.is_empty() {
+        return;
+    }
+    println!("Claude Code plugins found (not installed; run the command under one to install it):");
+    for line in found {
+        println!("{line}");
+    }
 }
 
 /// Copy `*.md` files from `src` into `dst`, skipping any that already exist. Updates `counts`.
@@ -346,7 +360,7 @@ pub(crate) fn copy_catalog_assets(
 
 /// A name from imported frontmatter is hostile input: only plain relative components may become
 /// part of a destination path (no `..`, no absolute or prefixed paths).
-fn safe_relative(name: &str) -> bool {
+pub(crate) fn safe_relative(name: &str) -> bool {
     !name.is_empty()
         && std::path::Path::new(name)
             .components()
