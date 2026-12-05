@@ -473,9 +473,10 @@ pub(crate) async fn benchmarks_cmd(
     refresh: bool,
     export_mirror: Option<std::path::PathBuf>,
     previous: Option<std::path::PathBuf>,
+    allow_shrink: bool,
 ) -> Result<()> {
     if let Some(path) = export_mirror {
-        return benchmarks::export_mirror(&path, previous.as_deref()).await;
+        return benchmarks::export_mirror(&path, previous.as_deref(), allow_shrink).await;
     }
     forge_config::inject_provider_keys();
     let config = super::load_config()?;

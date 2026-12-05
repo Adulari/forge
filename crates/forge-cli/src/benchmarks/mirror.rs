@@ -170,7 +170,7 @@ pub(super) async fn fetch_mirror(
 /// `forge benchmarks --export-mirror PATH [--previous PATH]`: fetch the feed with the key in the
 /// environment, transform it to the published schema, validate it, and write it. Fails without
 /// writing when the result is not safe to publish.
-pub(crate) async fn export(path: &Path, previous: Option<&Path>) -> Result<()> {
+pub(crate) async fn export(path: &Path, previous: Option<&Path>, allow_shrink: bool) -> Result<()> {
     let Some(key) = forge_config::benchmark_api_key() else {
         bail!("ARTIFICIALANALYSIS_API_KEY is not set");
     };
@@ -178,7 +178,7 @@ pub(crate) async fn export(path: &Path, previous: Option<&Path>) -> Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("the Artificial Analysis API fetch failed: {e}"))?;
     let doc = build_mirror(&rows, now(), now());
-    let published = export_checked(&doc, previous)?;
+    let published = export_checked(&doc, previous, allow_shrink)?;
     std::fs::write(path, serde_json::to_vec_pretty(&doc)?)
         .with_context(|| format!("writing {}", path.display()))?;
     println!("exported {published} models to {}", path.display());
@@ -186,9 +186,13 @@ pub(crate) async fn export(path: &Path, previous: Option<&Path>) -> Result<()> {
 }
 
 /// Validate a built document (and its size against the previous publish); returns the model count.
-pub(super) fn export_checked(doc: &Value, previous: Option<&Path>) -> Result<usize> {
+pub(super) fn export_checked(
+    doc: &Value,
+    previous: Option<&Path>,
+    allow_shrink: bool,
+) -> Result<usize> {
     let parsed = parse_mirror(&doc.to_string()).context("exported document failed validation")?;
-    if let Some(prev) = previous.filter(|p| p.exists()) {
+    if let Some(prev) = previous.filter(|p| !allow_shrink && p.exists()) {
         let body =
             std::fs::read_to_string(prev).with_context(|| format!("reading {}", prev.display()))?;
         // An unreadable previous publish is no baseline, not a reason to block publishing.

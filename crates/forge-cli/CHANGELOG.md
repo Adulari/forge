@@ -17,6 +17,7 @@ All notable changes to Forge are documented here. The format follows
 - Forge Desktop on Linux with no display (no `DISPLAY` or `WAYLAND_DISPLAY`, an SSH or headless session) now prints a one-line explanation and exits with status 1 instead of panicking with "Failed to initialize gtk backend!", and that panic is no longer filed as an automatic bug report (#1855).
 - Forge Desktop no longer risks the Windows "cannot move state from Destroyed" panic on quit: the tray icon and global shortcut are removed before the event loop shuts down, and background update tasks stop touching the app once shutdown has begun (#1856).
 - A turn that a loop guard ended, and the architect's plan phase, no longer die as "stalled" when the session model is SubQ Savant and the conversation is huge. Both send the whole transcript, so they now get the same minutes-long first-token allowance as a normal turn instead of the 3-minute idle window.
+- The `benchmarks-mirror` workflow, red for days, recovers: a 429 from the Artificial Analysis feed is retried (honouring `Retry-After`) instead of failing the run, and a manual run with `allow_shrink` publishes a feed that legitimately holds under half the previously published models, which the truncation guard otherwise refused forever (704 published rows from the old feed against 165 now). The stale benchmark data on forge.adulari.dev is refreshed once that run lands (`crates/forge-cli/src/benchmarks.rs`, `.github/workflows/benchmarks-mirror.yml`).
 
 ## [2.31.0] - 2026-12-02
 

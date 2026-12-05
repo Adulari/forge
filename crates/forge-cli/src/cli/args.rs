@@ -801,6 +801,10 @@ pub(crate) enum Command {
         /// With `--export-mirror`: the previously published document, to reject a truncated feed.
         #[arg(long, hide = true, value_name = "PATH", requires = "export_mirror")]
         previous: Option<std::path::PathBuf>,
+        /// With `--previous`: publish even when the feed holds under half the previous
+        /// document's models (the feed legitimately shrank, e.g. AA retired model variants).
+        #[arg(long, hide = true, requires = "previous")]
+        allow_shrink: bool,
     },
     /// Manage local LLMs (Ollama): detect specs, install/run a Gemma model that fits, list/start.
     Local {

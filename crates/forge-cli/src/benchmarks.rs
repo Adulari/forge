@@ -46,6 +46,11 @@ const API_URL: &str = "https://artificialanalysis.ai/api/v2/language/models/free
 /// Safety bound on pages followed per fetch (the list was 2 pages of 200 at the time of writing;
 /// the free tier has 100 requests per 24 h).
 const MAX_PAGES: u32 = 10;
+/// A 429 from the feed (seen in the mirror workflow) is retried this many times per page, waiting
+/// the server's `Retry-After` (capped) or `RATE_LIMIT_BACKOFF_SECS` times the attempt number.
+const RATE_LIMIT_RETRIES: u32 = 4;
+const RATE_LIMIT_BACKOFF_SECS: u64 = 20;
+const RATE_LIMIT_MAX_WAIT_SECS: u64 = 120;
 
 fn now() -> i64 {
     SystemTime::now()
@@ -231,18 +236,33 @@ async fn fetch_api(url: &str, key: &str) -> Result<Vec<Row>, String> {
     for page in 1..=MAX_PAGES {
         let sep = if url.contains('?') { '&' } else { '?' };
         let page_url = format!("{url}{sep}page={page}");
-        let resp = client
-            .get(&page_url)
-            .header("x-api-key", key)
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await
-            .map_err(|e| format!("request to {url} failed: {e}"))?;
-        let status = resp.status();
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| format!("reading the response from {url} failed: {e}"))?;
+        let mut attempt = 0;
+        let (status, body) = loop {
+            let resp = client
+                .get(&page_url)
+                .header("x-api-key", key)
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await
+                .map_err(|e| format!("request to {url} failed: {e}"))?;
+            let status = resp.status();
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok());
+            let body = resp
+                .text()
+                .await
+                .map_err(|e| format!("reading the response from {url} failed: {e}"))?;
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < RATE_LIMIT_RETRIES {
+                attempt += 1;
+                let wait = retry_after.unwrap_or(RATE_LIMIT_BACKOFF_SECS * u64::from(attempt));
+                tokio::time::sleep(Duration::from_secs(wait.min(RATE_LIMIT_MAX_WAIT_SECS))).await;
+                continue;
+            }
+            break (status, body);
+        };
         if !status.is_success() {
             let snippet: String = body.chars().take(200).collect();
             return Err(format!(
