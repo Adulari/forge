@@ -112,7 +112,8 @@ pub(super) fn perform(
         IdeAction::Input(id, json) => pool.send(&id, &json),
         IdeAction::Watch(id) => pool.sync(&id.into_iter().collect::<Vec<_>>()),
         IdeAction::SaveReviewed(json) => {
-            tokio::task::spawn_blocking(move || save_marks(&json));
+            let cwd = api.cwd.clone();
+            tokio::task::spawn_blocking(move || save_marks(&cwd, &json));
         }
         IdeAction::SavePrefs(json) => {
             tokio::task::spawn_blocking(move || save_prefs(&json));

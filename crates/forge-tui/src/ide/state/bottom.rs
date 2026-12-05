@@ -86,6 +86,21 @@ impl IdeApp {
         }]
     }
 
+    /// IDE mode was reopened: every request that was in flight answered into the old event
+    /// channel and is lost, so forget it and ask again for what is on screen.
+    pub fn reopen(&mut self) -> Vec<IdeAction> {
+        self.inflight.clear();
+        let mut actions = Vec::new();
+        if let Some(edit) = self.tools.edit.as_mut() {
+            edit.saving = false;
+            if edit.loading {
+                actions.extend(self.reload_edit());
+            }
+        }
+        actions.extend(self.ensure_diff());
+        actions
+    }
+
     /// Run `command` in the terminal tab, opening it first (Continue in Claude Code).
     pub fn open_terminal_with(&mut self, session: &str) -> Vec<IdeAction> {
         self.bottom_open = true;

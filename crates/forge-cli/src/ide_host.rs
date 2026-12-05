@@ -364,14 +364,27 @@ pub(crate) fn classify(error: CallError) -> HunkFailure {
 // Reviewed marks
 // ---------------------------------------------------------------------------
 
-fn marks_path() -> Option<PathBuf> {
-    forge_config::data_dir().map(|dir| dir.join(MARKS_FILE))
+/// One file per project: the daemon's `unattributed` group has the same session id in every
+/// project, so a shared file let one project's changes prune another's marks.
+fn marks_file_name(cwd: &str) -> String {
+    format!(
+        "tui-ide-reviewed-{}.json",
+        forge_tui::ide::model::fingerprint(&[cwd])
+    )
 }
 
-fn load_marks() -> forge_tui::ide::model::ReviewedMarks {
-    marks_path()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .map(|raw| forge_tui::ide::model::marks_from_json(&raw))
+fn marks_path(cwd: &str) -> Option<PathBuf> {
+    forge_config::data_dir().map(|dir| dir.join(marks_file_name(cwd)))
+}
+
+/// This project's marks, else the single shared file earlier versions wrote (it is only read:
+/// the next save lands in the project's own file).
+fn load_marks(cwd: &str) -> forge_tui::ide::model::ReviewedMarks {
+    let own = marks_path(cwd).and_then(|path| std::fs::read_to_string(path).ok());
+    let raw = own.or_else(|| {
+        forge_config::data_dir().and_then(|dir| std::fs::read_to_string(dir.join(MARKS_FILE)).ok())
+    });
+    raw.map(|raw| forge_tui::ide::model::marks_from_json(&raw))
         .unwrap_or_default()
 }
 
@@ -394,8 +407,8 @@ fn save_prefs(json: &str) {
     let _ = std::fs::write(path, json);
 }
 
-fn save_marks(json: &str) {
-    let Some(path) = marks_path() else { return };
+fn save_marks(cwd: &str, json: &str) {
+    let Some(path) = marks_path(cwd) else { return };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -420,7 +433,7 @@ pub(crate) struct IdeHost {
 impl IdeHost {
     pub(crate) fn new(cwd: &str, base: String, token: String) -> Self {
         let mut app = IdeApp::new(cwd, now_unix());
-        app.apply(IdeEvent::Reviewed(load_marks()));
+        app.apply(IdeEvent::Reviewed(load_marks(cwd)));
         app.apply(IdeEvent::Prefs {
             coach_seen: load_prefs(),
         });
@@ -487,6 +500,7 @@ impl IdeHost {
         let _ = refresh_tx.send(());
         let mut pending: Vec<IdeAction> = self.app.sync_watch();
         pending.extend(self.app.reconnect_terminal());
+        pending.extend(self.app.reopen());
         pending.push(IdeAction::RefreshChanges);
         let mut runtime = Runtime::default();
         let mut tick = tokio::time::interval(TICK);
@@ -869,6 +883,12 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("no forge serve daemon"), "{err}");
+    }
+
+    #[test]
+    fn each_project_keeps_its_own_marks_file() {
+        assert_ne!(marks_file_name("/work/a"), marks_file_name("/work/b"));
+        assert_eq!(marks_file_name("/work/a"), marks_file_name("/work/a"));
     }
 
     #[test]

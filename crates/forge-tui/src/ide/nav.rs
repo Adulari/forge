@@ -301,7 +301,11 @@ impl IdeApp {
                 self.route_session(&open.session_id),
                 parsed.wire.path.clone(),
                 format!("hunk {}", hunk.header),
-                vec![undo_step_for_hunk(&parsed.wire.path, hunk)],
+                vec![undo_step_for_hunk(
+                    &parsed.wire.path,
+                    &parsed.wire.kind,
+                    hunk,
+                )],
             )
         });
         vec![IdeAction::Hunk {

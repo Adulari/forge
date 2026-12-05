@@ -223,6 +223,14 @@ pub struct QueueGroup {
     pub rows: Vec<QueueRow>,
 }
 
+/// The tie-break `localeCompare` gives the app: letters compare without regard to case, and
+/// lowercase comes first when only case differs. (Not the full ICU collation.)
+fn locale_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    a.to_lowercase()
+        .cmp(&b.to_lowercase())
+        .then_with(|| b.cmp(a))
+}
+
 fn tier_of(agent: &QueueAgent, file: &ChangedFile, marks: &ReviewedMarks) -> Tier {
     if agent.waiting {
         Tier::Waiting
@@ -300,7 +308,7 @@ pub fn build_queue(
                 .cmp(&b.tier)
                 .then_with(|| a.file.risk_rank().cmp(&b.file.risk_rank()))
                 .then_with(|| (b.file.adds + b.file.dels).cmp(&(a.file.adds + a.file.dels)))
-                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| locale_cmp(&a.path, &b.path))
         });
         let (mut adds, mut dels, mut reviewed, mut conflicts) = (0, 0, 0, 0);
         for row in &rows {
@@ -337,7 +345,7 @@ pub fn build_queue(
         a.tier
             .cmp(&b.tier)
             .then_with(|| last(&b.session_id).cmp(&last(&a.session_id)))
-            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| locale_cmp(&a.name, &b.name))
     });
     groups
 }
@@ -488,6 +496,21 @@ mod tests {
         let groups = build_queue(&[agent("a", vec![b, a, big])], &ReviewedMarks::new(), None);
         let paths: Vec<&str> = groups[0].rows.iter().map(|r| r.path.as_str()).collect();
         assert_eq!(paths, ["big.ts", "a.ts", "b.ts"]);
+    }
+
+    #[test]
+    fn path_ties_ignore_case_like_the_apps_locale_compare() {
+        let groups = build_queue(
+            &[agent(
+                "a",
+                vec![file("Zeta.ts"), file("alpha.ts"), file("Beta.ts")],
+            )],
+            &ReviewedMarks::new(),
+            None,
+        );
+        let paths: Vec<&str> = groups[0].rows.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, ["alpha.ts", "Beta.ts", "Zeta.ts"]);
+        assert_eq!(locale_cmp("a", "A"), std::cmp::Ordering::Less);
     }
 
     #[test]

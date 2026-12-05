@@ -238,8 +238,10 @@ impl IdeApp {
         };
         let message = self.full_commit_message();
         let message = (!message.is_empty()).then_some(message);
-        self.commit = Input::default();
-        self.tools.suggested_body = None;
+        self.pending_commit = Some((
+            std::mem::take(&mut self.commit),
+            self.tools.suggested_body.take(),
+        ));
         self.say(ToastLevel::Info, "shipping…".to_string());
         vec![IdeAction::Ship {
             session_id: self.route_session(&id),

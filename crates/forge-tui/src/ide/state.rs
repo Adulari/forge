@@ -326,7 +326,8 @@ impl IdeApp {
                     }
                     Err(e) => {
                         if let Some((message, body)) = self.pending_commit.take() {
-                            if self.commit == Input::default() {
+                            // A ship whose push failed already committed the message.
+                            if self.commit == Input::default() && !e.starts_with("committed, but") {
                                 self.commit = message;
                                 self.tools.suggested_body = body;
                             }

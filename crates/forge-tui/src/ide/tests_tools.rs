@@ -883,3 +883,184 @@ fn the_claude_hand_off_opens_the_terminal_at_its_real_size_and_types_the_command
         IdeAction::TermInput(b"cd '/my repo' && claude --resume abc\n".to_vec())
     );
 }
+
+fn changes_with_hash(path: &str, hash: &str) -> ProjectChanges {
+    let mut c = changes();
+    for f in &mut c.sessions[0].files {
+        if f.path == path {
+            f.content_hash = hash.into();
+        }
+    }
+    c
+}
+
+#[test]
+fn saving_does_not_reload_the_buffer_when_the_changes_read_catches_up() {
+    let mut app = app();
+    let path = open_editor(&mut app, "one\ntwo\nthree\n");
+    handle_key(&mut app, key(KeyCode::Down));
+    handle_key(&mut app, key(KeyCode::Down));
+    press(&mut app, 'x');
+    handle_key(&mut app, ctrl('s'));
+    app.apply(IdeEvent::Saved {
+        session_id: "a".into(),
+        path: path.clone(),
+        result: Ok("disk2".into()),
+    });
+    let actions = app.apply(IdeEvent::Changes(Ok(changes_with_hash(&path, "h1-saved"))));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, IdeAction::FetchFile { .. })),
+        "our own save is not an agent edit: {actions:?}"
+    );
+    assert_eq!(
+        app.tools
+            .edit
+            .as_ref()
+            .unwrap()
+            .buf
+            .as_ref()
+            .unwrap()
+            .cursor()
+            .0,
+        2
+    );
+}
+
+#[test]
+fn typing_while_a_save_is_in_flight_stays_dirty() {
+    let mut app = app();
+    let path = open_editor(&mut app, "one\n");
+    press(&mut app, 'x');
+    handle_key(&mut app, ctrl('s'));
+    press(&mut app, 'y');
+    app.apply(IdeEvent::Saved {
+        session_id: "a".into(),
+        path,
+        result: Ok("disk2".into()),
+    });
+    assert!(
+        app.edit_dirty(),
+        "the keystroke after Ctrl+S was never saved"
+    );
+}
+
+#[test]
+fn reopening_asks_again_for_a_diff_whose_answer_was_lost() {
+    let mut app = app();
+    let actions = press(&mut app, 'j');
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, IdeAction::FetchDiff { .. })));
+    assert!(
+        !app.ensure_diff()
+            .iter()
+            .any(|a| matches!(a, IdeAction::FetchDiff { .. })),
+        "the fetch is in flight"
+    );
+    let again = app.reopen();
+    assert!(
+        again
+            .iter()
+            .any(|a| matches!(a, IdeAction::FetchDiff { .. })),
+        "the old channel is gone, so the diff must be requested again: {again:?}"
+    );
+}
+
+#[test]
+fn reopening_unsticks_a_save_whose_answer_was_lost() {
+    let mut app = app();
+    open_editor(&mut app, "one\n");
+    press(&mut app, 'x');
+    handle_key(&mut app, ctrl('s'));
+    assert!(handle_key(&mut app, ctrl('s')).is_empty(), "save in flight");
+    app.reopen();
+    assert!(matches!(
+        handle_key(&mut app, ctrl('s')).first(),
+        Some(IdeAction::SaveFile { .. })
+    ));
+}
+
+#[test]
+fn every_state_draws_at_every_small_size_without_panicking() {
+    let sizes: Vec<(u16, u16)> = (0..40u16)
+        .flat_map(|w| (0..14u16).map(move |h| (w, h)))
+        .chain([(100, 4), (110, 2), (159, 3), (160, 3), (200, 1), (200, 5)])
+        .collect();
+    let mut states: Vec<IdeApp> = Vec::new();
+    let mut diff = app();
+    open_diff(&mut diff);
+    states.push(diff);
+    let mut editing = app();
+    open_editor(&mut editing, "日本語\tx\n\nlast");
+    type_text(&mut editing, "é");
+    states.push(editing);
+    let mut bottom = app();
+    open_diff(&mut bottom);
+    handle_key(&mut bottom, key(KeyCode::Char('t')));
+    states.push(bottom);
+    let mut help = app();
+    open_diff(&mut help);
+    press(&mut help, '?');
+    states.push(help);
+    let mut confirm = app();
+    open_diff(&mut confirm);
+    press(&mut confirm, 'x');
+    states.push(confirm);
+    let mut comment = app();
+    open_diff(&mut comment);
+    press(&mut comment, 'c');
+    type_text(&mut comment, "日本語 comment");
+    states.push(comment);
+    let mut why = app();
+    open_diff(&mut why);
+    press(&mut why, 'w');
+    states.push(why);
+    let mut split = app();
+    open_diff(&mut split);
+    press(&mut split, 'v');
+    states.push(split);
+    let mut git = app();
+    open_diff(&mut git);
+    press(&mut git, '4');
+    states.push(git);
+    let mut files = app();
+    open_diff(&mut files);
+    press(&mut files, '3');
+    states.push(files);
+    for (i, state) in states.iter_mut().enumerate() {
+        for &(w, h) in &sizes {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                screen(state, w, h);
+            }));
+            assert!(r.is_ok(), "state {i} panicked drawing {w}x{h}");
+        }
+    }
+}
+
+#[test]
+fn a_failed_ship_gives_the_typed_message_back() {
+    let mut app = app();
+    press(&mut app, '4');
+    app.apply(IdeEvent::GitStatus("a".into(), Ok(git_status(1, 0))));
+    app.commit.text = "feat: keep me".into();
+    let actions = press(&mut app, 'Z');
+    assert!(matches!(actions.first(), Some(IdeAction::Ship { .. })));
+    assert!(app.commit.text.is_empty(), "cleared while in flight");
+    app.apply(IdeEvent::GitOp(Err("pre-commit hook failed".into())));
+    assert_eq!(app.commit.text, "feat: keep me");
+}
+
+#[test]
+fn a_ship_that_committed_but_failed_to_push_does_not_bring_the_message_back() {
+    let mut app = app();
+    press(&mut app, '4');
+    app.apply(IdeEvent::GitStatus("a".into(), Ok(git_status(1, 0))));
+    app.commit.text = "feat: done".into();
+    press(&mut app, 'Z');
+    app.apply(IdeEvent::GitOp(Err(
+        "committed, but the push failed: no remote".into(),
+    )));
+    assert!(app.commit.text.is_empty());
+}

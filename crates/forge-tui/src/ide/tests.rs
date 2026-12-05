@@ -326,6 +326,60 @@ fn approve_and_deny_echo_the_prompt_seq() {
 }
 
 #[test]
+fn enter_in_the_agent_panel_never_answers_a_permission() {
+    let mut app = app();
+    app.apply(IdeEvent::Snapshot(
+        "b".into(),
+        crate::board::LiveSnapshot {
+            session_id: "b".into(),
+            permission_prompt: Some("run write_file?".into()),
+            prompt_seq: 7,
+            ..Default::default()
+        },
+    ));
+    app.focus = Pane::Agent;
+    let actions = handle_key(&mut app, key(KeyCode::Enter));
+    assert!(
+        !actions.iter().any(|a| matches!(a, IdeAction::Input(..))),
+        "Enter opens the timeline item; only y allows: {actions:?}"
+    );
+}
+
+#[test]
+fn number_keys_answer_a_question_in_the_agent_panel_including_1_to_4() {
+    let mut app = app();
+    app.apply(IdeEvent::Snapshot(
+        "b".into(),
+        crate::board::LiveSnapshot {
+            session_id: "b".into(),
+            question: Some("pick one".into()),
+            question_options: ["one", "two", "three", "four", "five"]
+                .iter()
+                .map(|label| crate::board::QOption {
+                    label: (*label).into(),
+                    ..Default::default()
+                })
+                .collect(),
+            prompt_seq: 3,
+            ..Default::default()
+        },
+    ));
+    app.focus = Pane::Agent;
+    for (digit, n) in [('1', 1), ('2', 2), ('4', 4), ('5', 5)] {
+        let actions = press(&mut app, digit);
+        assert_eq!(
+            actions,
+            vec![IdeAction::Input(
+                "b".into(),
+                serde_json::json!({"kind":"answer","text":n.to_string(),"seq":3})
+            )],
+            "key {digit}"
+        );
+    }
+    assert_eq!(app.focus, Pane::Agent, "the keys did not switch the rail");
+}
+
+#[test]
 fn the_composer_sends_a_prompt() {
     let mut app = app();
     press(&mut app, 'm');

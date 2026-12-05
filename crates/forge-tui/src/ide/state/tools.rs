@@ -56,6 +56,10 @@ pub struct EditState {
     pub jump: Option<usize>,
     pub hl: Option<HlCache>,
     pub saving: bool,
+    /// The buffer version that went out with the save in flight.
+    pub saving_version: u64,
+    /// Our own save landed: the next changes read moving the queue hash is not an agent edit.
+    pub own_save: bool,
 }
 
 impl EditState {
@@ -73,6 +77,8 @@ impl EditState {
             jump: None,
             hl: None,
             saving: false,
+            saving_version: 0,
+            own_save: false,
         }
     }
 

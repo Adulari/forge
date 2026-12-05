@@ -198,6 +198,13 @@ pub fn handle_key(app: &mut IdeApp, key: KeyEvent) -> Vec<IdeAction> {
             Vec::new()
         };
     }
+    // 1-9 pick an option of the agent's question; they must not fall through to the rail tabs.
+    if app.focus == Pane::Agent
+        && matches!(key.code, KeyCode::Char('1'..='9'))
+        && app.snapshot().is_some_and(|s| s.question.is_some())
+    {
+        return agent_key(app, key);
+    }
     match key.code {
         KeyCode::Esc if !esc_is_local(app) => return request_close(app),
         KeyCode::Tab => {
@@ -467,7 +474,7 @@ fn rail_key(app: &mut IdeApp, key: KeyEvent) -> Vec<IdeAction> {
 
 fn agent_key(app: &mut IdeApp, key: KeyEvent) -> Vec<IdeAction> {
     match key.code {
-        KeyCode::Char('y') | KeyCode::Enter
+        KeyCode::Char('y')
             if app
                 .snapshot()
                 .is_some_and(|s| s.permission_prompt.is_some()) =>

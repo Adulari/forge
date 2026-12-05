@@ -100,7 +100,7 @@ the terminal tab runs `claude --resume` in the session's folder.
 
 A one-line, three-step hint along the bottom explains the queue, the diff keys and sending a
 review. It moves on as you do each step, `H` hides it, and it is remembered in
-`tui-ide-state.json` in the Forge data directory. Reviewed marks live in `tui-ide-reviewed.json`.
+`tui-ide-state.json` in the Forge data directory. Reviewed marks live in `tui-ide-reviewed-<project>.json`, one file per project.
 
 ### Performance
 
