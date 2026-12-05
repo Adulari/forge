@@ -81,3 +81,12 @@ describe("changes adapter", () => {
     ]);
   });
 });
+
+import { projectOfSession } from "./changesAdapter";
+
+describe("projectOfSession", () => {
+  it("names the project a session belongs to, so a hand-off can switch to it", () => {
+    expect(projectOfSession([row("a", { cwd: "/work/forge" }), row("b", { cwd: "/work/other" })], "b")).toBe("other");
+    expect(projectOfSession([row("a")], "zzz")).toBeNull();
+  });
+});

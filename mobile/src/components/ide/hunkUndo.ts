@@ -46,8 +46,17 @@ export function undoStepForHunk(file: Pick<GitDiffFile, "path" | "kind">, hunk: 
  * or deleted (those need the file itself, not a patch of lines).
  */
 export function undoStepsForFile(file: GitDiffFile): UndoStep[] {
-  if (file.binary || file.skipped_lines > 0 || file.kind !== "modified" || file.orig_path) return [];
+  if (!hunkUndoable(file)) return [];
   return file.hunks.map((hunk) => undoStepForHunk(file, hunk));
+}
+
+/**
+ * Whether a reverted hunk of `file` can be put back by the reversed hunk. A created or deleted
+ * file needs the file itself (the reversed patch would leave an empty file, not the deletion), so
+ * those, renames, binary and cut-short diffs get no Undo, same as `undoStepsForFile`.
+ */
+export function hunkUndoable(file: Pick<GitDiffFile, "kind" | "binary" | "skipped_lines" | "orig_path">): boolean {
+  return !file.binary && file.skipped_lines === 0 && file.kind === "modified" && !file.orig_path;
 }
 
 export function undoRequests(session: string, path: string, steps: readonly UndoStep[]): GitHunkRequest[] {

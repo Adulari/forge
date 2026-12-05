@@ -29,22 +29,28 @@ function stripTrailingPartialOpen(s: string): string {
 export function parseReasoning(input: string): ParsedReasoning {
   if (!input) return { reasoning: "", answer: "", thinking: false };
 
-  const open = OPEN_RE.exec(input);
-  if (!open) {
-    return { reasoning: "", answer: stripTrailingPartialOpen(input), thinking: false };
+  // A model that thinks again after a tool call emits more than one block; every block is
+  // reasoning, and the text between them is the answer.
+  const reasoning: string[] = [];
+  let answer = "";
+  let rest = input;
+  for (;;) {
+    const open = OPEN_RE.exec(rest);
+    if (!open) {
+      answer += stripTrailingPartialOpen(rest);
+      return { reasoning: reasoning.join("\n\n"), answer, thinking: false };
+    }
+    answer += rest.slice(0, open.index);
+    const afterOpen = rest.slice(open.index + open[0].length);
+    const close = CLOSE_RE.exec(afterOpen);
+    if (!close) {
+      // Unclosed: still streaming the reasoning; the answer has not resumed.
+      reasoning.push(afterOpen);
+      return { reasoning: reasoning.join("\n\n"), answer, thinking: true };
+    }
+    reasoning.push(afterOpen.slice(0, close.index));
+    rest = afterOpen.slice(close.index + close[0].length);
   }
-
-  const before = input.slice(0, open.index);
-  const afterOpen = input.slice(open.index + open[0].length);
-  const close = CLOSE_RE.exec(afterOpen);
-  if (!close) {
-    // Unclosed — still streaming the reasoning; the answer hasn't started.
-    return { reasoning: afterOpen, answer: before, thinking: true };
-  }
-
-  const reasoning = afterOpen.slice(0, close.index);
-  const rest = afterOpen.slice(close.index + close[0].length);
-  return { reasoning, answer: before + stripTrailingPartialOpen(rest), thinking: false };
 }
 
 // ---------------------------------------------------------------------------

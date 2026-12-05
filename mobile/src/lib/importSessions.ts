@@ -246,3 +246,35 @@ export function configToast(results: readonly ImportConfigOutcome[]): ImportToas
     (failed > 0 ? `, ${failed} failed` : "");
   return { message, tone: failed > 0 ? (imported > 0 ? "warn" : "danger") : "success" };
 }
+
+/**
+ * Imports `items` batch by batch through `post`. A batch that fails after earlier ones went through
+ * keeps their results: the rest are reported as failed rather than the whole run vanishing into one
+ * error toast. Nothing imported yet: the error is rethrown so the caller can show its message.
+ */
+export async function importInBatches(
+  items: readonly { agent: ImportAgent; id: string }[],
+  post: (batch: { agent: ImportAgent; id: string }[], index: number) => Promise<ImportReply>,
+  allowEmpty = false,
+): Promise<ImportReply> {
+  const batches = chunk(items, IMPORT_BATCH);
+  if (batches.length === 0 && allowEmpty) batches.push([]);
+  const replies: ImportReply[] = [];
+  for (let index = 0; index < batches.length; index += 1) {
+    try {
+      replies.push(await post(batches[index], index));
+    } catch (error) {
+      if (replies.length === 0) throw error;
+      const message = error instanceof Error && error.message ? error.message : "Import failed";
+      const rest = batches.slice(index).flat();
+      replies.push({
+        results: rest.map((item) => ({ agent: item.agent, id: item.id, title: "", session_id: null, messages: 0, skipped: false, error: message })),
+        imported: 0,
+        skipped: 0,
+        failed: rest.length,
+      });
+      break;
+    }
+  }
+  return mergeReplies(replies);
+}

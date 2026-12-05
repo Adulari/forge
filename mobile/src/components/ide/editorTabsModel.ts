@@ -30,6 +30,8 @@ export type EditorTabsAction =
   | { type: "activate"; id: string }
   | { type: "close"; id: string }
   | { type: "closeOthers"; id: string }
+  /** The file is now listed under another session: the tab follows it. */
+  | { type: "retarget"; from: string; sessionId: string }
   /** The path stopped being a changed file (reverted, committed): its diff tab has nothing to show. */
   | { type: "drop"; ids: readonly string[] };
 
@@ -67,6 +69,15 @@ export function editorTabsReducer(state: EditorTabsState, action: EditorTabsActi
         : { ...state, activeId: action.id };
     case "close":
       return removeTabs(state, new Set([action.id]));
+    case "retarget": {
+      const tab = state.tabs.find((candidate) => candidate.id === action.from);
+      if (!tab || tab.sessionId === action.sessionId) return state;
+      const id = tabId(tab.kind, action.sessionId, tab.path);
+      const moved: EditorTab = { ...tab, id, sessionId: action.sessionId };
+      const hasTarget = state.tabs.some((candidate) => candidate.id === id);
+      const tabs = hasTarget ? state.tabs.filter((candidate) => candidate.id !== tab.id) : state.tabs.map((candidate) => (candidate.id === tab.id ? moved : candidate));
+      return { tabs, activeId: state.activeId === tab.id ? id : state.activeId };
+    }
     case "drop":
       return action.ids.length === 0 ? state : removeTabs(state, new Set(action.ids));
     case "closeOthers": {

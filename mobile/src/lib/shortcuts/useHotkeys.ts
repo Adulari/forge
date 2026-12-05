@@ -6,7 +6,7 @@ export type HotkeyHandler = () => void;
 export function useHotkey(
   _key: string,
   _handler: HotkeyHandler,
-  _options?: { meta?: boolean; alt?: boolean; shift?: boolean; when?: string },
+  _options?: { meta?: boolean; alt?: boolean; shift?: boolean; when?: string; repeat?: boolean },
 ): void {
   // no-op on native
 }

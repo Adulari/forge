@@ -79,3 +79,18 @@ describe("closing", () => {
     expect(editorTabsReducer(state, { type: "drop", ids: ["nope"] })).toBe(state);
   });
 });
+
+describe("retarget", () => {
+  it("moves a diff tab to the session that now owns the file, keeping it active", () => {
+    let s = editorTabsReducer(EMPTY_TABS, { type: "open", kind: "diff", sessionId: "a", path: "x.ts", pinned: true });
+    s = editorTabsReducer(s, { type: "retarget", from: "diff:a:x.ts", sessionId: "b" });
+    expect(s.tabs.map((t) => t.id)).toEqual(["diff:b:x.ts"]);
+    expect(s.activeId).toBe("diff:b:x.ts");
+  });
+  it("merges into a tab that already exists", () => {
+    let s = editorTabsReducer(EMPTY_TABS, { type: "open", kind: "diff", sessionId: "a", path: "x.ts", pinned: true });
+    s = editorTabsReducer(s, { type: "open", kind: "diff", sessionId: "b", path: "x.ts", pinned: true });
+    s = editorTabsReducer(s, { type: "retarget", from: "diff:a:x.ts", sessionId: "b" });
+    expect(s.tabs.map((t) => t.id)).toEqual(["diff:b:x.ts"]);
+  });
+});

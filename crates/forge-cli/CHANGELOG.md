@@ -16,6 +16,21 @@ All notable changes to Forge are documented here. The format follows
 
 ### Fixed
 - CI no longer aborts with a stack overflow in the CLI parse tests: the growing command tree overflowed the 2 MiB test-thread stack in debug builds, so the test workflows now run with a 16 MiB minimum stack.
+- IDE mode: holding down a shortcut no longer repeats it (only the movement keys repeat), so a held `x` or `a` cannot fire a string of reverts or stages, and keystrokes from an IME composition no longer trigger shortcuts.
+- "Continue in Claude Code" no longer types `claude --resume` into a terminal that already got it (a running Claude Code prompt), and a command queued for a terminal that never attached expires after 20 seconds instead of typing later. From the IDE it also switches to the session's project when that session is in another one.
+- IDE mode: Undo after reverting a hunk is offered only where it can really restore the file (not for created or deleted files, which it would leave empty).
+- IDE mode: the why-trace gutter is hidden on staged diffs, where blame's line numbers do not match.
+- IDE mode: a re-run check starts with empty output instead of showing the previous run's text.
+- IDE mode: reviewed marks cleared or pruned while the stored marks were still loading are no longer brought back or written over the stored blob.
+- IDE mode: when a shared tree's unattributed files move to another session, their reviewed marks and open diff tabs move with them instead of being dropped.
+- A reply with several thinking blocks (a model thinking again after a tool call) now shows all of them as reasoning, with the text between them as the answer, instead of showing the later `<think>` tags in the answer.
+- IDE mode: the `a` and `x` keys now obey the same rules as the hunk buttons, so `x` can no longer delete a new untracked file (its undo could not bring it back) and neither key runs over a relayed connection or on a renamed, binary or cut-short diff.
+- IDE mode: a reviewed file now shows as reviewed in the change queue, the file header and the `r` key while its agent is waiting or the file is failing or in conflict; before, the tick stayed empty and the next click silently cleared the mark.
+- IDE mode: switching to a project whose changes were not loaded yet no longer shows the previous project's unattributed files, an empty queue, or closes that project's open diff tabs while the answer is in flight.
+- IDE mode: Ctrl/Cmd+Shift+Enter inside an open comment box adds the comment to the review instead of first sending the pending review without it.
+- The light editor keeps a CRLF file CRLF when you save an edit instead of rewriting every line ending to LF.
+- Import: when a later batch of a large import fails, the conversations that already came over are kept in the result and the rest are reported as failed, instead of one "Import failed" for the whole run.
+- Check output links `path:line` for file names with accents or non-Latin letters.
 - The scheduled flake hunt now closes its tracking issue on a clean run instead of leaving it open after the flake is fixed.
 - Forge Desktop on Linux with no display (no `DISPLAY` or `WAYLAND_DISPLAY`, an SSH or headless session) now prints a one-line explanation and exits with status 1 instead of panicking with "Failed to initialize gtk backend!", and that panic is no longer filed as an automatic bug report (#1855).
 - Forge Desktop no longer risks the Windows "cannot move state from Destroyed" panic on quit: the tray icon and global shortcut are removed before the event loop shuts down, and background update tasks stop touching the app once shutdown has begun (#1856).

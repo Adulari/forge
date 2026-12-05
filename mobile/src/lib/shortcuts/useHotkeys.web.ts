@@ -5,6 +5,7 @@ import { useEffect } from "react";
 
 import { normalizeShortcutKey } from "./bindings";
 import { currentFocusTags } from "./focusContext";
+import { shouldHandleKey } from "./keyGate";
 import { evaluateWhen } from "./when";
 
 export type HotkeyHandler = () => void;
@@ -15,6 +16,7 @@ interface HotkeyEntry {
   alt: boolean;
   shift: boolean;
   when?: string;
+  repeat: boolean;
   handler: HotkeyHandler;
 }
 
@@ -43,6 +45,7 @@ function ensureListener(): void {
       // A Mod/Alt combo always fires even while a text field is focused (that's the
       // point of global app shortcuts); an unmodified or Shift-only key never does.
       if (!meta && !alt && isTypingTarget(e.target)) continue;
+      if (!shouldHandleKey(e, entry.repeat)) continue;
       e.preventDefault();
       entry.handler();
     }
@@ -60,20 +63,21 @@ function ensureListener(): void {
 export function useHotkey(
   key: string,
   handler: HotkeyHandler,
-  options?: { meta?: boolean; alt?: boolean; shift?: boolean; when?: string },
+  options?: { meta?: boolean; alt?: boolean; shift?: boolean; when?: string; repeat?: boolean },
 ): void {
   const meta = options?.meta ?? (options?.alt || options?.shift ? false : true);
   const alt = options?.alt ?? false;
   const shift = options?.shift ?? false;
   const when = options?.when;
+  const repeat = options?.repeat ?? false;
   useEffect(() => {
     ensureListener();
     const normalizedKey = normalizeShortcutKey(key);
     if (!normalizedKey) return;
-    const entry: HotkeyEntry = { key: normalizedKey, meta, alt, shift, when, handler };
+    const entry: HotkeyEntry = { key: normalizedKey, meta, alt, shift, when, repeat, handler };
     registry.add(entry);
     return () => {
       registry.delete(entry);
     };
-  }, [key, meta, alt, shift, when, handler]);
+  }, [key, meta, alt, shift, when, repeat, handler]);
 }

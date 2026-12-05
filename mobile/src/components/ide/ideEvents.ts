@@ -19,6 +19,22 @@ export function requestIdeTerminalToggle(): boolean {
 }
 
 let sendReviewListener: Listener | null = null;
+let composersOpen = 0;
+
+/**
+ * An open comment box owns the send-review chord: there it means "Add to review", and the global
+ * hotkey runs first, so without this it would send the pending review before the new comment joins it.
+ * Returns the cleanup.
+ */
+export function setCommentComposerOpen(): () => void {
+  composersOpen += 1;
+  let closed = false;
+  return () => {
+    if (closed) return;
+    closed = true;
+    composersOpen -= 1;
+  };
+}
 
 /** The review draft bar registers while it has comments to send. */
 export function onIdeSendReview(listener: Listener): () => void {
@@ -30,7 +46,7 @@ export function onIdeSendReview(listener: Listener): () => void {
 
 /** True when a review was waiting and went out. */
 export function requestIdeSendReview(): boolean {
-  if (!sendReviewListener) return false;
+  if (!sendReviewListener || composersOpen > 0) return false;
   sendReviewListener();
   return true;
 }

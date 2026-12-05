@@ -90,3 +90,21 @@ export function externalChange(loadedHash: string | null, diskHash: string | und
   if (!diskHash || diskHash === loadedHash) return "none";
   return dirty ? "conflict" : "reload";
 }
+
+export type LineEnding = "\n" | "\r\n";
+
+/**
+ * A textarea only ever holds LF (its value API normalises CRLF away), so a CRLF file is edited as
+ * LF and written back as CRLF; saving the LF text as it is would rewrite every line of the file.
+ * A file counts as CRLF when every line break in it is one; a mixed file is saved as LF.
+ */
+export function toEditorText(content: string): { text: string; eol: LineEnding } {
+  const crlf = content.split("\r\n").length - 1;
+  const lf = content.split("\n").length - 1;
+  if (crlf === 0 || crlf !== lf) return { text: content, eol: "\n" };
+  return { text: content.replace(/\r\n/g, "\n"), eol: "\r\n" };
+}
+
+export function fromEditorText(text: string, eol: LineEnding): string {
+  return eol === "\r\n" ? text.replace(/\n/g, "\r\n") : text;
+}
