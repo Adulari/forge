@@ -9,24 +9,26 @@ use tokio::net::TcpListener;
 use super::mirror::{build_mirror, check_not_shrunk, export_checked, parse_mirror, snapshot};
 use super::*;
 
-type Handler = Arc<dyn Fn(&str) -> String + Send + Sync>;
+pub(super) type Handler = Arc<dyn Fn(&str) -> String + Send + Sync>;
 
-struct Server {
-    base: String,
+pub(super) struct Server {
+    pub(super) base: String,
     requests: Arc<Mutex<Vec<String>>>,
 }
 
 impl Server {
-    fn hits(&self, path: &str) -> usize {
+    pub(super) fn hits(&self, path: &str) -> usize {
         self.requests
             .lock()
             .unwrap()
             .iter()
-            .filter(|r| r.starts_with(&format!("GET {path} ")))
+            .filter(|r| {
+                r.starts_with(&format!("GET {path} ")) || r.starts_with(&format!("GET {path}?"))
+            })
             .count()
     }
 
-    fn last(&self, path: &str) -> String {
+    pub(super) fn last(&self, path: &str) -> String {
         self.requests
             .lock()
             .unwrap()
@@ -37,7 +39,7 @@ impl Server {
     }
 }
 
-fn http(status: u16, headers: &[(&str, &str)], body: &str) -> String {
+pub(super) fn http(status: u16, headers: &[(&str, &str)], body: &str) -> String {
     let mut out = format!(
         "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n",
         body.len()
@@ -50,7 +52,7 @@ fn http(status: u16, headers: &[(&str, &str)], body: &str) -> String {
     out
 }
 
-async fn serve(handler: Handler) -> Server {
+pub(super) async fn serve(handler: Handler) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -75,7 +77,7 @@ async fn serve(handler: Handler) -> Server {
     Server { base, requests }
 }
 
-const API_BODY: &str = r#"{"data":[{"name":"Own Key Model","artificial_analysis_intelligence_index":50,"artificial_analysis_coding_index":60}]}"#;
+const API_BODY: &str = r#"{"tier":"free","pagination":{"page":1,"page_size":200,"total_pages":1,"has_more":false},"data":[{"name":"Own Key Model","slug":"own-key-model","evaluations":{"artificial_analysis_intelligence_index":50.0,"artificial_analysis_coding_index":60.0}}]}"#;
 
 fn mirror_body(names: &[&str]) -> String {
     let rows: Vec<Row> = names
@@ -89,7 +91,7 @@ fn mirror_body(names: &[&str]) -> String {
 fn site_handler(etag: &'static str, names: &'static [&'static str]) -> Handler {
     Arc::new(move |req: &str| {
         let lower = req.to_ascii_lowercase();
-        if req.starts_with("GET /api ") {
+        if req.starts_with("GET /api?") {
             http(200, &[], API_BODY)
         } else if req.starts_with("GET /mirror ") {
             if lower.contains(&format!("if-none-match: {}", etag.to_ascii_lowercase())) {
@@ -274,7 +276,7 @@ async fn opting_out_never_contacts_the_mirror() {
 async fn a_rejected_key_falls_through_to_the_mirror() {
     let dir = tempfile::tempdir().unwrap();
     let server = serve(Arc::new(|req: &str| {
-        if req.starts_with("GET /api ") {
+        if req.starts_with("GET /api?") {
             http(401, &[], "")
         } else {
             http(

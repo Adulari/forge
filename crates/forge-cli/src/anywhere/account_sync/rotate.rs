@@ -24,6 +24,7 @@ pub(crate) fn reseal_keys(store: &Store, state: &LocalState) -> Result<Vec<Strin
         store,
         vault: &vault,
         device_id,
+        hold_uploads: false,
     };
     let config = forge_config::load()?;
     let mut labels: Vec<String> = Vec::new();

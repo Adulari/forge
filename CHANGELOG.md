@@ -6,24 +6,45 @@ All notable changes to Forge are documented here. The format follows
 
 ## [Unreleased]
 
+## [2.31.0] - 2026-12-02
+
+### Added
+
+- SubQ Savant is a built-in provider: `forge auth subq`, then `subq::subq-savant-1.4` (or `subq-savant-latest`). Forge knows its full 4,000,000-token context window without any config, so long sessions are no longer cut down to the 32K guess, and automatic compaction waits for the window instead of folding the conversation at 217,600 tokens. Pricing is built in ($0.10 per million input tokens, $0.01 cached, $0.50 output), reasoning effort is sent as SubQ's own low, high or max (never off, which SubQ rejects), and Forge no longer fails every turn with "temperature must be 1". Replies get at least 16,000 output tokens so reasoning cannot swallow the answer. A very large first prompt is allowed minutes of silence before the first token instead of being dropped as stalled after two. SubQ's "model busy" (429) and "overloaded" (529) answers are retried, an empty balance is reported as an account problem, and a model your key may not use is skipped. If you registered SubQ yourself as a custom provider, the built-in one takes over; you can delete your block.
+
+### Fixed
+
+- Code-heavy turns no longer drop frontier models to a lower effort level they measure clearly worse at. Since Artificial Analysis stopped publishing a coding index, Forge estimates it from the intelligence index with a curve that flattens at the top, so rungs three intelligence points apart looked less than a point apart and fell inside the one-point band. Effort choice and model ranking now read the intelligence index wherever the coding index is only that estimate.
+- A test or daemon no longer hangs on shutdown when a terminal's shell, or something it started, keeps the terminal open. The terminal's reader, writer and exit watcher ran on the async runtime's blocking pool, which shutdown waits for; they now run on their own threads. This was the cause of an intermittent 80-minute CI hang in `serve_issues`.
+
+### Security
+
+- `pin-project-lite` moves from 0.2.17, which was yanked upstream, to 0.2.19.
+
+## [2.30.0] - 2026-12-02
+
 ### Added
 
 - Forge Anywhere "Make owner": the owner device can hand ownership of the account to another of your devices (phone, desktop or CLI host) instead of it always being the oldest device. `forge anywhere devices --make-owner <id>`, `m` on a device in the `/anywhere` TUI menu, and a crown action on the app's Devices page, each behind a confirmation and offered only on the owner device and only when the service advertises `owner_transfer`, so nothing changes against the currently deployed service. See docs/rfcs/anywhere-wire-v2-and-device-revoke.md.
 - One merge queue across daemons (docs/rfcs/shared-merge-queue.md). Daemons that watch PRs of the same GitHub repository take turns landing through a lease held in a ref of that repository (`refs/forge/merge-queue/<base>`, created and moved through the git refs API, which is atomic): only the lease holder updates, verifies and lands, the others hold their queue heads and say who is landing (`landing on ssu-dev: PR #123`). The holder renews every minute; a lease stale for ten minutes is taken over, so a dead daemon never blocks the queue. If GitHub refuses the lease the daemon lands on its own with a warning, as before. `[pr_watch] shared_queue = false` turns it off. The holder shows on `/queue`, `forge board`, `forge prs queue` and the Merge queue page on desktop and phone.
 - The expert on call can answer `ask_user` questions while you are away. `[harness.expert] answer_questions = "unattended"` (default `"off"`; needs an expert model) lets it answer a question that nobody has answered for `answer_after_secs` (default 300) in a session with no client attached, instead of the run blocking until you return. Your answer always wins, and one that arrives first means the expert is never asked. Never for permission prompts, for a question the model marks `requires_human` (a new `ask_user` field), a secret, or one about credentials, money or destructive actions. The transcript says `Answered by expert (<model>): <answer> - <reason>`, a push tells you, and the turn record lists the `question` trigger. See docs/features/advisor.md.
+- A device that joins Forge Anywhere late gets your keys, skills, settings, commands and MCP servers before chat history. It walks the sync feed for those items first (about an hour for a large account instead of most of a day), and holds back its own account uploads until it has seen them, so it cannot overwrite newer items or delete ones it has not received. `forge anywhere sync` shows `catching up: account items first (N checked)` meanwhile.
 
 ### Changed
 
 - Forge Anywhere relay traffic is about 2.6x smaller. Byte fields inside sealed payloads travel as base64url (wire v2) instead of JSON number arrays, negotiated per host: a host answers in v2 only when the app or daemon asks, and an app only sends v2 to a host that said it reads it, so the App Store app, released daemons and the current relay service keep working unchanged. The encryption envelope is identical. With v2, bodies up to 192 KiB stay inline instead of taking the relay-blob round trip above 64 KiB. See docs/rfcs/anywhere-wire-v2-and-device-revoke.md.
+- Benchmark ranking reads the new Artificial Analysis API (`/api/v2/language/models/free`, paged) after the old one was retired. Artificial Analysis no longer publishes a coding index, so the coding score for code-heavy routing is now estimated from the intelligence index with a fitted curve (estimates are marked as such). Their intelligence index is now version 5, so some models' scores move.
 
 ### Security
 
 - Forge Anywhere device revoke: any of your devices can revoke another, and only the owner device (the account's oldest active device) can revoke the owner, so a compromised secondary device cannot lock the owner out. The owner is tagged in `forge anywhere devices`, the `/anywhere` TUI menu (where `x` now revokes a device behind a confirmation) and the app's Devices page, which hides revoke where the service would refuse. Enforced by the service once its next release is deployed.
+- Dependency updates for the December 1 advisories: url 2.5.9 (RUSTSEC-2026-0592), cookie 0.18.3 (RUSTSEC-2026-0594), curve25519-dalek 5.1.0 (RUSTSEC-2026-0620), and in the app's npm lockfile cross-spawn 7.1.2 and ws 7.5.14.
 
 ### Fixed
 
 - Esc in the local terminal app now leaves the same "Interrupted by you" note the daemon does, so a stopped turn is not mistaken for a crash by `/turns`, `forge turns` and the resume path.
 - `pr-watch.json` and `drains.json` follow `FORGE_DB` (`<FORGE_DB>.daemon/`), so isolated runs no longer read or write the real data directory's PR Watch state.
+- Benchmark fetch errors now name the HTTP status or the response problem instead of "returned no usable models".
 
 ## [2.29.0] - 2026-11-13
 

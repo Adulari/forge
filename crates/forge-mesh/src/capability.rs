@@ -388,11 +388,7 @@ pub(crate) fn capability_score_b(
 ) -> f64 {
     let (q, s) = match bench.and_then(|b| b.score_for(id)) {
         Some(score) => {
-            let index = if code_heavy {
-                score.coding
-            } else {
-                score.intelligence
-            };
+            let index = score.quality(code_heavy);
             (
                 (index / BENCH_INDEX_DIVISOR).clamp(0.0, 4.0),
                 speed_class(id) as f64,

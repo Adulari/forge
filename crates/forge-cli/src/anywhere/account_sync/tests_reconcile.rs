@@ -511,3 +511,127 @@ async fn random_interleavings_converge_without_losing_an_edit() {
         }
     }
 }
+
+fn stage_ahead(feed: &Feed, m: &Machine) {
+    let device = device_of(m);
+    for record in feed.records.iter().filter(|r| r.sender_device_id != device) {
+        m.store.stage_account_sync_record(record).unwrap();
+    }
+    m.store.apply_staged_portable_records(device, 1000).unwrap();
+}
+
+fn own_clocks(m: &Machine) -> usize {
+    let me = device_of(m);
+    ["user_setting", "skill", "command", "agent"]
+        .into_iter()
+        .flat_map(|kind| m.store.portable_sync_records(kind).unwrap())
+        .filter(|r| r.sender_device_id == me)
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_still_catching_up_applies_account_records_but_uploads_nothing() {
+    let _lock = crate::serve::tests::FORGE_DB_LOCK.lock().await;
+    let env = Env::save();
+    let config = skills_only();
+    let a = machine(0xA1);
+    let b = machine(0xB2);
+    write(a.config.join("forge/skills/foo/SKILL.md"), "from a");
+    cycle(&env, &a, &config).await;
+    let mut feed = Feed::default();
+    feed.upload(&a);
+    assert_eq!(feed.records.len(), 1);
+
+    // B joined far behind: it already holds a skill of its own that the account has never seen.
+    write(b.config.join("forge/skills/mine/SKILL.md"), "from b");
+    b.store.decide_account_pass(0, false).unwrap();
+    stage_ahead(&feed, &b);
+    cycle(&env, &b, &config).await;
+
+    assert_eq!(
+        read(b.config.join("forge/skills/foo/SKILL.md")).as_deref(),
+        Some("from a"),
+        "downloads still apply while catching up"
+    );
+    assert_eq!(own_clocks(&b), 0, "nothing is uploaded while catching up");
+    assert!(b.store.pending_sync_journal(100).unwrap().is_empty());
+
+    b.store.complete_account_pass(1).unwrap();
+    cycle(&env, &b, &config).await;
+    assert_eq!(
+        own_clocks(&b),
+        1,
+        "the held item uploads once the pass reached the head"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_still_catching_up_emits_no_tombstones() {
+    let _lock = crate::serve::tests::FORGE_DB_LOCK.lock().await;
+    let env = Env::save();
+    let config = skills_only();
+    let b = machine(0xB2);
+    write(b.config.join("forge/skills/gone/SKILL.md"), "x");
+    cycle(&env, &b, &config).await;
+    assert_eq!(own_clocks(&b), 1);
+    let before = clocks(&b);
+
+    // The device was rebuilt mid-replay: the local copy is gone and the account pass is not done.
+    std::fs::remove_dir_all(b.config.join("forge/skills/gone")).unwrap();
+    b.store.decide_account_pass(0, false).unwrap();
+    cycle(&env, &b, &config).await;
+    assert_eq!(
+        clocks(&b),
+        before,
+        "no tombstone while account records may be missing"
+    );
+    assert!(b.store.pending_sync_journal(100).unwrap().len() <= 1);
+
+    b.store.complete_account_pass(1).unwrap();
+    cycle(&env, &b, &config).await;
+    assert_ne!(
+        clocks(&b),
+        before,
+        "a real removal still becomes a tombstone afterwards"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_caught_up_at_upgrade_keeps_uploading() {
+    let _lock = crate::serve::tests::FORGE_DB_LOCK.lock().await;
+    let env = Env::save();
+    let config = skills_only();
+    let b = machine(0xB2);
+    write(b.config.join("forge/skills/mine/SKILL.md"), "x");
+    b.store.decide_account_pass(120, true).unwrap();
+    cycle(&env, &b, &config).await;
+    assert_eq!(own_clocks(&b), 1);
+    assert!(!b.store.account_pass().unwrap().catching_up());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn staged_but_unapplied_account_records_hold_uploads_even_after_the_pass_completed() {
+    let _lock = crate::serve::tests::FORGE_DB_LOCK.lock().await;
+    let env = Env::save();
+    let config = skills_only();
+    let a = machine(0xA1);
+    let b = machine(0xB2);
+    write(a.config.join("forge/skills/foo/SKILL.md"), "from a");
+    cycle(&env, &a, &config).await;
+    let mut feed = Feed::default();
+    feed.upload(&a);
+    write(b.config.join("forge/skills/mine/SKILL.md"), "from b");
+    b.store.decide_account_pass(0, false).unwrap();
+    b.store.complete_account_pass(1).unwrap();
+    b.store.stage_account_sync_record(&feed.records[0]).unwrap();
+
+    cycle(&env, &b, &config).await;
+    assert_eq!(
+        own_clocks(&b),
+        0,
+        "the remote record is staged but not applied yet"
+    );
+    stage_ahead(&feed, &b);
+    cycle(&env, &b, &config).await;
+    assert_eq!(own_clocks(&b), 1);
+}

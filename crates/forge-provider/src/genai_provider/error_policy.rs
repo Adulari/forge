@@ -457,6 +457,8 @@ pub(super) fn is_model_access_failure(text: &str) -> bool {
         "not found, try pulling it first",
         "unable to access model",
         "model_not_available",
+        // SubQ: 403 `model_not_allowed` — this key may not call this model.
+        "model_not_allowed",
         "does not exist or your team",
         "deploymentnotfound",
     ];
@@ -466,6 +468,18 @@ pub(super) fn is_model_access_failure(text: &str) -> bool {
     // Anthropic's typed 404 (`"type": "not_found_error"`) carries no prose marker of its own, so it
     // only counts when the body actually names a model.
     l.contains("not_found_error") && l.contains("model")
+}
+
+/// SubQ answers an exhausted balance with 402 `insufficient_credits`. The fix is a top-up on the
+/// account, not a different model, and it clears the moment credit lands — so it is read like a bad
+/// key (provider-wide exclusion with a periodic re-probe), not as the model being incapable.
+pub(super) fn is_account_out_of_credit(text: &str) -> bool {
+    text.to_lowercase().contains("insufficient_credits")
+}
+
+/// SubQ's 429 `model_rejected_request`: the model is busy, not refusing us. Wait and retry.
+pub(super) fn is_model_busy(text: &str) -> bool {
+    text.to_lowercase().contains("model_rejected_request")
 }
 
 /// Classify from an HTTP status code. `body` is the raw provider response (inspected for
@@ -512,6 +526,17 @@ pub(super) fn classify_status(
             provider_message.as_deref(),
             retry_after,
         );
+    }
+    if is_account_out_of_credit(body) || is_account_out_of_credit(&message) {
+        return ProviderError::Auth(format!("account is out of credits: {message}"));
+    }
+    if is_model_busy(body) || is_model_busy(&message) {
+        return ProviderError::Overloaded {
+            status: code,
+            reason: "model_rejected_request".to_string(),
+            message,
+            retry_after,
+        };
     }
     // A permanent incapability (no tool support / unaffordable) regardless of status code: 402
     // is always "can't afford", and 400/404 bodies often carry "tool calling not supported".
@@ -590,6 +615,17 @@ pub(super) fn classify_text(text: &str, message: String) -> ProviderError {
     }
     if is_gateway_route_failure(text, "") {
         return gateway_route_error(503, text, &message, None, retry_after);
+    }
+    if is_account_out_of_credit(text) {
+        return ProviderError::Auth(format!("account is out of credits: {message}"));
+    }
+    if is_model_busy(text) {
+        return ProviderError::Overloaded {
+            status: 429,
+            reason: "model_rejected_request".to_string(),
+            message,
+            retry_after,
+        };
     }
     // Permanent incapability first — a streamed "tool calling is not supported" / "402 requires
     // more credits" must NOT be mistaken for a transient dropped stream (the misclassification

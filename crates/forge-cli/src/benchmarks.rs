@@ -39,7 +39,13 @@ const PARTIAL_TTL_SECS: i64 = 24 * 3600;
 const MIRROR_TTL_SECS: i64 = 6 * 3600;
 /// A model the cache cannot score, or a failed attempt, is retried at most this often.
 const RETRY_SECS: i64 = 3600;
-const API_URL: &str = "https://artificialanalysis.ai/api/v2/data/llms/models";
+/// The free language-models list (`x-api-key`, any tier's key works). It carries the intelligence
+/// index but, since AA stopped publishing it, never a coding index. The Pro list adds nothing
+/// Forge ranks on. The v2 `data/llms/models` path this replaced returns 410 Gone.
+const API_URL: &str = "https://artificialanalysis.ai/api/v2/language/models/free";
+/// Safety bound on pages followed per fetch (the list was 2 pages of 200 at the time of writing;
+/// the free tier has 100 requests per 24 h).
+const MAX_PAGES: u32 = 10;
 
 fn now() -> i64 {
     SystemTime::now()
@@ -74,10 +80,15 @@ fn find_f64(v: &Value, key: &str) -> Option<f64> {
 /// (Opus ≈ 56), but some versions report 0–1 fractions. A per-value `x <= 1.5 → x*100` rule
 /// wrongly inflated genuinely weak models (a real 1.3 coding score became 130). So we look at the
 /// max index across all rows: only if EVERYTHING is ≤ 1.5 do we treat the dataset as 0–1 and scale.
+#[cfg(test)]
 fn parse_rows(body: &str) -> Vec<Row> {
     let Ok(v) = serde_json::from_str::<Value>(body) else {
         return Vec::new();
     };
+    parse_value(&v)
+}
+
+fn parse_value(v: &Value) -> Vec<Row> {
     let entries = v
         .get("data")
         .and_then(Value::as_array)
@@ -124,7 +135,28 @@ fn parse_rows(body: &str) -> Vec<Row> {
 /// How many rated rows nearest in intelligence inform one coding estimate.
 const CODING_NEIGHBOURS: usize = 15;
 
-/// Estimate a coding index AA has not published from the rows that carry both indices.
+/// Coding index as a function of the intelligence index, for a feed in which NO row carries a
+/// coding index (AA stopped publishing it; the free list returns it always null).
+///
+/// `A * (1 - exp(-(x / B)^D))`, fitted by least squares to the 258 rows of the 2026-10-27 published
+/// mirror (the last feed with a real coding index) as `(intelligence, coding)` pairs. Leave-one-out
+/// mean absolute error on those rows is 4.38 (2.04 for intelligence >= 30); the median-ratio
+/// estimator below scores 4.63 (2.25) and `coding = intelligence` 21.5 (31.8). The curve is
+/// strictly increasing with an asymptote of `A` (< 100), so distinct intelligence values never tie
+/// and no model reaches the ceiling. Above the fitted range (intelligence > 53.4) it is an
+/// extrapolation. Refit it only from a feed that has real coding indices again.
+const CODING_CURVE_A: f64 = 82.571_280_864_472_27;
+const CODING_CURVE_B: f64 = 23.450_370_185_830_376;
+const CODING_CURVE_D: f64 = 1.408_143_850_181_171_2;
+
+fn coding_curve(intel: f64) -> f64 {
+    let x = intel.max(0.0);
+    CODING_CURVE_A * (1.0 - (-(x / CODING_CURVE_B).powf(CODING_CURVE_D)).exp())
+}
+
+/// Estimate a coding index AA has not published from the rows that carry both indices; with no
+/// such row, from [`coding_curve`]. A partly rated feed (an old cache) keeps the neighbour-ratio
+/// estimate: it is local to the feed's own scale, which a global curve cannot be.
 ///
 /// The two indices sit on different scales (a frontier model reads ~50 intelligence, ~77 coding),
 /// so substituting the intelligence index ranked most of the feed about 20 points low on code-heavy
@@ -135,7 +167,7 @@ const CODING_NEIGHBOURS: usize = 15;
 /// index: above the measured range the ratio is an extrapolation, not evidence.
 fn estimate_coding(intel: f64, rated: &[(f64, f64)]) -> f64 {
     if rated.is_empty() {
-        return intel;
+        return coding_curve(intel);
     }
     let mut nearest: Vec<&(f64, f64)> = rated.iter().collect();
     nearest.sort_by(|a, b| (a.0 - intel).abs().total_cmp(&(b.0 - intel).abs()));
@@ -169,29 +201,85 @@ fn resolve_coding(rows: &[Row]) -> Vec<(String, f64, f64, bool)> {
         .collect()
 }
 
+/// Some rows carry a coding index and some do not: a feed still filling in. A feed where NO row
+/// has one (AA no longer publishes it) is not worth re-fetching daily.
+fn partly_rated(rows: &[Row]) -> bool {
+    rows.iter().any(|(_, _, c)| c.is_none()) && rows.iter().any(|(_, _, c)| c.is_some())
+}
+
 fn rows_to_scores(rows: &[Row]) -> BenchmarkScores {
+    // Only the curve's estimates are flagged: a neighbour-ratio estimate in a partly rated feed is
+    // on the measured coding scale, so it stays comparable with the rows that were measured.
+    let from_curve = !rows.iter().any(|(_, _, c)| c.is_some());
     let mut b = BenchmarkScores::new();
-    for (name, intel, coding, _) in resolve_coding(rows) {
-        b.insert(&name, intel, coding);
+    for (name, intel, coding, estimated) in resolve_coding(rows) {
+        if estimated && from_curve {
+            b.insert_estimated_coding(&name, intel, coding);
+        } else {
+            b.insert(&name, intel, coding);
+        }
     }
     b
 }
 
-async fn fetch_api(url: &str, key: &str) -> Option<Vec<Row>> {
-    let resp = forge_provider::bundled_http_client()
-        .get(url)
-        .header("x-api-key", key)
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        tracing::debug!("benchmark API returned {}", resp.status());
-        return None;
+/// Fetch every page of the list and parse the combined entries (the 0–1 vs 0–100 scale is decided
+/// over the whole dataset, so pages are merged before parsing). Errors name the HTTP status or the
+/// schema problem so a retired or changed endpoint is diagnosable from the workflow log.
+async fn fetch_api(url: &str, key: &str) -> Result<Vec<Row>, String> {
+    let client = forge_provider::bundled_http_client();
+    let mut entries: Vec<Value> = Vec::new();
+    for page in 1..=MAX_PAGES {
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let page_url = format!("{url}{sep}page={page}");
+        let resp = client
+            .get(&page_url)
+            .header("x-api-key", key)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| format!("request to {url} failed: {e}"))?;
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| format!("reading the response from {url} failed: {e}"))?;
+        if !status.is_success() {
+            let snippet: String = body.chars().take(200).collect();
+            return Err(format!(
+                "{url} (page {page}) returned HTTP {status}: {}",
+                snippet.trim()
+            ));
+        }
+        let v: Value = serde_json::from_str(&body)
+            .map_err(|e| format!("{url} (page {page}) returned a body that is not JSON: {e}"))?;
+        match v
+            .get("data")
+            .and_then(Value::as_array)
+            .or_else(|| v.as_array())
+        {
+            Some(a) => entries.extend(a.iter().cloned()),
+            None => {
+                return Err(format!(
+                    "{url} (page {page}) has no `data` array; the response schema changed"
+                ))
+            }
+        }
+        let has_more = v
+            .pointer("/pagination/has_more")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !has_more {
+            break;
+        }
     }
-    let body = resp.text().await.ok()?;
-    let rows = parse_rows(&body);
-    (!rows.is_empty()).then_some(rows)
+    let total = entries.len();
+    let rows = parse_value(&Value::Array(entries));
+    if rows.is_empty() {
+        return Err(format!(
+            "{url} returned {total} entries but none had a name and `artificial_analysis_intelligence_index`; the response schema changed"
+        ));
+    }
+    Ok(rows)
 }
 
 /// Where each source lives. Production values come from [`Endpoints::live`]; tests point them at
@@ -278,12 +366,15 @@ async fn resolve(ep: &Endpoints, model_ids: &[String], force: bool) -> Option<Be
                 Some(c) if c.source != Source::OwnKey => may_retry(c),
                 Some(c) => {
                     c.age > SAFETY_TTL_SECS
-                        || (c.age > PARTIAL_TTL_SECS && c.rows.iter().any(|(_, _, c)| c.is_none()))
+                        || (c.age > PARTIAL_TTL_SECS && partly_rated(&c.rows))
                         || has_new_model(c)
                 }
             };
         if needs {
-            if let Some(rows) = fetch_api(&ep.api_url, key).await {
+            let fetched = fetch_api(&ep.api_url, key)
+                .await
+                .map_err(|e| tracing::debug!("benchmark API: {e}"));
+            if let Ok(rows) = fetched {
                 let scores = rows_to_scores(&rows);
                 save_cache(
                     &ep.cache,
@@ -386,6 +477,8 @@ pub(crate) fn provenance_line() -> Option<String> {
 }
 
 #[cfg(test)]
+mod api_tests;
+#[cfg(test)]
 mod ensure_tests;
 
 #[cfg(test)]
@@ -457,6 +550,73 @@ mod tests {
             opus.coding, 81.6,
             "capped at the best measured coding index"
         );
+    }
+
+    #[test]
+    fn coding_curve_is_strictly_increasing_and_below_100() {
+        let mut prev = coding_curve(0.0);
+        assert_eq!(prev, 0.0);
+        for i in 1..=1000 {
+            let y = coding_curve(i as f64 / 10.0);
+            assert!(y > prev, "tie or dip at intelligence {}", i as f64 / 10.0);
+            prev = y;
+        }
+        assert!(prev < CODING_CURVE_A);
+    }
+
+    #[test]
+    fn coding_curve_spot_values() {
+        for (x, want) in [(10.0, 21.5), (30.0, 62.5), (47.5, 77.0), (57.6, 80.2)] {
+            assert!(
+                (coding_curve(x) - want).abs() < 0.1,
+                "{x}: {}",
+                coding_curve(x)
+            );
+        }
+    }
+
+    #[test]
+    fn an_unrated_feed_gets_the_curve_with_no_ties() {
+        let rows: Vec<Row> = [57.6, 57.0, 53.4, 53.3, 31.7, 5.0]
+            .iter()
+            .map(|i| (format!("m{i}"), *i, None))
+            .collect();
+        let r = resolve_coding(&rows);
+        assert!(r.iter().all(|(_, _, _, est)| *est));
+        let mut codings: Vec<f64> = r.iter().map(|x| x.2).collect();
+        codings.sort_by(f64::total_cmp);
+        codings.dedup();
+        assert_eq!(
+            codings.len(),
+            rows.len(),
+            "distinct intelligence, distinct coding"
+        );
+        assert!(codings.iter().all(|c| *c < 100.0));
+    }
+
+    #[test]
+    fn only_curve_estimates_are_flagged_as_estimated() {
+        let unrated: Vec<Row> = vec![("GPT-6 Sol (max)".into(), 47.5, None)];
+        let s = rows_to_scores(&unrated)
+            .score_for("codex-oauth::gpt-6-sol")
+            .unwrap();
+        assert!(s.coding_estimated);
+        assert_eq!(
+            s.quality(true),
+            47.5,
+            "code-heavy work is judged on intelligence"
+        );
+
+        // A neighbour-ratio estimate sits on the measured coding scale, next to measured rows.
+        let partly: Vec<Row> = vec![
+            ("GPT-5.6 Sol (max)".into(), 47.0, Some(77.4)),
+            ("GPT-6 Sol (max)".into(), 47.5, None),
+        ];
+        let s = rows_to_scores(&partly)
+            .score_for("codex-oauth::gpt-6-sol")
+            .unwrap();
+        assert!(!s.coding_estimated);
+        assert_eq!(s.quality(true), s.coding);
     }
 
     #[test]

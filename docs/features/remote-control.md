@@ -701,6 +701,11 @@ an explicit terminal close or session shutdown sends a bounded kill command, mar
 exited, and removes it from the registry. Reconnects reuse the same handle and replay its bounded
 history; a close never leaves an orphaned child behind.
 
+Each PTY's reader, writer and exit watcher run on their own threads, not the async runtime's
+blocking pool. Shutting a runtime down waits for blocking-pool tasks, and these block for as long
+as any process holds the PTY open, so a shell that ignores EOF (or a process its rc file started)
+would otherwise hold up daemon or test shutdown indefinitely.
+
 A shell that exits on its own is marked exited but keeps its history, so a tab can still be read.
 The `status` frame and `GET /api/terminals` then carry its `exit_code` (absent for a shell that was
 killed), after the daemon has drained the shell's last output. The socket stays open for up to 30

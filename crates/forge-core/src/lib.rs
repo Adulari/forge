@@ -4929,6 +4929,25 @@ where
     stream_with_first_event_timeout(fut, activity, active_tools, idle, idle).await
 }
 
+/// The first-event deadline for a call: the configured one (clamped to the idle window, as
+/// `stream_with_first_event_timeout` documents), raised to the provider's prefill allowance for a
+/// prompt of `prompt_tokens`. Only a model that prefills multi-million-token prompts silently has
+/// an allowance; for every other model this is the configured deadline unchanged.
+pub(crate) fn first_event_deadline(
+    model: &str,
+    idle: std::time::Duration,
+    configured_secs: u64,
+    prompt_tokens: u64,
+) -> std::time::Duration {
+    let configured = std::time::Duration::from_secs(configured_secs);
+    let base = if configured.is_zero() || configured >= idle {
+        idle
+    } else {
+        configured
+    };
+    forge_provider::prefill_allowance(model, prompt_tokens).map_or(base, |a| base.max(a))
+}
+
 /// [`stream_with_idle_timeout`] with a separate, tighter deadline for the *first* event. A model
 /// that never starts (dead gateway, queued request) otherwise burns the whole idle window — 180s
 /// by default — before failover; an established stream keeps the longer `idle` tolerance. Any
@@ -4951,7 +4970,9 @@ where
     if idle.is_zero() {
         return fut.await;
     }
-    let first_event = if first_event.is_zero() || first_event >= idle {
+    // A first-event window longer than `idle` is deliberate (a multi-million-token prefill, see
+    // `first_event_deadline`); only zero falls back to the idle window.
+    let first_event = if first_event.is_zero() {
         idle
     } else {
         first_event
@@ -10194,6 +10215,66 @@ mod tests {
         .expect("heartbeat stream should finish within the test bound")
         .expect("provider heartbeats must prevent a false idle timeout");
         assert_eq!(result, "buffered stream completed");
+    }
+
+    #[test]
+    fn a_cold_multi_million_token_prompt_gets_a_longer_first_event_window() {
+        let idle = std::time::Duration::from_secs(180);
+        let cfg = 120;
+        let secs = |d: std::time::Duration| d.as_secs();
+        // Everyone else keeps the configured deadline, however large the prompt.
+        assert_eq!(
+            secs(first_event_deadline("kimi::k3", idle, cfg, 4_000_000)),
+            120
+        );
+        assert_eq!(
+            secs(first_event_deadline("openai::gpt-5.6", idle, cfg, 0)),
+            120
+        );
+        // SubQ scales with the prompt: never below the configured window, and well past it at 2M.
+        assert_eq!(
+            secs(first_event_deadline(
+                "subq::subq-savant-1.4",
+                idle,
+                cfg,
+                1_000
+            )),
+            120
+        );
+        assert!(
+            secs(first_event_deadline(
+                "subq::subq-savant-1.4",
+                idle,
+                cfg,
+                2_000_000
+            )) >= 600
+        );
+        assert!(
+            secs(first_event_deadline(
+                "subq::subq-savant-1.4",
+                idle,
+                cfg,
+                4_000_000
+            )) >= 1_000
+        );
+    }
+
+    #[tokio::test]
+    async fn first_event_window_longer_than_idle_is_honoured_until_the_first_event() {
+        let activity = std::sync::atomic::AtomicU64::new(0);
+        let started = std::time::Instant::now();
+        // idle 1s but first-event 5s: a silent stream is cut at ~5s, not at 1s.
+        let err = stream_with_first_event_timeout(
+            std::future::pending(),
+            &activity,
+            None,
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(started.elapsed() >= std::time::Duration::from_secs(4));
+        assert!(err.to_string().contains("no response"), "{err}");
     }
 
     #[tokio::test]

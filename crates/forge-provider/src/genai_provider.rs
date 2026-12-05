@@ -1135,6 +1135,7 @@ impl GenAiProvider {
         let sent_cap =
             crate::effective_output_token_cap(self.max_output_tokens, opts.max_output_tokens)
                 .or_else(|| crate::output_cap::learned_output_cap(model));
+        let sent_cap = model_quirks::subq_output_floor(model, sent_cap);
         if let Some(cap) = sent_cap {
             options = options.with_max_tokens(cap);
         }
@@ -1412,10 +1413,15 @@ impl GenAiProvider {
 
         // An *idle* timeout (per chunk), not a total cap: a long generation keeps emitting and
         // resets the clock; only a genuinely stalled stream trips it.
-        while let Some(event) = tokio::time::timeout(IDLE_TIMEOUT, stream.next())
+        // The wait for the FIRST chunk of a multi-million-token prompt is the provider's prefill,
+        // not a stall; every later chunk keeps the ordinary idle window.
+        let mut chunk_wait = crate::prefill_allowance(model, crate::rough_prompt_tokens(messages))
+            .map_or(IDLE_TIMEOUT, |a| a.max(IDLE_TIMEOUT));
+        while let Some(event) = tokio::time::timeout(chunk_wait, stream.next())
             .await
-            .map_err(|_| stall_error("stream stalled", IDLE_TIMEOUT))?
+            .map_err(|_| stall_error("stream stalled", chunk_wait))?
         {
+            chunk_wait = IDLE_TIMEOUT;
             let event = match event {
                 Ok(event) => event,
                 Err(raw) => {
@@ -2232,6 +2238,29 @@ mod tests {
             "length".to_string()
         ))));
         assert!(!cut_for_repetition(None));
+    }
+
+    #[test]
+    fn subq_is_never_asked_for_a_forced_tool_call_or_repetition_penalties() {
+        assert!(!accepts_required_tool_choice("subq::subq-savant-1.4"));
+        assert!(!crate::wire_params::accepts_repetition_penalties(
+            "subq::subq-savant-1.4"
+        ));
+    }
+
+    #[test]
+    fn subq_output_caps_are_floored_so_reasoning_cannot_eat_the_reply() {
+        use model_quirks::{subq_output_floor, SUBQ_MIN_OUTPUT_TOKENS};
+        assert_eq!(
+            subq_output_floor("subq::subq-savant-1.4", Some(256)),
+            Some(SUBQ_MIN_OUTPUT_TOKENS)
+        );
+        assert_eq!(
+            subq_output_floor("subq::subq-savant-1.4", Some(64_000)),
+            Some(64_000)
+        );
+        assert_eq!(subq_output_floor("subq::subq-savant-1.4", None), None);
+        assert_eq!(subq_output_floor("kimi::k3", Some(256)), Some(256));
     }
 
     #[test]

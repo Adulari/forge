@@ -16,6 +16,11 @@ pub(super) struct Ctx<'a> {
     pub store: &'a Store,
     pub vault: &'a Vault,
     pub device_id: [u8; 16],
+    /// Account records this device has not finished receiving. Downloads still apply, but nothing
+    /// is uploaded or tombstoned: a local item that merely looks new could overwrite a newer
+    /// account record that is still in the feed, and an item the device has not seen yet looks
+    /// absent. Held work is not lost; it is recomputed from the same state once the pass ends.
+    pub hold_uploads: bool,
 }
 
 pub(super) struct Remote {
@@ -86,10 +91,13 @@ pub(crate) async fn run_cycle(
             .context("Anywhere device id is missing")?,
         "device id",
     )?;
+    let pass = store.account_pass()?;
     let ctx = Ctx {
         store,
         vault: &vault,
         device_id,
+        hold_uploads: pass.catching_up()
+            || (pass.decided && store.unapplied_account_records()? > 0),
     };
     let mut first_error = None;
     for category in Category::ALL.into_iter().filter(|c| c.enabled(config)) {
@@ -334,6 +342,7 @@ async fn reconcile_category(ctx: &Ctx<'_>, category: Category) -> Result<()> {
             }
             match (remote_new, local_changed || local_removed) {
                 (false, false) => Ok(None),
+                (false, true) if ctx.hold_uploads => Ok(None),
                 (false, true) => upload(ctx, &id, name, loc, synced_hash).map(Some),
                 (true, false) => take_remote(
                     ctx,
@@ -352,6 +361,9 @@ async fn reconcile_category(ctx: &Ctx<'_>, category: Category) -> Result<()> {
                         (Some(_), None) | (None, None) => true,
                         (Some(p), Some(l)) => p.updated_at > l.modified_ms.unwrap_or_else(now_ms),
                     };
+                    if !remote_wins && ctx.hold_uploads {
+                        return Ok(None);
+                    }
                     let (step, kept) = if remote_wins {
                         let step = take_remote(
                             ctx,
@@ -468,6 +480,9 @@ fn collapse_duplicates(
     loc: Option<&LocalItem>,
     cands: &[(&String, &Remote)],
 ) -> Result<()> {
+    if ctx.hold_uploads {
+        return Ok(());
+    }
     let dupes: Vec<&(&String, &Remote)> = cands
         .iter()
         .filter(|(id, _)| id.as_str() != canonical)

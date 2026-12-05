@@ -34,3 +34,18 @@ pub(super) fn opencode_go_wrong_endpoint(error: &ProviderError) -> bool {
         ProviderError::Unavailable(_) | ProviderError::Auth(_)
     )
 }
+
+/// SubQ counts reasoning inside `max_tokens`, so a small cap (a recap or suggestion call, or a low
+/// `mesh.max_output_tokens`) can be eaten whole by thinking and come back as `content: null` with
+/// `finish_reason: "length"`. Its docs recommend 16,000 or more, or omitting the field. A cap
+/// below that is raised to it; no cap stays no cap. (Input plus `max_tokens` must fit the 4M
+/// window, which the trim budget guarantees: a request is trimmed to well under it.)
+pub(crate) const SUBQ_MIN_OUTPUT_TOKENS: u32 = 16_000;
+
+pub(super) fn subq_output_floor(model: &str, cap: Option<u32>) -> Option<u32> {
+    if model.starts_with("subq::") {
+        cap.map(|c| c.max(SUBQ_MIN_OUTPUT_TOKENS))
+    } else {
+        cap
+    }
+}
