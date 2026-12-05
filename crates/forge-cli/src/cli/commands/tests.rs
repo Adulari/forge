@@ -1059,7 +1059,7 @@ fn plugin_grammar_preserves_marketplace_and_optional_arguments() {
     assert!(matches!(
         cli.command.unwrap(),
         Command::Plugin {
-            cmd: PluginCmd::Install { ref plugin, marketplace: Some(ref marketplace) }
+            cmd: PluginCmd::Install { ref plugin, marketplace: Some(ref marketplace), .. }
         } if plugin == "package" && marketplace == "community"
     ));
     let cli = Cli::try_parse_from([

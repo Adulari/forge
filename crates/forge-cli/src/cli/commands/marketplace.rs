@@ -179,6 +179,21 @@ impl Drop for TempDir {
     }
 }
 
+/// A shallow clone of a plugin URL, removed on drop.
+pub(crate) struct ClonedPlugin(TempDir);
+
+impl ClonedPlugin {
+    pub(crate) fn path(&self) -> &Path {
+        &self.0 .0
+    }
+}
+
+pub(crate) async fn clone_for_plugin(url: &str) -> Result<ClonedPlugin> {
+    git_clone(url, None, github_token().as_deref())
+        .await
+        .map(ClonedPlugin)
+}
+
 async fn git_clone(target: &str, git_ref: Option<&str>, token: Option<&str>) -> Result<TempDir> {
     let dir = std::env::temp_dir().join(format!("forge-pkg-{}", forge_types::new_id()));
     let url = clone_url(target, token);
@@ -653,6 +668,9 @@ pub(crate) fn list_installed_and_marketplaces() -> Result<()> {
                 entry.files.len()
             );
         }
+    }
+    if let Some(dir) = forge_config::config_dir() {
+        super::cc_plugin::print_installed(&dir)?;
     }
     let m = load_marketplaces_at(&marketplaces_path()?)?;
     if !m.marketplaces.is_empty() {
