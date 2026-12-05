@@ -964,6 +964,19 @@ fn import_claude_scope_and_legacy_project_alias() {
             source: ImportSource::Claude { hooks: true, .. }
         }
     ));
+    // The plan and the replace switch are explicit.
+    let cli = Cli::try_parse_from(["forge", "import", "claude", "--dry-run", "--force"]).unwrap();
+    assert!(matches!(
+        cli.command.unwrap(),
+        Command::Import {
+            source: ImportSource::Claude {
+                dry_run: true,
+                force: true,
+                hooks: false,
+                ..
+            }
+        }
+    ));
     // Default (neither flag) → user scope: scope None + project false.
     let cli = Cli::try_parse_from(["forge", "import", "codex"]).unwrap();
     assert!(matches!(
@@ -1218,4 +1231,31 @@ fn oauth_headless_flags_use_optional_paste_value() {
         cli.command.unwrap(),
         Command::Mcp { cmd: Some(McpCmd::Login { paste: Some(ref value), .. }) } if value.contains("state=s")
     ));
+}
+
+#[test]
+fn auth_remove_takes_a_key_suffix() {
+    let cli =
+        Cli::try_parse_from(["forge", "auth", "openai", "--remove", "--key", "…ab12"]).unwrap();
+    assert!(matches!(
+        cli.command.unwrap(),
+        Command::Auth { remove: true, key: Some(ref key), .. } if key == "…ab12"
+    ));
+}
+
+#[test]
+fn auth_key_needs_remove() {
+    assert!(Cli::try_parse_from(["forge", "auth", "openai", "--key", "ab12"]).is_err());
+}
+
+#[test]
+fn auth_disable_and_enable_exclude_each_other_and_remove() {
+    assert!(Cli::try_parse_from(["forge", "auth", "openai", "--disable"]).is_ok());
+    assert!(Cli::try_parse_from(["forge", "auth", "openai", "--remove", "--disable"]).is_err());
+}
+
+#[test]
+fn models_disabled_lists_and_excludes_enable() {
+    assert!(Cli::try_parse_from(["forge", "models", "--disabled"]).is_ok());
+    assert!(Cli::try_parse_from(["forge", "models", "--disabled", "--enable", "x"]).is_err());
 }

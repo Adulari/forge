@@ -408,6 +408,11 @@ pub const COMMANDS: &[Command] = &[
         usage: "/control",
     },
     Command {
+        name: "access",
+        desc: "switch providers and models on or off, remove a stored key",
+        usage: "/access",
+    },
+    Command {
         name: "remote",
         desc: "toggle remote control — drive this session from a phone/desktop browser",
         usage: "/remote [--lan | --local | --anywhere]",

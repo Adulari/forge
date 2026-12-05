@@ -5,6 +5,7 @@ import {
   ShieldCheck,
   Trash2,
 } from "lucide-react-native";
+import { singleKeyActions } from "../lib/providerKeys";
 import { PageHeader } from "../components/ds/PageHeader";
 import React, { useEffect, useMemo, useState } from "react";
 import {
@@ -45,6 +46,7 @@ import {
   useRemoveAzureProvider,
   useRemoveCustomProvider,
   useRemoveOAuthAccount,
+  useRemoveProviderKey,
   useRemoveProviderKeys,
   useSaveAzureProvider,
   useSaveCustomProvider,
@@ -67,6 +69,7 @@ type KeyMode = "append" | "replace";
 type OAuthProviderId = OAuthAccountRequest["provider"];
 type PendingRemoval =
   | { kind: "keys"; provider: ProviderRow }
+  | { kind: "key"; provider: ProviderRow; suffix: string }
   | { kind: "custom"; provider: ProviderRow }
   | { kind: "azure"; provider: ProviderRow }
   | { kind: "oauth"; provider: ProviderRow; account: ProviderOAuthAccount };
@@ -130,6 +133,7 @@ function ProviderItem({
   onEnabled,
   onKey,
   onRemoveKeys,
+  onRemoveKey,
   onEditCustom,
   onEditAzure,
   onRemoveCustom,
@@ -143,6 +147,7 @@ function ProviderItem({
   onEnabled: (provider: ProviderRow, enabled: boolean) => void;
   onKey: (provider: ProviderRow) => void;
   onRemoveKeys: (provider: ProviderRow) => void;
+  onRemoveKey: (provider: ProviderRow, suffix: string) => void;
   onEditCustom: (provider: ProviderRow) => void;
   onEditAzure: (provider: ProviderRow) => void;
   onRemoveCustom: (provider: ProviderRow) => void;
@@ -284,6 +289,15 @@ function ProviderItem({
             onPress={() => onRemoveKeys(provider)}
           />
         ) : null}
+        {singleKeyActions(provider).map((action) => (
+          <Button
+            key={action.suffix}
+            label={action.label}
+            variant="ghost"
+            disabled={mutationBusy}
+            onPress={() => onRemoveKey(provider, action.suffix)}
+          />
+        ))}
         {provider.kind === "custom" ? (
           <>
             <Button label="Edit endpoint" variant="ghost" disabled={mutationBusy} onPress={() => onEditCustom(provider)} />
@@ -560,6 +574,7 @@ function ProvidersScreenBody() {
   const pull = usePullRefresh(() => Promise.all([query.refetch(), modelsQuery.refetch()]));
   const setEnabled = useSetProviderEnabled();
   const removeKeys = useRemoveProviderKeys();
+  const removeKey = useRemoveProviderKey();
   const switchAccount = useSwitchOAuthAccount();
   const removeAccount = useRemoveOAuthAccount();
   const removeCustom = useRemoveCustomProvider();
@@ -643,6 +658,8 @@ function ProvidersScreenBody() {
       let response;
       if (pending.kind === "keys") {
         response = await removeKeys.mutateAsync(pending.provider.id);
+      } else if (pending.kind === "key") {
+        response = await removeKey.mutateAsync({ provider: pending.provider.id, suffix: pending.suffix });
       } else if (pending.kind === "custom") {
         response = await removeCustom.mutateAsync(pending.provider.id);
       } else if (pending.kind === "azure") {
@@ -663,7 +680,9 @@ function ProvidersScreenBody() {
   const removalTitle =
     pendingRemoval?.kind === "keys"
       ? `Remove stored ${pendingRemoval.provider.id} keys?`
-      : pendingRemoval?.kind === "oauth"
+      : pendingRemoval?.kind === "key"
+        ? `Remove ${pendingRemoval.provider.id} key ${pendingRemoval.suffix}?`
+        : pendingRemoval?.kind === "oauth"
         ? `Remove ${pendingRemoval.account.id}?`
         : pendingRemoval
           ? `Remove ${pendingRemoval.provider.label}?`
@@ -671,7 +690,9 @@ function ProvidersScreenBody() {
   const removalMessage =
     pendingRemoval?.kind === "keys"
       ? "Only Forge-owned keyring/encrypted keys are removed. Environment variables remain unchanged."
-      : pendingRemoval?.kind === "oauth"
+      : pendingRemoval?.kind === "key"
+        ? "Only this one stored key is removed; the provider's other keys stay in rotation."
+        : pendingRemoval?.kind === "oauth"
         ? "This removes the selected OAuth account from the host's secure storage. Other accounts remain."
         : "The provider configuration and its Forge-owned stored keys are removed. Environment variables remain unchanged, and the daemon must restart to unload it.";
 
@@ -749,6 +770,7 @@ function ProvidersScreenBody() {
                     onEnabled={(row, value) => void enabled(row, value)}
                     onKey={setKeyProvider}
                     onRemoveKeys={(row) => setPendingRemoval({ kind: "keys", provider: row })}
+                    onRemoveKey={(row, suffix) => setPendingRemoval({ kind: "key", provider: row, suffix })}
                     onEditCustom={(row) => setCustomSheet({ visible: true, provider: row })}
                     onEditAzure={(row) => setAzureSheet({ visible: true, provider: row })}
                     onRemoveCustom={(row) => setPendingRemoval({ kind: "custom", provider: row })}

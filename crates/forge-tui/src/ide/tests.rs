@@ -105,6 +105,7 @@ fn open_first(app: &mut IdeApp) -> String {
         path: path.clone(),
         bucket: hunk::Bucket::Unstaged,
         file: Ok(Some(diff_file(&path, 3))),
+        hash: None,
     }));
     path
 }
@@ -326,6 +327,60 @@ fn approve_and_deny_echo_the_prompt_seq() {
 }
 
 #[test]
+fn enter_in_the_agent_panel_never_answers_a_permission() {
+    let mut app = app();
+    app.apply(IdeEvent::Snapshot(
+        "b".into(),
+        crate::board::LiveSnapshot {
+            session_id: "b".into(),
+            permission_prompt: Some("run write_file?".into()),
+            prompt_seq: 7,
+            ..Default::default()
+        },
+    ));
+    app.focus = Pane::Agent;
+    let actions = handle_key(&mut app, key(KeyCode::Enter));
+    assert!(
+        !actions.iter().any(|a| matches!(a, IdeAction::Input(..))),
+        "Enter opens the timeline item; only y allows: {actions:?}"
+    );
+}
+
+#[test]
+fn number_keys_answer_a_question_in_the_agent_panel_including_1_to_4() {
+    let mut app = app();
+    app.apply(IdeEvent::Snapshot(
+        "b".into(),
+        crate::board::LiveSnapshot {
+            session_id: "b".into(),
+            question: Some("pick one".into()),
+            question_options: ["one", "two", "three", "four", "five"]
+                .iter()
+                .map(|label| crate::board::QOption {
+                    label: (*label).into(),
+                    ..Default::default()
+                })
+                .collect(),
+            prompt_seq: 3,
+            ..Default::default()
+        },
+    ));
+    app.focus = Pane::Agent;
+    for (digit, n) in [('1', 1), ('2', 2), ('4', 4), ('5', 5)] {
+        let actions = press(&mut app, digit);
+        assert_eq!(
+            actions,
+            vec![IdeAction::Input(
+                "b".into(),
+                serde_json::json!({"kind":"answer","text":n.to_string(),"seq":3})
+            )],
+            "key {digit}"
+        );
+    }
+    assert_eq!(app.focus, Pane::Agent, "the keys did not switch the rail");
+}
+
+#[test]
 fn the_composer_sends_a_prompt() {
     let mut app = app();
     press(&mut app, 'm');
@@ -388,6 +443,7 @@ fn a_five_thousand_line_diff_draws_quickly() {
         path: "lib.rs".into(),
         bucket: hunk::Bucket::Unstaged,
         file: Ok(Some(big)),
+        hash: None,
     }));
     screen(&mut app, 200, 50);
     let mut term = Terminal::new(TestBackend::new(200, 50)).unwrap();
@@ -419,7 +475,39 @@ fn a_hunk_revert_confirmed_after_the_diff_changed_is_refused() {
         path,
         bucket: hunk::Bucket::Unstaged,
         file: Ok(Some(changed)),
+        hash: None,
     }));
     let actions = press(&mut app, 'y');
     assert!(actions.is_empty(), "same header, new content: {actions:?}");
+}
+
+#[test]
+fn a_review_comment_on_an_unattributed_file_is_sent_to_the_agent_it_was_filed_under() {
+    let mut calm = changes();
+    calm.sessions[1].waiting = false;
+    calm.sessions
+        .push(session("unattributed", false, vec![file("u.rs", "hu")]));
+    let mut app = IdeApp::new("/repo", NOW);
+    app.apply(IdeEvent::Reviewed(Default::default()));
+    app.apply(IdeEvent::Changes(Ok(calm)));
+    // The panel agent (cursor) is not the first session the daemon lists.
+    app.agent_cursor = app.agents.iter().position(|a| a.id == "b").unwrap();
+    app.open_file("unattributed".into(), "u.rs".into());
+    app.apply(IdeEvent::Diff(DiffLoaded {
+        session_id: "a".into(),
+        path: "u.rs".into(),
+        bucket: hunk::Bucket::Unstaged,
+        file: Ok(Some(diff_file("u.rs", 1))),
+        hash: None,
+    }));
+    press(&mut app, 'c');
+    for c in "fix".chars() {
+        press(&mut app, c);
+    }
+    handle_key(&mut app, key(KeyCode::Enter));
+    let actions = press(&mut app, 'S');
+    assert!(
+        matches!(actions.first(), Some(IdeAction::Input(id, _)) if id == "a"),
+        "{actions:?}"
+    );
 }

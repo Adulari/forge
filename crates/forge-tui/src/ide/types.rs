@@ -120,6 +120,8 @@ pub struct DiffLoaded {
     pub path: String,
     pub bucket: Bucket,
     pub file: Result<Option<WireDiffFile>, String>,
+    /// The queue hash the request was made at. `None` trusts whatever is current.
+    pub hash: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -185,6 +187,7 @@ pub enum IdeEvent {
     Blame {
         session_id: String,
         path: String,
+        hash: String,
         result: Result<Vec<super::wire::BlameLine>, String>,
     },
     Checks(String, Result<super::checks::WireActions, String>),
@@ -227,6 +230,8 @@ pub enum IdeAction {
         session_id: String,
         path: String,
         worktree: bool,
+        /// The queue hash when asked; the reply is stored under it, never under a newer one.
+        hash: String,
     },
     FetchGitStatus(String),
     FetchHistory(String),
@@ -288,6 +293,7 @@ pub enum IdeAction {
     FetchBlame {
         session_id: String,
         path: String,
+        hash: String,
     },
     FetchChecks(String),
     RunCheck {

@@ -99,3 +99,18 @@ describe("handoff helpers", () => {
     expect(linkedClaudeId(items, "s3")).toBeNull();
   });
 });
+
+describe("queued initial command safety", () => {
+  it("expires a command whose terminal never attached", () => {
+    queueInitialCommand("exp", "claude", "claude --resume x", 1_000);
+    expect(takeInitialCommand("exp", "claude", 1_000 + 60_000)).toBeNull();
+    queueInitialCommand("exp", "claude", "claude --resume y", 2_000_000);
+    expect(takeInitialCommand("exp", "claude", 2_000_000 + 1_000)).toBe("claude --resume y");
+  });
+  it("does not queue a second command for a terminal that already got one (it may be a running Claude TUI)", () => {
+    expect(queueInitialCommand("twice", "claude", "claude --resume x", 1_000)).toBe(true);
+    expect(takeInitialCommand("twice", "claude", 1_500)).toBe("claude --resume x");
+    expect(queueInitialCommand("twice", "claude", "claude --resume x", 5_000)).toBe(false);
+    expect(takeInitialCommand("twice", "claude", 5_100)).toBeNull();
+  });
+});

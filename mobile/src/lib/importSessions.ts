@@ -20,8 +20,30 @@ export interface ImportCandidate {
   linked_session_id?: string | null;
 }
 
+export type ImportConfigKind = "hook" | "memory" | "instructions" | "permissions" | "setting";
+export type ImportConfigStatus = "new" | "present" | "conflict" | "native" | "skipped";
+
+/** A hook, memory, rule set or setting of Claude Code, and what importing it would do. */
+export interface ImportConfigItem {
+  id: string;
+  kind: ImportConfigKind;
+  scope: "user" | "project";
+  status: ImportConfigStatus;
+  title: string;
+  /** What it maps to, or why it is skipped. Never a secret value. */
+  detail: string | null;
+}
+
+export interface ImportConfigOutcome {
+  id: string;
+  result: "imported" | "present" | "skipped" | "failed";
+  error: string | null;
+}
+
 export interface ImportScan {
   items: ImportCandidate[];
+  /** Claude Code hooks, memories and settings. Older daemons do not send it. */
+  config?: ImportConfigItem[];
   /** Where a conversation whose folder is gone opens unless another project is picked. */
   fallback_cwd: string;
 }
@@ -38,6 +60,7 @@ export interface ImportOutcome {
 
 export interface ImportReply {
   results: ImportOutcome[];
+  config_results?: ImportConfigOutcome[];
   imported: number;
   skipped: number;
   failed: number;
@@ -164,8 +187,94 @@ export function chunk<T>(items: readonly T[], size: number): T[][] {
 export function mergeReplies(replies: readonly ImportReply[]): ImportReply {
   return {
     results: replies.flatMap((r) => r.results),
+    config_results: replies.flatMap((r) => r.config_results ?? []),
     imported: replies.reduce((n, r) => n + r.imported, 0),
     skipped: replies.reduce((n, r) => n + r.skipped, 0),
     failed: replies.reduce((n, r) => n + r.failed, 0),
   };
+}
+
+const CONFIG_KIND_LABELS: Record<ImportConfigKind, string> = {
+  hook: "Hook",
+  memory: "Memory",
+  instructions: "Instructions",
+  permissions: "Permissions",
+  setting: "Setting",
+};
+
+const CONFIG_STATUS_LABELS: Record<ImportConfigStatus, string> = {
+  new: "New",
+  present: "Already in Forge",
+  conflict: "Differs from Forge",
+  native: "Read directly",
+  skipped: "Skipped",
+};
+
+export function configKindLabel(kind: ImportConfigKind): string {
+  return CONFIG_KIND_LABELS[kind];
+}
+
+export function configStatusLabel(status: ImportConfigStatus): string {
+  return CONFIG_STATUS_LABELS[status];
+}
+
+/** Only what would be written is tickable: present, native and skipped rows are information. */
+export function configSelectable(items: readonly ImportConfigItem[]): ImportConfigItem[] {
+  return items.filter((i) => i.status === "new");
+}
+
+export function pruneConfigSelection(items: readonly ImportConfigItem[], selected: ReadonlySet<string>): Set<string> {
+  const live = new Set(configSelectable(items).map((i) => i.id));
+  return new Set([...selected].filter((id) => live.has(id)));
+}
+
+export function configSubtitle(item: ImportConfigItem): string {
+  const where = item.scope === "project" ? "this project" : "your account";
+  const head = `${configKindLabel(item.kind)} · ${where} · ${configStatusLabel(item.status)}`;
+  return item.detail ? `${head}. ${item.detail}` : head;
+}
+
+export function configImportLabel(n: number): string {
+  return n === 0 ? "Import settings" : `Import ${n} ${n === 1 ? "item" : "items"}`;
+}
+
+export function configToast(results: readonly ImportConfigOutcome[]): ImportToast {
+  const imported = results.filter((r) => r.result === "imported").length;
+  const failed = results.filter((r) => r.result === "failed").length;
+  const message =
+    (imported > 0 ? `Imported ${imported} ${imported === 1 ? "item" : "items"}` : "Nothing new imported") +
+    (failed > 0 ? `, ${failed} failed` : "");
+  return { message, tone: failed > 0 ? (imported > 0 ? "warn" : "danger") : "success" };
+}
+
+/**
+ * Imports `items` batch by batch through `post`. A batch that fails after earlier ones went through
+ * keeps their results: the rest are reported as failed rather than the whole run vanishing into one
+ * error toast. Nothing imported yet: the error is rethrown so the caller can show its message.
+ */
+export async function importInBatches(
+  items: readonly { agent: ImportAgent; id: string }[],
+  post: (batch: { agent: ImportAgent; id: string }[], index: number) => Promise<ImportReply>,
+  allowEmpty = false,
+): Promise<ImportReply> {
+  const batches = chunk(items, IMPORT_BATCH);
+  if (batches.length === 0 && allowEmpty) batches.push([]);
+  const replies: ImportReply[] = [];
+  for (let index = 0; index < batches.length; index += 1) {
+    try {
+      replies.push(await post(batches[index], index));
+    } catch (error) {
+      if (replies.length === 0) throw error;
+      const message = error instanceof Error && error.message ? error.message : "Import failed";
+      const rest = batches.slice(index).flat();
+      replies.push({
+        results: rest.map((item) => ({ agent: item.agent, id: item.id, title: "", session_id: null, messages: 0, skipped: false, error: message })),
+        imported: 0,
+        skipped: 0,
+        failed: rest.length,
+      });
+      break;
+    }
+  }
+  return mergeReplies(replies);
 }

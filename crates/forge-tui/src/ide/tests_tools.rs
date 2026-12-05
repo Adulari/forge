@@ -116,6 +116,7 @@ fn open_diff(app: &mut IdeApp) -> String {
         path: path.clone(),
         bucket: hunk::Bucket::Unstaged,
         file: Ok(Some(diff_file(&path, 3))),
+        hash: None,
     }));
     path
 }
@@ -353,6 +354,7 @@ fn the_why_gutter_marks_lines_and_the_popup_jumps_to_the_turn() {
     app.apply(IdeEvent::Blame {
         session_id: "a".into(),
         path: "src/a.rs".into(),
+        hash: "h1".into(),
         result: Ok(vec![wire::BlameLine {
             line: 1,
             session_id: "a".into(),
@@ -525,10 +527,118 @@ fn the_terminal_opens_echoes_and_esc_esc_leaves() {
     assert_eq!(actions, vec![IdeAction::TermInput(b"t".to_vec())]);
     let actions = handle_key(&mut app, key(KeyCode::Enter));
     assert_eq!(actions, vec![IdeAction::TermInput(b"\r".to_vec())]);
-    let actions = handle_key(&mut app, key(KeyCode::Esc));
-    assert_eq!(actions, vec![IdeAction::TermInput(vec![0x1b])]);
+    assert!(
+        handle_key(&mut app, key(KeyCode::Esc)).is_empty(),
+        "the first Esc is held back"
+    );
     assert!(handle_key(&mut app, key(KeyCode::Esc)).is_empty());
     assert_eq!(app.focus, Pane::Editor);
+}
+
+fn open_terminal(app: &mut IdeApp) {
+    open_diff(app);
+    press(app, 't');
+    screen(app, 140, 40);
+    press(app, ']');
+    press(app, ']');
+    screen(app, 140, 40);
+    app.apply(IdeEvent::Tick);
+    assert!(app.term_focused());
+}
+
+#[test]
+fn a_lone_esc_reaches_the_shell_after_the_window_so_vim_still_works() {
+    let mut app = app();
+    open_terminal(&mut app);
+    assert!(handle_key(&mut app, key(KeyCode::Esc)).is_empty());
+    let mut sent = Vec::new();
+    for _ in 0..6 {
+        sent.extend(app.apply(IdeEvent::Tick));
+    }
+    assert!(sent.contains(&IdeAction::TermInput(vec![0x1b])), "{sent:?}");
+    assert!(app.term_focused(), "a lone Esc does not leave");
+}
+
+#[test]
+fn esc_then_a_key_sends_both_in_order() {
+    let mut app = app();
+    open_terminal(&mut app);
+    handle_key(&mut app, key(KeyCode::Esc));
+    assert_eq!(
+        press(&mut app, 'x'),
+        vec![IdeAction::TermInput(vec![0x1b, b'x'])]
+    );
+    assert!(app.term_focused());
+}
+
+#[test]
+fn the_terminal_gets_ctrl_punctuation_and_modified_arrows() {
+    use super::keys_input::key_bytes;
+    let ev = |code, modifiers| KeyEvent::new(code, modifiers);
+    assert_eq!(
+        key_bytes(&ev(KeyCode::Char('\\'), KeyModifiers::CONTROL)),
+        Some(vec![0x1c])
+    );
+    assert_eq!(
+        key_bytes(&ev(KeyCode::Char(']'), KeyModifiers::CONTROL)),
+        Some(vec![0x1d])
+    );
+    assert_eq!(
+        key_bytes(&ev(KeyCode::Left, KeyModifiers::CONTROL)),
+        Some(b"\x1b[1;5D".to_vec())
+    );
+    assert_eq!(
+        key_bytes(&ev(KeyCode::Up, KeyModifiers::SHIFT)),
+        Some(b"\x1b[1;2A".to_vec())
+    );
+    assert_eq!(
+        key_bytes(&ev(
+            KeyCode::Delete,
+            KeyModifiers::CONTROL | KeyModifiers::ALT
+        )),
+        Some(b"\x1b[3;7~".to_vec())
+    );
+    assert_eq!(key_bytes(&key(KeyCode::Left)), Some(b"\x1b[D".to_vec()));
+}
+
+#[test]
+fn the_bottom_panel_owns_its_keys() {
+    let mut app = app();
+    open_diff(&mut app);
+    press(&mut app, 't');
+    assert_eq!(app.focus, Pane::Bottom);
+    assert!(press(&mut app, 'x').is_empty());
+    assert!(
+        app.confirm.is_none(),
+        "x on an idle check must not ask to revert a hunk"
+    );
+    press(&mut app, 'a');
+    press(&mut app, 'r');
+    assert!(app.confirm.is_none());
+}
+
+#[test]
+fn checks_and_files_for_another_session_are_ignored() {
+    let mut app = app();
+    open_diff(&mut app);
+    press(&mut app, 't');
+    let found = WireActions {
+        actions: vec![],
+        untrusted: true,
+    };
+    app.apply(IdeEvent::Checks("other".into(), Ok(found.clone())));
+    assert!(!app.tools.checks.loaded, "another session's checks");
+    app.apply(IdeEvent::Checks("a".into(), Ok(found)));
+    assert!(app.tools.checks.loaded);
+    app.apply(IdeEvent::Entries {
+        session_id: "other".into(),
+        dir: String::new(),
+        result: Ok(WireEntries {
+            entries: vec![],
+            truncated: 0,
+        }),
+    });
+    assert!(!app.tools.files.dirs.contains_key(""));
 }
 
 #[test]
@@ -793,6 +903,7 @@ fn app_with_big_diff() -> IdeApp {
         path,
         bucket: hunk::Bucket::Unstaged,
         file: Ok(Some(big_diff(5000))),
+        hash: None,
     }));
     app
 }
@@ -832,6 +943,7 @@ fn opening_a_timeline_edit_lands_on_the_hunk_that_holds_its_line() {
         path,
         bucket: hunk::Bucket::Unstaged,
         file: Ok(Some(file)),
+        hash: None,
     }));
     assert_eq!(app.open.as_ref().unwrap().hunk, 2);
 }
@@ -882,4 +994,326 @@ fn the_claude_hand_off_opens_the_terminal_at_its_real_size_and_types_the_command
         actions[open + 1],
         IdeAction::TermInput(b"cd '/my repo' && claude --resume abc\n".to_vec())
     );
+}
+
+fn changes_with_hash(path: &str, hash: &str) -> ProjectChanges {
+    let mut c = changes();
+    for f in &mut c.sessions[0].files {
+        if f.path == path {
+            f.content_hash = hash.into();
+        }
+    }
+    c
+}
+
+#[test]
+fn saving_does_not_reload_the_buffer_when_the_changes_read_catches_up() {
+    let mut app = app();
+    let path = open_editor(&mut app, "one\ntwo\nthree\n");
+    handle_key(&mut app, key(KeyCode::Down));
+    handle_key(&mut app, key(KeyCode::Down));
+    press(&mut app, 'x');
+    handle_key(&mut app, ctrl('s'));
+    app.apply(IdeEvent::Saved {
+        session_id: "a".into(),
+        path: path.clone(),
+        result: Ok("disk2".into()),
+    });
+    let actions = app.apply(IdeEvent::Changes(Ok(changes_with_hash(&path, "h1-saved"))));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, IdeAction::FetchFile { .. })),
+        "our own save is not an agent edit: {actions:?}"
+    );
+    assert_eq!(
+        app.tools
+            .edit
+            .as_ref()
+            .unwrap()
+            .buf
+            .as_ref()
+            .unwrap()
+            .cursor()
+            .0,
+        2
+    );
+}
+
+#[test]
+fn typing_while_a_save_is_in_flight_stays_dirty() {
+    let mut app = app();
+    let path = open_editor(&mut app, "one\n");
+    press(&mut app, 'x');
+    handle_key(&mut app, ctrl('s'));
+    press(&mut app, 'y');
+    app.apply(IdeEvent::Saved {
+        session_id: "a".into(),
+        path,
+        result: Ok("disk2".into()),
+    });
+    assert!(
+        app.edit_dirty(),
+        "the keystroke after Ctrl+S was never saved"
+    );
+}
+
+#[test]
+fn reopening_asks_again_for_a_diff_whose_answer_was_lost() {
+    let mut app = app();
+    let actions = press(&mut app, 'j');
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, IdeAction::FetchDiff { .. })));
+    assert!(
+        !app.ensure_diff()
+            .iter()
+            .any(|a| matches!(a, IdeAction::FetchDiff { .. })),
+        "the fetch is in flight"
+    );
+    let again = app.reopen();
+    assert!(
+        again
+            .iter()
+            .any(|a| matches!(a, IdeAction::FetchDiff { .. })),
+        "the old channel is gone, so the diff must be requested again: {again:?}"
+    );
+}
+
+#[test]
+fn reopening_unsticks_a_save_whose_answer_was_lost() {
+    let mut app = app();
+    open_editor(&mut app, "one\n");
+    press(&mut app, 'x');
+    handle_key(&mut app, ctrl('s'));
+    assert!(handle_key(&mut app, ctrl('s')).is_empty(), "save in flight");
+    app.reopen();
+    assert!(matches!(
+        handle_key(&mut app, ctrl('s')).first(),
+        Some(IdeAction::SaveFile { .. })
+    ));
+}
+
+#[test]
+fn every_state_draws_at_every_small_size_without_panicking() {
+    let sizes: Vec<(u16, u16)> = (0..40u16)
+        .flat_map(|w| (0..14u16).map(move |h| (w, h)))
+        .chain([(100, 4), (110, 2), (159, 3), (160, 3), (200, 1), (200, 5)])
+        .collect();
+    let mut states: Vec<IdeApp> = Vec::new();
+    let mut diff = app();
+    open_diff(&mut diff);
+    states.push(diff);
+    let mut editing = app();
+    open_editor(&mut editing, "日本語\tx\n\nlast");
+    type_text(&mut editing, "é");
+    states.push(editing);
+    let mut bottom = app();
+    open_diff(&mut bottom);
+    handle_key(&mut bottom, key(KeyCode::Char('t')));
+    states.push(bottom);
+    let mut help = app();
+    open_diff(&mut help);
+    press(&mut help, '?');
+    states.push(help);
+    let mut confirm = app();
+    open_diff(&mut confirm);
+    press(&mut confirm, 'x');
+    states.push(confirm);
+    let mut comment = app();
+    open_diff(&mut comment);
+    press(&mut comment, 'c');
+    type_text(&mut comment, "日本語 comment");
+    states.push(comment);
+    let mut why = app();
+    open_diff(&mut why);
+    press(&mut why, 'w');
+    states.push(why);
+    let mut split = app();
+    open_diff(&mut split);
+    press(&mut split, 'v');
+    states.push(split);
+    let mut git = app();
+    open_diff(&mut git);
+    press(&mut git, '4');
+    states.push(git);
+    let mut files = app();
+    open_diff(&mut files);
+    press(&mut files, '3');
+    states.push(files);
+    for (i, state) in states.iter_mut().enumerate() {
+        for &(w, h) in &sizes {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                screen(state, w, h);
+            }));
+            assert!(r.is_ok(), "state {i} panicked drawing {w}x{h}");
+        }
+    }
+}
+
+#[test]
+fn a_failed_ship_gives_the_typed_message_back() {
+    let mut app = app();
+    press(&mut app, '4');
+    app.apply(IdeEvent::GitStatus("a".into(), Ok(git_status(1, 0))));
+    app.commit.text = "feat: keep me".into();
+    let actions = press(&mut app, 'Z');
+    assert!(matches!(actions.first(), Some(IdeAction::Ship { .. })));
+    assert!(app.commit.text.is_empty(), "cleared while in flight");
+    app.apply(IdeEvent::GitOp(Err("pre-commit hook failed".into())));
+    assert_eq!(app.commit.text, "feat: keep me");
+}
+
+#[test]
+fn a_ship_that_committed_but_failed_to_push_does_not_bring_the_message_back() {
+    let mut app = app();
+    press(&mut app, '4');
+    app.apply(IdeEvent::GitStatus("a".into(), Ok(git_status(1, 0))));
+    app.commit.text = "feat: done".into();
+    press(&mut app, 'Z');
+    app.apply(IdeEvent::GitOp(Err(
+        "committed, but the push failed: no remote".into(),
+    )));
+    assert!(app.commit.text.is_empty());
+}
+
+#[test]
+fn a_diff_read_for_an_older_hash_is_not_stored_as_current() {
+    let mut app = app();
+    let actions = press(&mut app, 'j');
+    let Some(IdeAction::FetchDiff { hash, path, .. }) = actions
+        .iter()
+        .find(|a| matches!(a, IdeAction::FetchDiff { .. }))
+    else {
+        panic!("{actions:?}");
+    };
+    assert_eq!(hash, "h1");
+    let path = path.clone();
+    // The agent edits the file while the read is out.
+    app.apply(IdeEvent::Changes(Ok(changes_with_hash(&path, "h1-new"))));
+    let actions = app.apply(IdeEvent::Diff(DiffLoaded {
+        session_id: "a".into(),
+        path: path.clone(),
+        bucket: hunk::Bucket::Unstaged,
+        file: Ok(Some(diff_file(&path, 3))),
+        hash: Some("h1".into()),
+    }));
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, IdeAction::FetchDiff { hash, .. } if hash == "h1-new")),
+        "the stale reply must trigger a fresh read: {actions:?}"
+    );
+}
+
+#[test]
+fn a_blame_read_for_an_older_hash_is_read_again() {
+    let mut app = app();
+    let path = open_diff(&mut app);
+    press(&mut app, 'w');
+    app.apply(IdeEvent::Changes(Ok(changes_with_hash(&path, "h1-new"))));
+    app.apply(IdeEvent::Blame {
+        session_id: "a".into(),
+        path: path.clone(),
+        hash: "h1".into(),
+        result: Ok(vec![]),
+    });
+    let actions = app.apply(IdeEvent::Tick);
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, IdeAction::FetchBlame { hash, .. } if hash == "h1-new")),
+        "{actions:?}"
+    );
+}
+
+#[test]
+fn a_file_that_is_one_newline_round_trips() {
+    let mut b = super::edit_buf::EditBuf::new("\n");
+    assert_eq!(b.to_text(), "\n");
+    assert_eq!(super::edit_buf::EditBuf::new("").to_text(), "");
+    b.insert_char('a');
+    assert_eq!(b.to_text(), "a\n");
+}
+
+#[test]
+fn x_on_an_untracked_file_says_why_and_big_x_offers_to_delete_it() {
+    let mut app = app();
+    let path = press(&mut app, 'j')
+        .iter()
+        .find_map(|a| match a {
+            IdeAction::FetchDiff { path, .. } => Some(path.clone()),
+            _ => None,
+        })
+        .unwrap();
+    app.apply(IdeEvent::Diff(DiffLoaded {
+        session_id: "a".into(),
+        path: path.clone(),
+        bucket: hunk::Bucket::Untracked,
+        file: Ok(Some(diff_file(&path, 1))),
+        hash: None,
+    }));
+    press(&mut app, 'x');
+    assert!(app.confirm.is_none());
+    let toast = app.toast.as_ref().unwrap().text.clone();
+    assert!(
+        toast.contains("untracked") && toast.contains("X deletes"),
+        "{toast}"
+    );
+    press(&mut app, 'X');
+    assert!(app
+        .confirm
+        .as_ref()
+        .unwrap()
+        .text
+        .starts_with("delete untracked file"));
+}
+
+#[test]
+fn a_and_x_on_a_diff_with_no_hunks_explain_themselves() {
+    let mut app = app();
+    let path = press(&mut app, 'j')
+        .iter()
+        .find_map(|a| match a {
+            IdeAction::FetchDiff { path, .. } => Some(path.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let mut file = diff_file(&path, 0);
+    file.binary = true;
+    app.apply(IdeEvent::Diff(DiffLoaded {
+        session_id: "a".into(),
+        path,
+        bucket: hunk::Bucket::Unstaged,
+        file: Ok(Some(file)),
+        hash: None,
+    }));
+    handle_key(&mut app, key(KeyCode::Tab));
+    for c in ['a', 'x'] {
+        app.toast = None;
+        press(&mut app, c);
+        let toast = app
+            .toast
+            .as_ref()
+            .map(|t| t.text.clone())
+            .unwrap_or_default();
+        assert!(toast.contains("binary file"), "{c}: {toast}");
+    }
+}
+
+#[test]
+fn the_help_overlay_scrolls_when_the_screen_is_short() {
+    let mut app = app();
+    press(&mut app, '?');
+    let first = screen(&mut app, 100, 12);
+    assert!(first.contains("next / previous changed file"), "{first}");
+    assert!(!first.contains("reload everything"), "{first}");
+    for _ in 0..80 {
+        press(&mut app, 'j');
+    }
+    assert!(app.help_open, "scroll keys keep it open");
+    let last = screen(&mut app, 100, 12);
+    assert!(last.contains("reload everything"), "{last}");
+    press(&mut app, 'q');
+    assert!(!app.help_open);
 }

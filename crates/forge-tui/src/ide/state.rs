@@ -45,6 +45,8 @@ pub struct IdeApp {
     pub(crate) groups: Vec<QueueGroup>,
     pub(crate) rows: Vec<QueueRow>,
     pub(crate) marks: ReviewedMarks,
+    /// Keys marked reviewed this run, oldest first: what survives when the saved marks are capped.
+    pub(super) recent_marks: Vec<String>,
     /// Limit the queue to one agent (`None` is "All agents").
     pub(crate) scope: Option<String>,
     pub(crate) agent_cursor: usize,
@@ -73,6 +75,7 @@ pub struct IdeApp {
     pub(crate) confirm: Option<Confirm>,
     pub(crate) toast: Option<Toast>,
     pub(crate) help_open: bool,
+    pub(crate) help_scroll: usize,
     pub(crate) hits: Vec<(Rect, Hit)>,
     pub(crate) view_h: usize,
     pub(crate) tools: Tools,
@@ -97,6 +100,7 @@ impl IdeApp {
             groups: Vec::new(),
             rows: Vec::new(),
             marks: ReviewedMarks::new(),
+            recent_marks: Vec::new(),
             scope: None,
             agent_cursor: 0,
             rail_tab: RailTab::Changes,
@@ -122,6 +126,7 @@ impl IdeApp {
             confirm: None,
             toast: None,
             help_open: false,
+            help_scroll: 0,
             hits: Vec::new(),
             view_h: 20,
             tools: Tools::default(),
@@ -300,7 +305,7 @@ impl IdeApp {
                 self.git_cursor = self.git_cursor.min(len.saturating_sub(1));
             }
             IdeEvent::GitStatus(_, Err(_)) => {}
-            IdeEvent::Diff(loaded) => self.apply_diff(loaded),
+            IdeEvent::Diff(loaded) => actions.extend(self.apply_diff(loaded)),
             IdeEvent::Routine(outcome) => actions.extend(self.apply_routine(outcome)),
             IdeEvent::Snapshot(id, snap) => {
                 if snap.closed {
@@ -326,7 +331,8 @@ impl IdeApp {
                     }
                     Err(e) => {
                         if let Some((message, body)) = self.pending_commit.take() {
-                            if self.commit == Input::default() {
+                            // A ship whose push failed already committed the message.
+                            if self.commit == Input::default() && !e.starts_with("committed, but") {
                                 self.commit = message;
                                 self.tools.suggested_body = body;
                             }
@@ -527,7 +533,7 @@ impl IdeApp {
     }
 
     pub(super) fn save_marks(&self) -> IdeAction {
-        IdeAction::SaveReviewed(marks_to_json(&self.marks, MARKS_CAP))
+        IdeAction::SaveReviewed(marks_to_json(&self.marks, MARKS_CAP, &self.recent_marks))
     }
 
     /// The fetch for the open file when its cached diff is missing or out of date.
@@ -552,14 +558,16 @@ impl IdeApp {
         if !self.inflight.insert(key.clone()) {
             return Vec::new();
         }
+        let hash = self.file_hash(&key.0, &key.1).unwrap_or("").to_string();
         vec![IdeAction::FetchDiff {
             session_id: self.route_session(&key.0),
             worktree: self.is_worktree(&key.0),
             path: key.1,
+            hash,
         }]
     }
 
-    pub(super) fn apply_diff(&mut self, loaded: DiffLoaded) {
+    pub(super) fn apply_diff(&mut self, loaded: DiffLoaded) -> Vec<IdeAction> {
         // The request carried the routed session; the cache is keyed by the queue's session.
         let key = self
             .open
@@ -580,12 +588,15 @@ impl IdeApp {
             for key in gone {
                 self.inflight.remove(&key);
             }
-            return;
+            return Vec::new();
         };
         self.inflight.remove(&key);
         match loaded.file {
             Ok(Some(file)) => {
-                let hash = self.file_hash(&key.0, &key.1).unwrap_or("").to_string();
+                let hash = loaded
+                    .hash
+                    .clone()
+                    .unwrap_or_else(|| self.file_hash(&key.0, &key.1).unwrap_or("").to_string());
                 let hunks = file.hunks.len();
                 self.cache.insert(
                     key,
@@ -615,6 +626,8 @@ impl IdeApp {
                 }
             }
         }
+        // The file moved on while the request was out: what arrived is not the current diff.
+        self.ensure_diff()
     }
 
     pub(super) fn apply_hunk(&mut self, outcome: HunkOutcome) -> Vec<IdeAction> {
@@ -660,10 +673,12 @@ impl IdeApp {
                 open.loading = true;
             }
             self.inflight.insert(key.clone());
+            let hash = self.file_hash(&key.0, &key.1).unwrap_or("").to_string();
             actions.push(IdeAction::FetchDiff {
                 session_id: self.route_session(&key.0),
                 worktree: self.is_worktree(&key.0),
                 path: key.1,
+                hash,
             });
         }
         actions
@@ -696,6 +711,7 @@ impl IdeApp {
         self.watching = want.clone();
         self.rebuild_timeline();
         let mut actions = vec![IdeAction::Watch(want.clone())];
+        actions.extend(self.sync_files());
         if let Some(id) = want {
             actions.push(IdeAction::FetchHistory(id.clone()));
             actions.push(IdeAction::FetchGitStatus(self.route_session(&id)));

@@ -352,4 +352,28 @@ export async function run() {}
         assert_eq!(row("interrupted").ok, None);
         assert_eq!(row("running").ok, None);
     }
+
+    #[test]
+    fn mutated_workflow_scripts_never_panic_the_metadata_parser() {
+        let script = "export const meta = {\n  name: 'é',\n  args: [{ name: \"x\", description: `d` }],\n  phases: [{ title: 'Scan' }, { title: 'Ver\u{e9}' }],\n};\nexport async function run() {}\n";
+        for (at, _) in script.char_indices() {
+            for insert in [
+                "é", "😀", "'", "\"", "`", "{", "}", "]", "[", "\\", "name:", "title:", "args:",
+            ] {
+                let mut mutated = String::from(&script[..at]);
+                mutated.push_str(insert);
+                mutated.push_str(&script[at..]);
+                for text in [mutated.as_str(), &script[..at]] {
+                    if let Some(meta) = meta_literal(text) {
+                        let _ = meta_args(meta);
+                        let _ = meta_phase_titles(meta);
+                        let _ = meta_string_field(meta, "name");
+                    }
+                    let _ = meta_args(text);
+                    let _ = meta_phase_titles(text);
+                    let _ = meta_string_field(text, "name");
+                }
+            }
+        }
+    }
 }

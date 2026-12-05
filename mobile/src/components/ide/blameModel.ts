@@ -39,3 +39,8 @@ export function whenLabel(createdAt: number | null, now: number): string | null 
   if (seconds < 86400) return `${Math.floor(seconds / 3600)} h ago`;
   return `${Math.floor(seconds / 86400)} d ago`;
 }
+
+/** Blame describes the working tree, so its line numbers only mean something on diffs that end in it. */
+export function traceApplies(bucket: "staged" | "unstaged" | "untracked" | "worktree"): boolean {
+  return bucket !== "staged";
+}

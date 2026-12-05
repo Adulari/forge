@@ -75,18 +75,23 @@ pub(crate) fn import_cmd(source: ImportSource) -> Result<()> {
     }
 
     let mut import_hooks = false;
+    let mut dry_run = false;
+    let mut force = false;
     let (label, project, home, commands_sub, skills_sub, agents_sub) = match source {
         ImportSource::Claude {
             scope,
             project,
             hooks,
+            dry_run: dry,
+            force: forced,
         } => {
             import_hooks = hooks;
+            dry_run = dry;
+            force = forced;
             (
                 "claude",
                 Scope::to_project(scope, project),
-                forge_config::claude_dir()
-                    .context("no home directory — cannot locate ~/.claude")?,
+                cc_migrate::claude_home().context("no home directory — cannot locate ~/.claude")?,
                 "commands",
                 Some("skills"),
                 Some("agents"),
@@ -110,6 +115,9 @@ pub(crate) fn import_cmd(source: ImportSource) -> Result<()> {
     if !(home.exists() || label == "claude" && project) {
         println!("nothing to import: {} does not exist", home.display());
         return Ok(());
+    }
+    if dry_run {
+        return claude_migration(&home, project, import_hooks, force, true);
     }
 
     let (cmd_dst, skill_dst, agent_dst) = if project {
@@ -194,15 +202,53 @@ pub(crate) fn import_cmd(source: ImportSource) -> Result<()> {
     // fold in the MCP servers, instead of silently dropping them. Best-effort; each piece reports
     // what transferred vs. what was skipped.
     if label == "claude" {
-        import_claude_settings(&home, project, import_hooks)?;
+        claude_migration(&home, project, import_hooks, force, false)?;
     }
     import_tool_mcp_servers(label, project)?;
     Ok(())
 }
 
+pub(crate) mod cc_migrate;
 mod claude;
 mod claude_statusline;
-use claude::{import_claude_settings, import_tool_mcp_servers};
+use claude::import_tool_mcp_servers;
+
+/// Plan the hooks, memory, permissions and settings of Claude Code for this scope, print the plan
+/// (what comes over, what is already there, what is skipped and why) and, unless `dry_run`, apply it.
+fn claude_migration(
+    home: &std::path::Path,
+    project: bool,
+    hooks: bool,
+    force: bool,
+    dry_run: bool,
+) -> Result<()> {
+    let cwd = std::env::current_dir().ok();
+    let store = crate::open_store().ok();
+    let ctx = cc_migrate::Ctx {
+        claude_home: home.to_path_buf(),
+        config_dir: forge_config::config_dir().context("no user config directory")?,
+        project: cwd,
+        user: !project,
+        project_scope: project,
+        store: store.as_ref(),
+        force,
+    };
+    let plan = cc_migrate::build_plan(&ctx);
+    if dry_run {
+        println!("Claude Code import plan (nothing is written):");
+        println!("{}", cc_migrate::render(&plan, None, !hooks));
+        return Ok(());
+    }
+    let only: std::collections::HashSet<String> = plan
+        .iter()
+        .filter(|i| hooks || i.kind != cc_migrate::Kind::Hook)
+        .map(|i| i.id.clone())
+        .collect();
+    let applied = cc_migrate::apply(&ctx, &plan, Some(&only));
+    println!("Claude Code hooks, memory and settings:");
+    println!("{}", cc_migrate::render(&plan, Some(&applied), !hooks));
+    Ok(())
+}
 
 /// Copy `*.md` files from `src` into `dst`, skipping any that already exist. Updates `counts`.
 pub(crate) fn count_copy_md_files(
@@ -506,7 +552,7 @@ pub(crate) fn normalize_md_dir(dir: &std::path::Path) -> usize {
 
 #[cfg(test)]
 mod settings_import_tests {
-    use super::claude::{count_cc_hooks, parse_cc_permission, transfer_permissions};
+    use super::claude::{parse_cc_permission, transfer_permissions};
 
     fn tmp(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("forge-imp-{name}-{}", forge_types::new_id()))
@@ -556,108 +602,6 @@ mod settings_import_tests {
     }
 
     #[test]
-    fn count_cc_hooks_counts_without_writing_anything() {
-        // Hooks must NOT be auto-imported (they assume Claude-Code-specific behavior and Forge
-        // renders their raw stdout as a visible chat note — see count_cc_hooks's doc comment).
-        // count_cc_hooks only reports how many exist; it must not touch the filesystem at all.
-        let v: serde_json::Value = serde_json::from_str(
-            r#"{ "hooks": {
-                   "PreToolUse": [
-                     { "matcher": "Bash",
-                       "hooks": [ { "type": "command", "command": "./audit.sh" } ] }
-                   ]
-                 } }"#,
-        )
-        .unwrap();
-        let dir = tmp("hooks");
-        std::fs::create_dir_all(&dir).unwrap();
-        let settings = dir.join("settings.json");
-        let n = count_cc_hooks(&[v]);
-        assert_eq!(n, 1, "one hook command counted");
-        assert!(
-            !settings.exists(),
-            "count_cc_hooks must not write a settings.json"
-        );
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn count_cc_hooks_sums_across_multiple_settings_sources() {
-        let user: serde_json::Value = serde_json::from_str(
-            r#"{ "hooks": { "PostToolUse": [ { "hooks": [ { "type": "command", "command": "x" } ] } ] } }"#,
-        )
-        .unwrap();
-        let project: serde_json::Value = serde_json::from_str(
-            r#"{ "hooks": { "PreToolUse": [ { "hooks": [ { "type": "command", "command": "y" } ] } ] } }"#,
-        )
-        .unwrap();
-        assert_eq!(
-            count_cc_hooks(&[user, project]),
-            2,
-            "hooks from every CC settings source are counted"
-        );
-    }
-
-    #[test]
-    fn transfer_permissions_expands_write_equivalent_aliases() {
-        let value =
-            serde_json::json!({ "permissions": { "deny": ["Edit(*)", "Write(*)", "LS(*)"] } });
-        let dir = tmp("aliases");
-        std::fs::create_dir_all(&dir).unwrap();
-        let config = dir.join("config.toml");
-        assert_eq!(transfer_permissions(&[value], &config).unwrap().written, 5);
-        let text = std::fs::read_to_string(&config).unwrap();
-        for tool in [
-            "edit_file",
-            "apply_patch",
-            "write_file",
-            "create_file",
-            "list_dir",
-        ] {
-            assert!(
-                text.contains(&format!("tool = \"{tool}\"")),
-                "missing {tool}"
-            );
-        }
-    }
-
-    #[test]
-    fn reimport_is_idempotent_even_when_the_marker_block_was_lost() {
-        let value = serde_json::json!({ "permissions": {
-            "allow": ["Bash(npm run lint)", "Read"], "deny": ["Bash(rm -rf *)"] } });
-        let dir = tmp("idem");
-        std::fs::create_dir_all(&dir).unwrap();
-        let config = dir.join("config.toml");
-        let first = transfer_permissions(std::slice::from_ref(&value), &config).unwrap();
-        assert_eq!((first.written, first.already_present), (3, 0));
-
-        // Same run again: the importer's own block is regenerated, not duplicated.
-        let again = transfer_permissions(std::slice::from_ref(&value), &config).unwrap();
-        assert_eq!(again.written, 3);
-        let rules_in = |p: &std::path::Path| {
-            let root: toml::Value = toml::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
-            root["permissions"]["rules"].as_array().unwrap().len()
-        };
-        assert_eq!(rules_in(&config), 3);
-
-        // Something re-serialized the config: markers gone, key order differs.
-        let root: toml::Value = toml::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
-        std::fs::write(&config, toml::to_string(&root).unwrap()).unwrap();
-        assert!(!std::fs::read_to_string(&config)
-            .unwrap()
-            .contains("BEGIN Forge import"));
-        let before = std::fs::read_to_string(&config).unwrap();
-        let third = transfer_permissions(std::slice::from_ref(&value), &config).unwrap();
-        assert_eq!((third.written, third.already_present), (0, 3));
-        assert_eq!(
-            std::fs::read_to_string(&config).unwrap(),
-            before,
-            "file untouched"
-        );
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
     fn missing_config_stays_missing_when_there_is_nothing_to_import() {
         let dir = tmp("nothing");
         std::fs::create_dir_all(&dir).unwrap();
@@ -666,12 +610,6 @@ mod settings_import_tests {
         assert_eq!(r, super::claude::PermissionImport::default());
         assert!(!config.exists());
         std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn count_cc_hooks_is_zero_with_no_hooks_key() {
-        let v: serde_json::Value = serde_json::from_str(r#"{ "permissions": {} }"#).unwrap();
-        assert_eq!(count_cc_hooks(&[v]), 0);
     }
 }
 

@@ -224,6 +224,7 @@ fn picker_enter_text(kind: Option<PickerKind>) -> &'static str {
         Some(PickerKind::RewindAction) => "Enter apply, 1-5 pick, type to guide a summary",
         Some(PickerKind::Tempers) => "Enter switch to this mode",
         Some(PickerKind::Models) => "Enter open this provider or pin this model",
+        Some(PickerKind::Access) => "Enter switch on/off, Delete remove the key",
         Some(PickerKind::ModelPin) | Some(PickerKind::ModelRung) => "Enter pin for this session",
         Some(PickerKind::CopyBlocks) => "Enter copy to the clipboard, w write to a file",
         Some(PickerKind::Duel) => {

@@ -27,3 +27,13 @@ describe("blame", () => {
     expect(whenLabel(1_700_000_000_000, 1_700_000_000 + 7300)).toBe("2 h ago");
   });
 });
+
+import { traceApplies } from "./blameModel";
+
+describe("traceApplies", () => {
+  it("blame is of the working tree, so a staged (index) diff has no valid mapping", () => {
+    expect(traceApplies("unstaged")).toBe(true);
+    expect(traceApplies("untracked")).toBe(true);
+    expect(traceApplies("staged")).toBe(false);
+  });
+});

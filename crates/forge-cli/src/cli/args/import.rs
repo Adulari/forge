@@ -15,8 +15,9 @@ pub(crate) enum ImportAgent {
 /// `forge skill import` / `forge skill load` instead.
 #[derive(Subcommand)]
 pub(crate) enum ImportSource {
-    /// Copy `~/.claude/commands/*.md` and `~/.claude/skills/*/` into Forge (user scope by
-    /// default). Existing definitions are kept; malformed files are skipped.
+    /// Copy `~/.claude/commands/*.md`, `~/.claude/skills/*/` and agents into Forge (user scope by
+    /// default), plus hooks (`--hooks`), auto-memory, permission rules and settings; `--dry-run`
+    /// shows the plan. Existing definitions are kept; malformed files are skipped.
     Claude {
         /// Where to import: `user` (default), `project`, or `local` (`./.forge`).
         #[arg(long, value_enum)]
@@ -29,6 +30,14 @@ pub(crate) enum ImportSource {
         /// written against Claude Code's behaviour, so they are opt-in.
         #[arg(long)]
         hooks: bool,
+        /// Print what would be imported, what is already in Forge and what is skipped (and why),
+        /// without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Replace Forge entries that differ from Claude Code's (hooks, memories, the default
+        /// temper). Without it an existing entry is never changed.
+        #[arg(long)]
+        force: bool,
     },
     /// Move a Claude Code session into Forge with its full history, to keep going on the
     /// claude-cli bridge. Prints the new Forge session id on stdout (the report goes to stderr),

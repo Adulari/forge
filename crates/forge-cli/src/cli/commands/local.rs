@@ -4,7 +4,9 @@ use crate::*;
 use anyhow::{Context, Result};
 
 mod auth;
-pub(crate) use auth::{auth, auth_codex_oauth, auth_xai_oauth, clear_auth_exclusion_in};
+pub(crate) use auth::{
+    auth, auth_codex_oauth, auth_xai_oauth, clear_auth_exclusion_in, toggle_provider,
+};
 
 /// Render a whole number of seconds as the coarsest useful unit (`"54m"`, `"3h"`, `"2d"`).
 fn human_secs(secs: i64) -> String {

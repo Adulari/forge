@@ -472,6 +472,21 @@ fn skipped_search_directory(entry: &DirEntry) -> bool {
     )
 }
 
+/// 1-based char column in `line` of a match found at byte `lower_offset` of its lowercase form;
+/// lowercasing can change byte lengths, so the offset cannot index `line` directly.
+fn char_column(line: &str, lower_offset: usize) -> usize {
+    let mut lower_bytes = 0;
+    let mut column = 1;
+    for c in line.chars() {
+        if lower_bytes >= lower_offset {
+            break;
+        }
+        lower_bytes += c.to_lowercase().map(char::len_utf8).sum::<usize>();
+        column += 1;
+    }
+    column
+}
+
 fn search_workspace(
     root: &Path,
     raw_query: &str,
@@ -581,7 +596,7 @@ fn search_workspace(
                 path: path.clone(),
                 kind: "match",
                 line: Some(line_index + 1),
-                column: Some(line[..column].chars().count() + 1),
+                column: Some(char_column(line, column)),
                 preview: Some(line.trim().chars().take(240).collect()),
             });
             if results.len() >= limit {
@@ -809,6 +824,16 @@ mod tests {
             .unwrap();
         assert_eq!(source_match.line, Some(2));
         assert_eq!(source_match.column, Some(10));
+    }
+
+    #[test]
+    fn content_search_survives_lowercase_that_changes_byte_length() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("a.txt"), "\u{130}\u{130} needle\n").unwrap();
+        let found =
+            search_workspace(directory.path(), "needle", "content", Some(10), false).unwrap();
+        assert_eq!(found.results.len(), 1);
+        assert_eq!(found.results[0].column, Some(4));
     }
 
     #[test]

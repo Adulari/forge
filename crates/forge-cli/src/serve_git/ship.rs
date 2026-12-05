@@ -184,7 +184,9 @@ fn pending_paths(root: &Path) -> Result<Vec<Pending>, String> {
             continue;
         }
         let (x, y) = (entry.as_bytes()[0], entry.as_bytes()[1]);
-        let path = &entry[3..];
+        let Some(path) = entry.get(3..) else {
+            return Err(format!("unreadable git status record {entry:?}"));
+        };
         if matches!(x, b'R' | b'C') {
             fields.next();
         }

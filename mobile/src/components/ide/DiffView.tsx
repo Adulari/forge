@@ -25,12 +25,13 @@ import type { DiffCell } from "../git/diffModel";
 import { languageForPath, styledSpans } from "../git/diffHighlight";
 import { buildHunkPatch, classifyHunkError, hunkActionDone, hunkActionsFor } from "../git/hunkActions";
 import { isGitReviewReadOnly } from "../git/gitReviewSupport";
-import { type BlameMap, isTraceable } from "./blameModel";
+import { type BlameMap, isTraceable, traceApplies } from "./blameModel";
 import { registerDiffController } from "./diffController";
 import { useFileDiff } from "./useFileDiff";
 import { DIFF_LINE_HEIGHT, HUNK_HEIGHT, buildDiffRows, hunkTarget, type DiffMode, type DiffRow } from "./diffRows";
 import { currentHunkIndex, hunkSelection, lineSelection } from "./hunkSelection";
-import { undoRequests, undoStepForHunk, type UndoStep } from "./hunkUndo";
+import { hunkKeyBlock } from "./hunkGuard";
+import { hunkUndoable, undoRequests, undoStepForHunk, type UndoStep } from "./hunkUndo";
 import { useWhyTraceOn } from "./ideSignals";
 import { IdeTextButton } from "./ideUi";
 import { CommentComposer, useAgentSend, type CommentTarget } from "./ReviewDraft";
@@ -91,9 +92,9 @@ export function DiffView({ sessionId, path, worktree, mode: forcedMode, onLoaded
   const canAccept = specs.some((spec) => spec.action === "stage" || spec.action === "unstage");
   const canRevert = specs.some((spec) => spec.action === "revert");
 
-  const live = useRef({ file, bucket, worktree, revision, hunkMutation, toast, send, sessionId, path, hunkStarts: built.hunkStarts, activeHunk });
+  const live = useRef({ file, bucket, worktree, readOnly, revision, hunkMutation, toast, send, sessionId, path, hunkStarts: built.hunkStarts, activeHunk });
   useEffect(() => {
-    live.current = { file, bucket, worktree, revision, hunkMutation, toast, send, sessionId, path, hunkStarts: built.hunkStarts, activeHunk };
+    live.current = { file, bucket, worktree, readOnly, revision, hunkMutation, toast, send, sessionId, path, hunkStarts: built.hunkStarts, activeHunk };
   });
 
   const undo = useCallback(async (steps: readonly UndoStep[]) => {
@@ -114,8 +115,12 @@ export function DiffView({ sessionId, path, worktree, mode: forcedMode, onLoaded
       try {
         await mutation.mutateAsync({ session, path: filePath, hunk_header: hunk.header, patch: buildHunkPatch(current, hunk), action });
         if (action === "revert") {
-          const step = undoStepForHunk(current, hunk);
-          toaster.show("Hunk reverted", { duration: UNDO_TOAST_MS, action: { label: "Undo", onPress: () => void undo([step]) } });
+          if (hunkUndoable(current)) {
+            const step = undoStepForHunk(current, hunk);
+            toaster.show("Hunk reverted", { duration: UNDO_TOAST_MS, action: { label: "Undo", onPress: () => void undo([step]) } });
+          } else {
+            toaster.show("Hunk reverted", { tone: "neutral" });
+          }
         } else {
           toaster.show(hunkActionDone(action), { tone: "success" });
         }
@@ -129,13 +134,10 @@ export function DiffView({ sessionId, path, worktree, mode: forcedMode, onLoaded
 
   const accept = useCallback(
     (index: number) => {
-      const { bucket: where, worktree: isWorktree, toast: toaster } = live.current;
-      if (isWorktree) {
-        toaster.show("This agent works in a worktree, so there is nothing to stage. Press r to mark the file reviewed.", { tone: "neutral" });
-        return;
-      }
-      if (where === "staged") {
-        toaster.show("Already staged. Use Unstage in the Git tab to take it back.", { tone: "neutral" });
+      const { file: current, bucket: where, worktree: isWorktree, toast: toaster } = live.current;
+      const blocked = current ? hunkKeyBlock("stage", { bucket: where, file: current, readOnly: live.current.readOnly, worktree: isWorktree }) : null;
+      if (blocked) {
+        toaster.show(blocked, { tone: "neutral" });
         return;
       }
       void runHunk(index, "stage");
@@ -144,9 +146,10 @@ export function DiffView({ sessionId, path, worktree, mode: forcedMode, onLoaded
   );
   const revert = useCallback(
     (index: number) => {
-      const { bucket: where, toast: toaster } = live.current;
-      if (where === "staged") {
-        toaster.show("Unstage this hunk first. Revert only changes the working tree.", { tone: "neutral" });
+      const { file: current, bucket: where, worktree: isWorktree, toast: toaster } = live.current;
+      const blocked = current ? hunkKeyBlock("revert", { bucket: where, file: current, readOnly: live.current.readOnly, worktree: isWorktree }) : null;
+      if (blocked) {
+        toaster.show(blocked, { tone: "neutral" });
         return;
       }
       void runHunk(index, "revert");
@@ -233,7 +236,7 @@ export function DiffView({ sessionId, path, worktree, mode: forcedMode, onLoaded
           />
         );
       }
-      const showTrace = traceOn;
+      const showTrace = traceOn && traceApplies(bucket);
       if (item.kind === "line") {
         const side = item.cell.kind === "del" ? "old" : "new";
         const info = showTrace && isTraceable(side, item.cell.kind) ? trace.get(item.cell.lineNo) : undefined;
@@ -301,7 +304,7 @@ export function DiffView({ sessionId, path, worktree, mode: forcedMode, onLoaded
         onScrollToIndexFailed={(info) => listRef.current?.scrollToOffset({ offset: info.averageItemLength * info.index, animated: false })}
         ListEmptyComponent={<View />}
       />
-      {traceOn ? (
+      {traceOn && traceApplies(bucket) ? (
         <Suspense fallback={null}>
           <WhyTraceLoader sessionId={sessionId} path={path} onMap={onMap} />
           {traceCard ? <WhyTraceCard info={traceCard.info} path={path} line={traceCard.line} onClose={() => setTraceCard(null)} /> : null}

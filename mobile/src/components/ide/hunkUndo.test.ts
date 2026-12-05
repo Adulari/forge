@@ -69,3 +69,16 @@ describe("undoStepsForFile", () => {
     expect(requests).toHaveLength(2);
   });
 });
+
+import { hunkUndoable } from "./hunkUndo";
+
+describe("hunkUndoable", () => {
+  it("only offers undo for a modified file whose diff rebuilds from its hunks", () => {
+    expect(hunkUndoable(file)).toBe(true);
+    expect(hunkUndoable({ ...file, kind: "deleted" })).toBe(false);
+    expect(hunkUndoable({ ...file, kind: "created" })).toBe(false);
+    expect(hunkUndoable({ ...file, orig_path: "old.rs" })).toBe(false);
+    expect(hunkUndoable({ ...file, skipped_lines: 3 })).toBe(false);
+    expect(hunkUndoable({ ...file, binary: true })).toBe(false);
+  });
+});

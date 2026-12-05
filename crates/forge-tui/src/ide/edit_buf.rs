@@ -33,6 +33,8 @@ pub struct EditBuf {
     undo: Vec<Edit>,
     redo: Vec<Edit>,
     trailing_newline: bool,
+    /// A file that is a single newline has one empty line, like an empty file does.
+    only_newline: bool,
     run: Run,
 }
 
@@ -70,13 +72,14 @@ impl EditBuf {
             undo: Vec::new(),
             redo: Vec::new(),
             trailing_newline,
+            only_newline: text == "\n",
             run: Run::None,
         }
     }
 
     pub fn to_text(&self) -> String {
         if self.lines.len() == 1 && self.lines[0].is_empty() {
-            return String::new();
+            return if self.only_newline { "\n" } else { "" }.to_string();
         }
         let mut out = self.lines.join("\n");
         if self.trailing_newline {
@@ -110,6 +113,10 @@ impl EditBuf {
 
     pub fn mark_saved(&mut self) {
         self.saved_version = self.version;
+    }
+
+    pub fn mark_saved_at(&mut self, version: u64) {
+        self.saved_version = version;
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -710,5 +717,46 @@ mod tests {
             large <= small * 10 + std::time::Duration::from_millis(5),
             "typing in a large buffer is {large:?}, against {small:?} in a small one"
         );
+    }
+
+    #[test]
+    fn random_edits_keep_the_cursor_valid_and_undo_restores_the_text() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let original = "héllo\n日本語\n\n  indented\ttab\nlast";
+        for _ in 0..200 {
+            let mut b = EditBuf::new(original);
+            let before = b.to_text();
+            for _ in 0..60 {
+                match next(16) {
+                    0 => b.insert_char(['a', 'é', '日', ' ', '\t'][next(5) as usize]),
+                    1 => b.insert_char('\n'),
+                    2 => b.insert_str("x\ny日\nz"),
+                    3 => b.backspace(),
+                    4 => b.delete(),
+                    5 => b.move_left(),
+                    6 => b.move_right(),
+                    7 => b.move_up(),
+                    8 => b.move_down(),
+                    9 => b.home(),
+                    10 => b.end(),
+                    11 => b.indent(),
+                    12 => b.outdent(),
+                    13 => b.page_down(3),
+                    14 => b.doc_end(),
+                    _ => b.set_cursor(next(9) as usize, next(9) as usize),
+                }
+                let (r, c) = b.cursor();
+                assert!(r < b.line_count());
+                assert!(c <= b.lines()[r].chars().count());
+            }
+            while b.undo() {}
+            assert_eq!(b.to_text(), before);
+        }
     }
 }

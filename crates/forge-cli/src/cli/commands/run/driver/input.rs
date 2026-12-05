@@ -277,6 +277,13 @@ impl DriverState {
                     open_sessions_picker(&mut self.app, &query)?;
                 }
                 KeyKind::DeleteForward
+                    if self.app.picker.kind == Some(forge_tui::PickerKind::Access) =>
+                {
+                    if let Some(row) = self.app.picker.selected_row().cloned() {
+                        super::super::access_menu::delete(&mut self.app, &row);
+                    }
+                }
+                KeyKind::DeleteForward
                     if self.app.picker.kind == Some(forge_tui::PickerKind::Sessions) =>
                 {
                     if let Some(row) = self.app.picker.selected_row() {

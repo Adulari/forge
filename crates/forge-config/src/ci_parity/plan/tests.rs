@@ -351,3 +351,17 @@ fn job_gated_on_the_ref_is_skipped_and_deploy_tools_are_never_run() {
         .iter()
         .any(|s| s.reason.starts_with("conditional job")));
 }
+
+#[test]
+fn mutated_workflows_plan_without_panicking() {
+    let doc = "name: CI\non:\n  push:\n    branches: [main]\nenv:\n  A: \"${{ matrix.os }}\"\njobs:\n  check:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        os: [a, b]\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          fetch-depth: 1\n      - name: é\n        run: git fetch --depth=1 && echo ${{ env.A }} é\n        if: ${{ github.ref == 'x' }}\n";
+    for (at, _) in doc.char_indices() {
+        for insert in ["é", "😀", "${{", "}}", "${{}}", "'", "\"", "[", "}", ":"] {
+            let mut mutated = String::from(&doc[..at]);
+            mutated.push_str(insert);
+            mutated.push_str(&doc[at..]);
+            let _ = plan(&[("ci.yml", mutated.as_str())]);
+        }
+        let _ = plan(&[("ci.yml", &doc[..at])]);
+    }
+}

@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { request } from "./api";
 import { useAuth } from "./auth";
-import { IMPORT_BATCH, type ImportAgent, type ImportReply, type ImportScan, chunk, mergeReplies } from "./importSessions";
+import { type ImportAgent, type ImportReply, type ImportScan, importInBatches as importBatches } from "./importSessions";
 
 function getImportScan(baseUrl: string): Promise<ImportScan> {
   return request(baseUrl, "/api/import/scan");
@@ -12,25 +12,28 @@ function postImport(
   baseUrl: string,
   items: { agent: ImportAgent; id: string }[],
   fallbackCwd?: string,
+  config: string[] = [],
 ): Promise<ImportReply> {
   return request(
     baseUrl,
     "/api/import",
-    { method: "POST", body: JSON.stringify({ items, fallback_cwd: fallbackCwd || undefined }) },
+    { method: "POST", body: JSON.stringify({ items, config, fallback_cwd: fallbackCwd || undefined }) },
     120_000,
   );
 }
 
-
-
-async function importInBatches(
+/** The settings ride with the first batch; a settings-only import is one request of its own. */
+function importInBatches(
   baseUrl: string,
   items: { agent: ImportAgent; id: string }[],
   fallbackCwd?: string,
+  config: string[] = [],
 ): Promise<ImportReply> {
-  const replies: ImportReply[] = [];
-  for (const batch of chunk(items, IMPORT_BATCH)) replies.push(await postImport(baseUrl, batch, fallbackCwd));
-  return mergeReplies(replies);
+  return importBatches(
+    items,
+    (batch, index) => postImport(baseUrl, batch, fallbackCwd, index === 0 ? config : []),
+    config.length > 0,
+  );
 }
 
 export const scanKey = (baseUrl: string | null) => ["import-scan", baseUrl] as const;
@@ -51,8 +54,12 @@ export function useImportScan() {
 export function useImportSessions() {
   const { baseUrl } = useAuth();
   const queryClient = useQueryClient();
-  return useMutation<ImportReply, Error, { items: { agent: ImportAgent; id: string }[]; fallbackCwd?: string }>({
-    mutationFn: ({ items, fallbackCwd }) => importInBatches(baseUrl as string, items, fallbackCwd),
+  return useMutation<
+    ImportReply,
+    Error,
+    { items: { agent: ImportAgent; id: string }[]; fallbackCwd?: string; config?: string[] }
+  >({
+    mutationFn: ({ items, fallbackCwd, config }) => importInBatches(baseUrl as string, items, fallbackCwd, config),
     // After a timeout the host may still have finished: a rescan shows what really came over,
     // and importing is idempotent per conversation, so trying again is safe.
     onSettled: () => {

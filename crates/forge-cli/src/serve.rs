@@ -756,7 +756,11 @@ pub(crate) async fn serve_cmd(
     // resurrected is never mistaken for one whose session ended.
     let supervised = state.clone();
     tokio::spawn(async move {
-        resurrect_fleet(supervised.clone()).await;
+        // Its own task: a panic while restoring one session must not also take the drain and
+        // dispatch supervisors down with it.
+        if let Err(error) = tokio::spawn(resurrect_fleet(supervised.clone())).await {
+            eprintln!("⚠ restoring the previous fleet stopped early: {error}");
+        }
         tokio::spawn(crate::serve_drain::run(supervised.clone()));
         crate::serve_dispatch::run_supervisor(supervised).await;
     });
@@ -1114,10 +1118,7 @@ pub(crate) fn daemon_routes(state: Arc<DaemonState>) -> Router {
         // Provider/account management is deliberately Direct-only. These routes are absent from
         // forge-anywhere-protocol's typed allowlist, and responses never contain raw credentials.
         .route(&format!("{base}/api/providers"), get(providers_page))
-        .route(
-            &format!("{base}/api/providers/{{provider}}/keys"),
-            post(store_provider_key).delete(remove_provider_keys),
-        )
+        .merge(serve_providers::key_routes(&base))
         .route(
             &format!("{base}/api/providers/{{provider}}"),
             patch(set_provider_enabled),
@@ -2024,7 +2025,7 @@ pub(crate) async fn fork_session(
         worktree: adopted_worktree,
         title: child_title
             .clone()
-            .unwrap_or_else(|| format!("Fork of {}", &id[..id.len().min(8)])),
+            .unwrap_or_else(|| format!("Fork of {}", id.chars().take(8).collect::<String>())),
         mock: state.mock,
         model: requested_model.clone().or_else(|| {
             // A `--mock` daemon's sessions record `mock::mock`, which is not a real provider id.
@@ -2132,7 +2133,7 @@ pub(crate) async fn resurrect_fleet(state: Arc<DaemonState>) {
             let _ = state.store.set_session_daemon_live(&id, false);
             println!(
                 "  session {} is open in a terminal; leaving it there",
-                &id[..id.len().min(8)]
+                id.chars().take(8).collect::<String>()
             );
             continue;
         }

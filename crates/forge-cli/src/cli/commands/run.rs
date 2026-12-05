@@ -85,6 +85,7 @@ pub(crate) type PendingDuel = Option<(
 mod local_presence;
 use local_presence::LocalPresenceGuard;
 
+mod access_menu;
 mod atfiles;
 mod control_menu;
 mod turns_menu;
@@ -3023,6 +3024,13 @@ pub(crate) async fn run_chat_tui(
                                     }
                                 }
                             }
+                        }
+                    }
+                    KeyKind::DeleteForward
+                        if app.picker.kind == Some(forge_tui::PickerKind::Access) =>
+                    {
+                        if let Some(row) = app.picker.selected_row().cloned() {
+                            access_menu::delete(&mut app, &row);
                         }
                     }
                     KeyKind::DeleteForward

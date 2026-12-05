@@ -155,6 +155,13 @@ impl Store {
         })
     }
 
+    /// The id of the memory in `scope` that `text` would merge into as the same fact, without
+    /// writing anything.
+    pub fn find_duplicate_memory(&self, scope: &str, text: &str) -> Result<Option<String>> {
+        let conn = self.lock()?;
+        find_duplicate_memory_on(&conn, scope, text.trim())
+    }
+
     /// All memories in a scope, most-salient + most-recent first.
     pub fn list_memories(&self, scope: &str) -> Result<Vec<Memory>> {
         let conn = self.lock()?;

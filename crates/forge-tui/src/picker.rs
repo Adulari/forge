@@ -46,6 +46,9 @@ pub enum PickerKind {
     /// The control-tools menu (`/control`): Enter switches the tool on the row on or off. Each
     /// row's `id` is the tool name; audit rows carry an `audit` id and do nothing.
     ControlTools,
+    /// The access menu (`/access`): provider on/off, stored keys by masked suffix, disabled
+    /// models. Row ids are `provider:<p>`, `key:<p>:<suffix>` and `model:<id>`.
+    Access,
     /// The turn endings overlay (`/turns`): counts by end reason for the session and project, then
     /// the recent turns that did not finish. Enter on a turn shows what happened and what to do.
     Turns,
