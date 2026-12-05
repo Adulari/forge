@@ -5,27 +5,28 @@ we know, and the planned fix.
 
 ## What is open right now
 
-Headings ending in `(fixed)` are kept as history. Currently open:
+Headings ending in `(fixed)` are kept as history. Nothing in the daemon-outage family is open: the
+store-poisoning outage ended (see below) and the two follow-ups it left are fixed.
 
-- **Store poisoning by dev builds — the outage is LIVE, the code fix is not** — anything built from
-  a working tree opened the real store and migrated it to that branch's schema; the installed
-  release binary then refuses it and `forge serve` cannot start. The store sits at **schema 26**
-  against an installed binary supporting **23**, with the daemon at **34,353 restarts** and
-  Anywhere dark (measured 2026-08-11 14:15). Every fix has now **merged** — per-route #985/#994,
-  the class fix #995, test isolation #965, permanent-failure exit #996 — but **none is released**,
-  so the machine still runs a binary that has none of them. Ending this needs a release, not more
-  code.
-- **No deadman alarm for the daemon** — those 34,353 restarts produced nothing but repeated journal
-  lines: no push, no notification, no statusline signal. The obvious sender reads its subscriber
-  list *from the store*, so it is silent in exactly the case it exists for.
-- **Version-notice labelling** — `OperationalNotice` renders the updater's *available* version
-  while `UpdateNotice` headings a bare `Forge <version>` for the *installed* one. #978 removed the
-  drift that made them diverge wildly (2.6.6 vs 2.12.1), so the numbers now agree, but the
-  installed-build heading still carries no qualifier saying which it is.
+- **Deadman alarm for the daemon (fixed)** — `forge service install` has written an
+  `OnFailure=forge-serve-alert.service` handler since #1134, which covers a permanent failure
+  (exit 78). A crash loop of any other kind never reached it, because the unit retries forever on
+  purpose (`StartLimitIntervalSec=0`, so a boot-time network outage cannot park Anywhere in
+  `failed`). `forge serve` now also writes a store-independent marker, `daemon-failing.json`, from
+  its own failure path; `forge doctor`, the TUI startup note, `forge attach` errors and the desktop
+  banner read it, and the third failed start in a row raises one desktop notification. See
+  [host-durability.md](features/host-durability.md#the-failing-daemon-marker).
+- **Version-notice labelling (fixed)** — update copy now says which build a version belongs to:
+  `Forge Desktop <v>` for the app, `Forge (CLI) <v>` for the daemon. The installed-build sheet was
+  already headed "What's new in v<v>".
 
 Everything else below is either resolved or a recorded measurement finding.
 
-## Store poisoning by dev builds
+## Store poisoning by dev builds (fixed)
+
+**Status (re-measured 2026-12-05): resolved.** The installed binary is 2.31.0 and carries every fix
+below; the store reads schema 58, `forge-serve` has `NRestarts=0` and has been active since the
+previous day. The measurements in the rest of this section are the August outage, kept as history.
 
 **Symptom (four occurrences):** `forge serve` refuses to start with `database schema version <n> is
 newer than this build supports (<m>)`, Anywhere goes down, and local Forge may keep answering on a
@@ -43,7 +44,7 @@ directly at `target/debug/forge` (#994).
 drop-in sets `StartLimitIntervalSec=0` so transient network failures retry forever, and nothing
 distinguished a permanent failure from a transient one.
 
-**This is not past tense.** Measured 2026-08-11 14:15: the store is at schema **26** while the
+**August 2026 measurement (history).** Measured 2026-08-11 14:15: the store is at schema **26** while the
 installed binary (2.12.2) supports **23**, and `forge-serve` is at **NRestarts=34353** — days of
 continuous failure with Anywhere dark throughout. The 2026-08-07 recovery (a hand-written
 `PRAGMA user_version = 23`) did not hold. Prefer re-measuring over trusting the number above; it

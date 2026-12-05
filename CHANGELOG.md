@@ -6,6 +6,14 @@ All notable changes to Forge are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- A daemon that keeps failing to start is now visible without the store. `forge serve` leaves a `daemon-failing.json` marker (failure count, exit code, last error) that `forge doctor`, the TUI startup note, `forge attach` connection errors and the desktop banner report, and the third failed start in a row raises one desktop notification. Before, only exit 78 reached the `OnFailure=` alert; any other crash loop produced journal lines and nothing else. Details in `docs/features/host-durability.md`.
+
+### Fixed
+
+- Update banners name the build a version belongs to: "Forge (CLI) 2.5.0 is available on the host" and "Updated to Forge Desktop 2.5.0", instead of a bare "Forge 2.5.0" that could mean either.
+
 ## [2.31.0] - 2026-12-02
 
 ### Added

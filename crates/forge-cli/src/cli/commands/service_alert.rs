@@ -50,7 +50,11 @@ pub(crate) fn alert_cmd() -> Result<()> {
     // stderr first and unconditionally: under systemd this lands in the journal, so the signal
     // survives even where no desktop session exists to receive a notification.
     eprintln!("{message}");
-    notify_desktop(&message);
+    // The marker is what `forge doctor`, the TUI and `forge attach` read; it is written here too
+    // because systemd gives up (exit 78, start limit) without the daemon getting to record it.
+    let code = exit_status.parse::<i32>().ok();
+    crate::daemon_failing::record_failure(&format!("{result}: {message}"), code);
+    notify_desktop("Forge daemon stopped", &message);
     Ok(())
 }
 
@@ -85,11 +89,23 @@ fn property(text: &str, key: &str) -> Option<String> {
 }
 
 /// Best effort. A headless box has no notification daemon, and that must not turn the alert into
-/// its own failure — the journal line above is the guaranteed channel.
-fn notify_desktop(message: &str) {
-    let _ = std::process::Command::new("notify-send")
-        .args(["-u", "critical", "Forge daemon stopped", message])
-        .status();
+/// its own failure — the journal line above is the guaranteed channel. Windows has no dependency-free
+/// toast, so it is a no-op there and the marker file carries the signal.
+pub(crate) fn notify_desktop(title: &str, message: &str) {
+    if cfg!(target_os = "linux") {
+        let _ = std::process::Command::new("notify-send")
+            .args(["-u", "critical", title, message])
+            .status();
+    } else if cfg!(target_os = "macos") {
+        let script = format!(
+            "display notification \"{}\" with title \"{}\"",
+            message.replace('"', "'"),
+            title.replace('"', "'")
+        );
+        let _ = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .status();
+    }
 }
 
 #[cfg(test)]
