@@ -656,7 +656,7 @@ pub(crate) async fn ship_session(
         let commit_root = root.clone();
         let commit_message = message.clone();
         let committed = tokio::task::spawn_blocking(move || {
-            git_raw(
+            git_raw_hooked(
                 &commit_root,
                 &["commit", "-m", commit_message.as_str(), "--"],
             )?;

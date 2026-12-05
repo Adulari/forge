@@ -125,6 +125,17 @@ fn classification_maps_routes_to_scopes() {
         scope(Method::POST, "/api/sessions/s1/ship"),
         "workspace-write"
     );
+    for path in [
+        "/api/sessions/s1/merge",
+        "/api/sessions/s1/discard",
+        "/api/projects/clone",
+        "/api/projects/init",
+        "/api/worktrees/pull",
+    ] {
+        assert_eq!(scope(Method::POST, path), "workspace-write", "{path}");
+    }
+    assert_eq!(scope(Method::GET, "/api/worktrees"), "view");
+    assert_eq!(scope(Method::POST, "/api/sessions/s1/fork"), "prompt");
     assert_eq!(scope(Method::POST, "/api/pr/watch"), "workspace-write");
     assert_eq!(scope(Method::GET, "/api/pr/watch"), "view");
     assert_eq!(scope(Method::GET, "/api/pr/status"), "view");

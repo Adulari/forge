@@ -338,7 +338,7 @@ fn switch_branch_impl(context: SessionGitContext, raw_branch: String) -> BranchA
                 format!("branch {branch} is checked out in worktree {path}"),
             ));
         }
-        git_raw(&root, &["switch", branch.as_str()])
+        git_raw_hooked(&root, &["switch", branch.as_str()])
             .map_err(|message| (axum::http::StatusCode::CONFLICT, message))?;
     } else {
         let remote_ref = format!("refs/remotes/{branch}");
@@ -362,7 +362,7 @@ fn switch_branch_impl(context: SessionGitContext, raw_branch: String) -> BranchA
                 format!("local branch {local_name} already exists; select it instead"),
             ));
         }
-        git_raw(
+        git_raw_hooked(
             &root,
             &[
                 "switch",
@@ -389,7 +389,7 @@ fn create_branch_impl(context: SessionGitContext, raw_name: String) -> BranchAct
             format!("branch already exists: {name}"),
         ));
     }
-    git_raw(&root, &["switch", "-c", name.as_str()])
+    git_raw_hooked(&root, &["switch", "-c", name.as_str()])
         .map_err(|message| (axum::http::StatusCode::CONFLICT, message))?;
     Ok(GitBranchActionResponse {
         ok: true,

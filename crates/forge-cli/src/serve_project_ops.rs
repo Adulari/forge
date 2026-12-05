@@ -218,10 +218,7 @@ pub(crate) fn duplicate_groups(paths: &[String]) -> Vec<(String, Vec<String>)> {
 
 fn repo_key(path: &Path) -> String {
     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    std::process::Command::new("git")
-        .arg("-C")
-        .arg(&canonical)
-        .args(["rev-parse", "--show-toplevel"])
+    forge_core::git_guard::read_command(&canonical, &["rev-parse", "--show-toplevel"])
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -242,13 +239,11 @@ async fn list_worktrees(Query(query): Query<CwdQuery>) -> Response {
             entries
                 .into_iter()
                 .map(|e| {
-                    let dirty = std::process::Command::new("git")
-                        .arg("-C")
-                        .arg(&e.path)
-                        .args(["status", "--porcelain"])
-                        .output()
-                        .map(|o| !o.stdout.is_empty())
-                        .unwrap_or(false);
+                    let dirty =
+                        forge_core::git_guard::read_command(&e.path, &["status", "--porcelain"])
+                            .output()
+                            .map(|o| !o.stdout.is_empty())
+                            .unwrap_or(false);
                     serde_json::json!({
                         "path": e.path.display().to_string(),
                         "branch": e.branch,

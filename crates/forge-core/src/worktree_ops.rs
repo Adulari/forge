@@ -196,9 +196,10 @@ pub fn execute(request: &Request, ctx: &Context<'_>) -> Outcome {
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let out = Command::new("git")
+        .args(crate::git_guard::config_args(true))
         .arg("-C")
         .arg(dir)
-        .args(args)
+        .args(crate::git_guard::with_diff_flags(args))
         .output()
         .map_err(|e| format!("running git: {e}"))?;
     if out.status.success() {

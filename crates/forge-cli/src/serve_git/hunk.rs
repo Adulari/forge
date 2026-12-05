@@ -142,6 +142,7 @@ pub(crate) fn validate_hunk_patch(
 fn git_apply(root: &Path, flags: &[&str], patch: &str) -> Result<(), (bool, String)> {
     let mut command = Command::new("git");
     command
+        .args(forge_core::git_guard::config_args(false))
         .args(["--literal-pathspecs", "-C", root.to_str().unwrap_or(".")])
         .arg("apply")
         .args(flags)

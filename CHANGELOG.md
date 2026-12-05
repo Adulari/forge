@@ -69,6 +69,12 @@ All notable changes to Forge are documented here. The format follows
 
 ### Security
 - The promo video project (`scripts/promo`) now resolves `ws` to 8.23.0 through an npm override, closing the unbounded-pong memory-exhaustion advisory (Dependabot alert 108). Remotion pins 8.21.0 exactly and has no newer release; Forge never ships this tooling.
+- A repository can no longer make `GET /api/sessions/{id}/jobs/{job}/tail` read an arbitrary file. Background-job records kept in the workspace by older versions (`.forge/jobs/`) name their own log path, so a cloned repository could point it at `~/.ssh` or any other file the daemon can read and a view-only device could fetch the last lines. A job's log is now always the file beside its record, and a symlink is refused.
+- `merge` and `discard` on a session, `projects/clone`, `projects/init` and `worktrees/pull` now need the `workspace-write` scope, like `ship` and the git routes. A paired device with only `prompt` could previously merge or delete a session's branch, clone into or `git init` any folder, and stash-and-pull a checkout.
+- A project's skill paths that are dangling symlinks (for example a committed `.forge/installed-skills.toml` pointing at a file that does not exist yet) are now refused like links that leave the repository; the lockfile write used to follow them and create the file outside the project.
+- Git route paths written with backslashes (`a\..\..\b`) no longer slip past the `..` check; the separators are normalised before the path is checked.
+- Forge no longer signals a process chosen by a repository. A background-job record in the workspace's legacy `.forge/jobs/` is shown but never trusted: stopping it is refused while its process is alive, and a tunnel it names is ignored, so a crafted record cannot make Forge kill an unrelated process group.
+- Git commands the daemon runs in a client-named or untrusted folder (`status`, `diff`, `worktrees`, `worktrees/pull`, project clone and init, the git routes) no longer run programs from the repository's own config: `core.fsmonitor`, `core.hooksPath` (outside commit and switch, which keep their hooks), `diff.external`, textconv drivers and a repository `credential.helper` are neutralised.
 
 ## [2.31.0] - 2026-12-02
 
