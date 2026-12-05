@@ -579,7 +579,7 @@ fn json_str(text: &str, path: &[&str]) -> Option<String> {
 }
 
 pub(super) fn origin_url(root: &Path) -> Option<String> {
-    let out = std::process::Command::new("git")
+    let out = forge_core::git_guard::command(false)
         .arg("-C")
         .arg(root)
         .args(["remote", "get-url", "origin"])
@@ -608,7 +608,7 @@ pub(crate) fn github_slug(url: &str) -> Option<String> {
 
 /// A tree the repository is known to hold: the commit objects of the lease need one.
 fn local_tree(root: &Path, base: &str) -> Option<String> {
-    let out = std::process::Command::new("git")
+    let out = forge_core::git_guard::command(false)
         .arg("-C")
         .arg(root)
         .args([

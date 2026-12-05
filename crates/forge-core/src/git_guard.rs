@@ -49,6 +49,21 @@ pub fn read_command(dir: &std::path::Path, args: &[&str]) -> Command {
     command
 }
 
+/// A bare `git` carrying the hardened config, for call sites that build their own arguments.
+/// `hooks = true` keeps the repository's hooks (commit, merge, push); reads pass `false`.
+pub fn command(hooks: bool) -> Command {
+    let mut command = Command::new("git");
+    command.args(config_args(hooks));
+    command
+}
+
+/// [`command`] for fetch/pull/push: hooks kept, credential helpers limited to the user's own.
+pub fn network_command() -> Command {
+    let mut command = Command::new("git");
+    command.args(network_config_args());
+    command
+}
+
 /// Trimmed stdout of `git -C dir args`, or git's trimmed stderr when it fails.
 pub fn stdout(dir: &std::path::Path, args: &[&str], hooks: bool) -> Result<String, String> {
     let out = Command::new("git")

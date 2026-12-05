@@ -168,3 +168,18 @@ fn a_new_worktree_branches_from_an_origin_that_is_ahead_and_keeps_the_note() {
         )
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn worktree_start_and_merge_lookups_run_nothing_from_a_hostile_config() {
+    let (dir, marker) = crate::serve_git::test_support::hostile_repo();
+    let root = dir.path();
+    assert!(marker_file(root).is_some());
+    assert!(repo_root_of(root).is_some());
+    let dirty = crate::serve::base_dirty_tracked(root).unwrap();
+    assert_eq!(dirty, ["a.txt"]);
+    assert!(
+        !marker.exists(),
+        "git ran a program from the repository config"
+    );
+}

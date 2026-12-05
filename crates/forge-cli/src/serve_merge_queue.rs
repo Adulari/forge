@@ -234,7 +234,7 @@ fn pr_label(w: &Watch) -> String {
 /// share it, a PR into another base does not.
 fn repo_key(root: &Path, base: &str) -> String {
     let git = |args: &[&str]| {
-        std::process::Command::new("git")
+        forge_core::git_guard::command(false)
             .arg("-C")
             .arg(root)
             .args(args)

@@ -568,7 +568,7 @@ async fn sync_base_after_merge(root: &Path, base: &str) -> &'static str {
             .unwrap_or(false);
         let on_base = current.as_deref() == Some(base.as_str());
         let network = |args: &[&str]| {
-            std::process::Command::new("git")
+            forge_core::git_guard::network_command()
                 .arg("-C")
                 .arg(&root)
                 .args(args)

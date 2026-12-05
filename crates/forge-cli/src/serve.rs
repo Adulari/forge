@@ -2461,7 +2461,7 @@ pub(crate) use crate::serve_worktree_start::worktree_repo_and_branch;
 /// `Err` when git could not answer (an `index.lock`, a broken repo): a merge must then refuse,
 /// because its conflict path ends in `reset --hard` and would discard work it never saw.
 pub(crate) fn base_dirty_tracked(repo_root: &std::path::Path) -> Result<Vec<String>, String> {
-    let out = std::process::Command::new("git")
+    let out = forge_core::git_guard::command(false)
         .args([
             "-C",
             repo_root.to_str().unwrap_or("."),
@@ -2492,7 +2492,7 @@ fn remove_worktree(repo_root: &std::path::Path, worktree: &str, branch: &str) ->
         vec!["-C", root, "worktree", "remove", "--force", worktree],
         vec!["-C", root, "branch", "-D", branch],
     ] {
-        match std::process::Command::new("git").args(&args).output() {
+        match forge_core::git_guard::command(false).args(&args).output() {
             Ok(o) if !o.status.success() => {
                 errs.push(String::from_utf8_lossy(&o.stderr).trim().to_string());
             }
@@ -2591,11 +2591,13 @@ fn run_merge_inner(
         Ok(n) => *note = n,
         Err(msg) => return MergeOutcome::BaseBehind(msg),
     }
-    let diff = std::process::Command::new("git")
+    let diff = forge_core::git_guard::command(false)
         .args([
             "-C",
             repo_root.to_str().unwrap_or("."),
             "diff",
+            "--no-ext-diff",
+            "--no-textconv",
             // `--binary` so images and other blobs carry full index lines `git apply` can use;
             // `T` so a file turned into a symlink (or back) is not mistaken for an empty patch,
             // which would take the no-op path below and delete the branch with the work on it.
@@ -2615,7 +2617,7 @@ fn run_merge_inner(
         remove_worktree(repo_root, worktree, branch);
         return MergeOutcome::Clean;
     }
-    let apply = std::process::Command::new("git")
+    let apply = forge_core::git_guard::command(false)
         .args([
             "-C",
             repo_root.to_str().unwrap_or("."),
@@ -2646,7 +2648,7 @@ fn run_merge_inner(
     // `git apply --3way` writes conflict markers + a conflicted index otherwise. Safe because the
     // caller refused to start on a dirty base, so HEAD is the pre-merge state.
     let stderr = String::from_utf8_lossy(&apply.stderr).into_owned();
-    let restore = std::process::Command::new("git")
+    let restore = forge_core::git_guard::command(false)
         .args([
             "-C",
             repo_root.to_str().unwrap_or("."),

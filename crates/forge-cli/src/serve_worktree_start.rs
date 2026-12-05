@@ -97,7 +97,7 @@ pub(crate) type SetupCell =
 /// Where a worktree's setup state is kept between daemon runs: inside its git dir, so it never
 /// shows up in `git status`.
 fn marker_file(worktree: &Path) -> Option<PathBuf> {
-    let out = std::process::Command::new("git")
+    let out = forge_core::git_guard::command(false)
         .arg("-C")
         .arg(worktree)
         .args(["rev-parse", "--absolute-git-dir"])
@@ -248,7 +248,7 @@ pub(crate) fn run_cleanup(repo: &Path, worktree: &Path, branch: &str) {
 
 /// The main checkout a linked worktree belongs to, from git's common dir.
 pub(crate) fn repo_root_of(worktree: &Path) -> Option<PathBuf> {
-    let out = std::process::Command::new("git")
+    let out = forge_core::git_guard::command(false)
         .arg("-C")
         .arg(worktree)
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])

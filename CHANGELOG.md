@@ -89,6 +89,7 @@ All notable changes to Forge are documented here. The format follows
 - Git route paths written with backslashes (`a\..\..\b`) no longer slip past the `..` check; the separators are normalised before the path is checked.
 - Forge no longer signals a process chosen by a repository. A background-job record in the workspace's legacy `.forge/jobs/` is shown but never trusted: stopping it is refused while its process is alive, and a tunnel it names is ignored, so a crafted record cannot make Forge kill an unrelated process group.
 - Git commands the daemon runs in a client-named or untrusted folder (`status`, `diff`, `worktrees`, `worktrees/pull`, project clone and init, the git routes) no longer run programs from the repository's own config: `core.fsmonitor`, `core.hooksPath` (outside commit and switch, which keep their hooks), `diff.external`, textconv drivers and a repository `credential.helper` are neutralised.
+- The remaining git commands the daemon runs in a client-named or untrusted folder (the merge queue and its branch update, the merge-to-base path, worktree start and its setup marker, PR base refresh, session git figures, branch lookups, local-CI head) now get the same hardening: a repository's `core.fsmonitor`, external diff or textconv driver, and pager no longer run, hooks are dropped for reads and kept where the user relies on them (commit, merge, push), and fetch/push ignore the repository's own credential helper.
 
 ## [2.31.0] - 2026-12-02
 
