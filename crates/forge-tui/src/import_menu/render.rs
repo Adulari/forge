@@ -235,7 +235,10 @@ pub(crate) fn render_import_menu(f: &mut Frame, app: &App, region: Rect) {
         height: card_h,
     };
     let right = if m.selected_count() > 0 {
-        format!(" {} selected ", m.selected_count())
+        match m.hidden_selected_count() {
+            0 => format!(" {} selected ", m.selected_count()),
+            h => format!(" {} selected ({h} hidden by filter) ", m.selected_count()),
+        }
     } else {
         format!(" {} found ", m.rows.iter().filter(|r| !r.imported).count())
     };

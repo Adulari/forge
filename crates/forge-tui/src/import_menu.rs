@@ -264,6 +264,16 @@ impl ImportMenu {
         self.selected.len()
     }
 
+    /// Picks the current search or agent filter does not show; Enter still imports them.
+    pub fn hidden_selected_count(&self) -> usize {
+        let shown = self
+            .visible()
+            .into_iter()
+            .filter(|r| self.selected.contains(&r.key()))
+            .count();
+        self.selected.len().saturating_sub(shown)
+    }
+
     fn clamp(&mut self) {
         self.cursor = self.cursor.min(self.visible().len().saturating_sub(1));
     }

@@ -5,6 +5,7 @@
 import { commandProgram, friendlyCommand } from "./pathDisplay";
 
 const HEADER = /^\[background job (\d+) `(.*)` exited (-?\d+)\]$/;
+const MATCH = /^\[background job (\d+) matched "(.*)"\]$/;
 const DROPPED = /^\[(\d+) earlier background-job notice\(s\) were dropped; check `shell_job` list\]$/;
 
 export function isJobNotice(kind?: string): boolean {
@@ -14,10 +15,22 @@ export function isJobNotice(kind?: string): boolean {
 export function formatJobNotice(content: string): string {
   const out: string[] = [];
   let inTail = false;
+  let matchPending = false;
+  let matchHead = "";
   for (const line of content.split("\n")) {
+    if (matchPending) {
+      matchPending = false;
+      out.push(`${matchHead} · ${line}`);
+      continue;
+    }
     const head = HEADER.exec(line);
     const dropped = DROPPED.exec(line);
-    if (head) {
+    const hit = MATCH.exec(line);
+    if (hit) {
+      inTail = false;
+      matchPending = true;
+      matchHead = `⚙ job ${hit[1]} matched "${hit[2]}"`;
+    } else if (head) {
       inTail = false;
       out.push(`⚙ job ${head[1]} ${head[3] === "0" ? "✓" : "✗"} exited ${head[3]} · ${head[2]}`);
     } else if (dropped) {
@@ -36,18 +49,31 @@ export function formatJobNotice(content: string): string {
 
 export type JobNoticeItem =
   | { type: "exit"; pid: string; command: string; code: number; tail: string[] }
+  | { type: "match"; pid: string; pattern: string; line: string; tail: string[] }
   | { type: "dropped"; count: number };
 
 /** The notices in a `job_notice` row, structured for a row of their own per job (the text form
  * above stays for plain-text surfaces). */
 export function parseJobNotices(content: string): JobNoticeItem[] {
   const items: JobNoticeItem[] = [];
-  let current: Extract<JobNoticeItem, { type: "exit" }> | null = null;
+  let current: Extract<JobNoticeItem, { type: "exit" | "match" }> | null = null;
   let inTail = false;
+  let matchPending: Extract<JobNoticeItem, { type: "match" }> | null = null;
   for (const line of content.split("\n")) {
+    if (matchPending) {
+      matchPending.line = line;
+      matchPending = null;
+      continue;
+    }
     const head = HEADER.exec(line);
     const dropped = DROPPED.exec(line);
-    if (head) {
+    const hit = MATCH.exec(line);
+    if (hit) {
+      current = { type: "match", pid: hit[1], pattern: hit[2], line: "", tail: [] };
+      items.push(current);
+      matchPending = current;
+      inTail = false;
+    } else if (head) {
       current = { type: "exit", pid: head[1], command: head[2], code: Number(head[3]), tail: [] };
       items.push(current);
       inTail = false;
@@ -62,7 +88,7 @@ export function parseJobNotices(content: string): JobNoticeItem[] {
     }
   }
   for (const item of items) {
-    if (item.type === "exit") while (item.tail.length && !item.tail[item.tail.length - 1].trim()) item.tail.pop();
+    if (item.type !== "dropped") while (item.tail.length && !item.tail[item.tail.length - 1].trim()) item.tail.pop();
   }
   return items;
 }

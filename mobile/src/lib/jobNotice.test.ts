@@ -38,6 +38,31 @@ describe("formatJobNotice", () => {
   });
 });
 
+describe("watch-match notices", () => {
+  const text = [
+    '[background job 7 matched "READY"]',
+    "server READY on :8080",
+    "last lines:",
+    "booting",
+    "server READY on :8080",
+    "",
+    "[background job 9 `make` exited 0]",
+  ].join("\n");
+
+  it("formats the match with its line and tail", () => {
+    expect(formatJobNotice(text)).toBe(
+      ['⚙ job 7 matched "READY" · server READY on :8080', "    booting", "    server READY on :8080", "⚙ job 9 ✓ exited 0 · make"].join("\n"),
+    );
+  });
+
+  it("structures the match next to exits", () => {
+    expect(parseJobNotices(text)).toEqual([
+      { type: "match", pid: "7", pattern: "READY", line: "server READY on :8080", tail: ["booting", "server READY on :8080"] },
+      { type: "exit", pid: "9", command: "make", code: 0, tail: [] },
+    ]);
+  });
+});
+
 describe("job notice rows", () => {
   const exec =
     "exec /home/floris/bin/agentlive-exec /mnt/work/agentlive/logs/2026-10-26/f3790cb8eb364e3e.log-- 'cargo test -p forge-core …";
