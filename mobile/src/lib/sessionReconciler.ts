@@ -22,20 +22,26 @@ export interface PendingMessage {
   baselineSeq: number;
 }
 
-/** Remove optimistic messages only after their own authoritative user row arrives. */
+/** Remove optimistic messages only after their own authoritative user row arrives. Each row
+ * settles one message: "ok" sent twice with one echo must keep the second bubble until its own
+ * row lands, not lose both at once. */
 export function reconcilePendingMessages<T extends PendingMessage>(
   pending: readonly T[],
   history: readonly Pick<HistoryRow, "seq" | "role" | "content">[],
 ): T[] {
-  return pending.filter(
-    (message) =>
-      !history.some(
-        (row) =>
-          row.seq > message.baselineSeq &&
-          row.role === "user" &&
-          (row.content === message.text || stripAttachMentions(row.content) === message.text),
-      ),
-  );
+  const claimed = new Set<number>();
+  return pending.filter((message) => {
+    const at = history.findIndex(
+      (row, index) =>
+        !claimed.has(index) &&
+        row.seq > message.baselineSeq &&
+        row.role === "user" &&
+        (row.content === message.text || stripAttachMentions(row.content) === message.text),
+    );
+    if (at < 0) return true;
+    claimed.add(at);
+    return false;
+  });
 }
 
 /** The optimistic messages to paint as sent. A prompt sent while a turn runs waits in the

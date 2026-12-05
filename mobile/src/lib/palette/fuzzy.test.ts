@@ -82,3 +82,10 @@ describe("rankItems", () => {
     expect(rankItems(rows, "login").map((r) => r.id)).toEqual(["title", "hit"]);
   });
 });
+
+describe("fuzzyScore unicode", () => {
+  it("matches across composed and decomposed forms", () => {
+    expect(fuzzyScore("cafe\u0301", "caf\u00e9 menu")).not.toBeNull();
+    expect(fuzzyScore("caf\u00e9", "cafe\u0301 menu")).not.toBeNull();
+  });
+});

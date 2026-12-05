@@ -17,6 +17,7 @@
 //            call TelemetrySheet's "Model" row already makes.
 //   effort → the existing EffortPicker, mounted headless (`showTrigger={false}`), which commits
 //            `/effort <level>` (or bare `/effort` to reset) over the same prompt path.
+import { isDuplicateSubmit, type LastSubmit } from "../../lib/submitGuard";
 import { ArrowUp, ChevronDown, Clock, FileText, Gauge, Image as ImageIcon, ListEnd, MessageSquare, Mic, MousePointer2, RotateCcw, ShieldHalf, Sparkles, Square, Upload, Zap } from "lucide-react-native";
 import Animated, { useAnimatedStyle, useReducedMotion, useSharedValue, withSequence, withTiming } from "react-native-reanimated";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -29,6 +30,7 @@ import { BUILTIN_COMMANDS, isKnownCommand, useSkillCommands } from "../../lib/co
 import { useAppShortcut } from "../../lib/shortcuts";
 import { mergeCommandSources } from "../../lib/commandSources";
 import { EMPTY_EDITS, type EditStack, recordEdit, redoEdit, undoEdit } from "../../lib/composerUndo";
+import { createDraftSaver } from "../../lib/draftSaver";
 import { clearDraft, clearDraftAttachments, getDraft, getDraftAttachments, setDraft, setDraftAttachments } from "../../lib/drafts";
 import { effectiveMode, type FollowUpMode, FOLLOW_UP_KEY } from "../../lib/followUp";
 import { useFollowUpSetting } from "../../lib/useFollowUpSetting";
@@ -279,17 +281,26 @@ function ComposerImpl({ sessionId, busy, online, suggestedPrompt, model, modelPi
     };
   }, [sessionId, setText, setAttachments]);
 
+  const draftSaver = useRef(
+    createDraftSaver(300, (id, value) => {
+      if (value.trim().length === 0) void clearDraft(id);
+      else void setDraft(id, value);
+    }),
+  );
   useEffect(() => {
     if (draftLoadedSession !== sessionId) return;
-    const timer = setTimeout(() => {
-      if (text.trim().length === 0) {
-        void clearDraft(sessionId);
-      } else {
-        void setDraft(sessionId, text);
-      }
-    }, 300);
-    return () => clearTimeout(timer);
+    draftSaver.current.schedule(sessionId, text);
   }, [draftLoadedSession, sessionId, text]);
+  // Leaving the session, unmounting or hiding the page writes what is pending instead of dropping it.
+  useEffect(() => {
+    const saver = draftSaver.current;
+    const onHide = () => saver.flush();
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") window.addEventListener("pagehide", onHide);
+    return () => {
+      if (typeof window !== "undefined" && typeof window.removeEventListener === "function") window.removeEventListener("pagehide", onHide);
+      saver.flush();
+    };
+  }, [sessionId]);
 
   useEffect(() => {
     if (draftLoadedSession !== sessionId) return;
@@ -496,6 +507,7 @@ function ComposerImpl({ sessionId, busy, online, suggestedPrompt, model, modelPi
     transform: [{ translateY: suggestionTranslateY.value }],
   }));
 
+  const lastSubmitRef = useRef<LastSubmit | null>(null);
   const commit = (value: string, invert = false) => {
     const trimmed = value.trim();
     if (!trimmed && reviewComments.length === 0 && visualAnnotations.length === 0) return;
@@ -520,7 +532,9 @@ function ComposerImpl({ sessionId, busy, online, suggestedPrompt, model, modelPi
       visualAnnotations,
     );
     const mode: FollowUpMode = busy ? effectiveMode(followUp, invert) : "steer";
+    if (isDuplicateSubmit(lastSubmitRef.current, prompt, Date.now())) return;
     if (!onSend(prompt, sent, mode)) return;
+    lastSubmitRef.current = { prompt, at: Date.now() };
     setLastPrompt(prompt);
     if (trimmed) sentRef.current = [...sentRef.current, trimmed].slice(-RECALL_SENT_MAX);
     editsRef.current = EMPTY_EDITS;

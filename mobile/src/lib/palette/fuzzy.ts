@@ -57,9 +57,9 @@ function tokenScore(query: string, text: string, allowSubsequence: boolean): num
  * typed at, but a subtitle or keyword blob would match almost any three letters.
  */
 export function fuzzyScore(query: string, text: string, allowSubsequence = true): number | null {
-  const tokens = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const tokens = query.normalize("NFC").toLowerCase().split(/\s+/).filter(Boolean);
   if (tokens.length === 0) return 0;
-  const haystack = text.toLowerCase();
+  const haystack = text.normalize("NFC").toLowerCase();
   let total = 0;
   for (const token of tokens) {
     const score = tokenScore(token, haystack, allowSubsequence);
