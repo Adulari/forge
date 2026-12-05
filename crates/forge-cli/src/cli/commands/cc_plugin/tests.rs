@@ -197,3 +197,94 @@ fn installed_plugins_are_discovered_with_an_install_command() {
     assert!(lines[0].contains("market/demo: 1 skill(s)"));
     assert!(lines[0].contains(&format!("forge plugin install {}", dir.display())));
 }
+
+#[test]
+fn a_failed_forced_install_restores_the_users_entries_and_leaves_no_record() {
+    let f = fx();
+    write(
+        &f.config.join("skills/alpha/SKILL.md"),
+        "---\nname: alpha\ndescription: mine\n---\nmine\n",
+    );
+    write(&f.config.join("commands/hello.md"), "my hello\n");
+    write(&f.config.join("agents"), "not a directory");
+    let err = run(&f, false, false, true).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("nothing was changed"),
+        "{err:#}"
+    );
+    assert!(
+        std::fs::read_to_string(f.config.join("skills/alpha/SKILL.md"))
+            .unwrap()
+            .contains("mine")
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.config.join("commands/hello.md")).unwrap(),
+        "my hello\n"
+    );
+    assert!(record::load(&f.config).unwrap().plugins.is_empty());
+    assert!(!f.config.join("cc-plugins/demo").exists());
+    assert!(!f.config.join(".cc-plugin-aside").exists());
+
+    std::fs::remove_file(f.config.join("agents")).unwrap();
+    run(&f, false, false, true).unwrap();
+    assert!(!f.config.join(".cc-plugin-aside").exists());
+}
+
+#[test]
+fn an_incomplete_install_can_be_removed_and_reinstalled() {
+    let f = fx();
+    write(&f.config.join("skills/alpha/SKILL.md"), "leftover\n");
+    write(&f.config.join("cc-plugins/demo/stale.txt"), "x");
+    let mut registry = record::Registry::default();
+    registry.plugins.insert(
+        "demo".into(),
+        record::Record {
+            source: "local".into(),
+            skills: vec!["alpha".into()],
+            incomplete: true,
+            ..Default::default()
+        },
+    );
+    record::save(&f.config, &registry).unwrap();
+
+    run(&f, false, false, false).unwrap();
+    let skill = std::fs::read_to_string(f.config.join("skills/alpha/SKILL.md")).unwrap();
+    assert!(skill.contains("Alpha skill"));
+    assert!(!f.config.join("cc-plugins/demo/stale.txt").exists());
+    assert!(!record::load(&f.config).unwrap().plugins["demo"].incomplete);
+
+    let mut registry = record::load(&f.config).unwrap();
+    registry.plugins.get_mut("demo").unwrap().incomplete = true;
+    record::save(&f.config, &registry).unwrap();
+    assert!(remove(&f.config, "demo").unwrap());
+    assert!(!f.config.join("skills/alpha").exists());
+}
+
+#[test]
+fn a_forced_install_takes_the_skill_out_of_the_other_plugins_record() {
+    let f = fx();
+    run(&f, false, false, false).unwrap();
+    let other = f.src.parent().unwrap().join("other-src");
+    write(
+        &other.join(".claude-plugin/plugin.json"),
+        r#"{"name":"other"}"#,
+    );
+    write(
+        &other.join("skills/alpha/SKILL.md"),
+        "---\nname: alpha\ndescription: from other\n---\nbody\n",
+    );
+    let plugin = Plugin::load(&other).unwrap();
+    let opts = Options {
+        hooks: false,
+        dry_run: false,
+        force: true,
+    };
+    install_from(&plugin, "local", false, &f.config, &opts).unwrap();
+    let registry = record::load(&f.config).unwrap();
+    assert!(registry.plugins["demo"].skills.is_empty());
+    assert_eq!(registry.plugins["other"].skills, vec!["alpha".to_string()]);
+
+    assert!(remove(&f.config, "demo").unwrap());
+    let skill = std::fs::read_to_string(f.config.join("skills/alpha/SKILL.md")).unwrap();
+    assert!(skill.contains("from other"));
+}

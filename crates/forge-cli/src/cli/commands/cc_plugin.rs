@@ -351,6 +351,14 @@ pub(crate) fn install_from(
     opts: &Options,
 ) -> Result<()> {
     let installed = config_dir.join("cc-plugins").join(&plugin.name);
+    if !opts.dry_run
+        && record::load(config_dir)?
+            .plugins
+            .get(&plugin.name)
+            .is_some_and(|r| r.incomplete)
+    {
+        record::remove(config_dir, &plugin.name)?;
+    }
     let (skills, commands, agents) = plugin.assets();
     let (skill_dst, cmd_dst, agent_dst) = (
         config_dir.join("skills"),
@@ -432,52 +440,119 @@ pub(crate) fn install_from(
             plugin.name
         );
     }
-
-    let remove_path = |p: PathBuf| {
-        if p.is_dir() {
-            std::fs::remove_dir_all(p)
-        } else {
-            std::fs::remove_file(p)
+    let original = registry.clone();
+    let mut aside = record::Aside::new(config_dir, &plugin.name);
+    let lists = (skills, commands, agents);
+    let written = match write_install(
+        plugin,
+        source,
+        config_dir,
+        opts,
+        &hook_plan,
+        &lists,
+        &mut registry,
+        &mut aside,
+    ) {
+        Ok(written) => written,
+        Err(e) => {
+            let undone = record::remove(config_dir, &plugin.name)
+                .and_then(|_| aside.restore())
+                .and_then(|()| record::save(config_dir, &original));
+            return Err(match undone {
+                Ok(()) => e.context("install failed; nothing was changed"),
+                Err(u) => e.context(format!(
+                    "install failed and could not be fully undone ({u:#}); run `forge plugin remove {}`",
+                    plugin.name
+                )),
+            });
         }
     };
+    aside.discard();
+    println!(
+        "✓ installed '{}': {} skill(s), {} command(s), {} agent(s), {} hook(s)",
+        plugin.name,
+        written.skills.len(),
+        written.commands.len(),
+        written.agents.len(),
+        written.hooks.len()
+    );
+    println!("  remove with: forge plugin remove {}", plugin.name);
+    Ok(())
+}
+
+type Lists = (Vec<String>, Vec<String>, Vec<String>);
+
+/// The writing half of an install. The record, marked incomplete and listing everything about to
+/// be written, goes to disk before the first file does.
+#[allow(clippy::too_many_arguments)]
+fn write_install(
+    plugin: &Plugin,
+    source: &str,
+    config_dir: &Path,
+    opts: &Options,
+    hook_plan: &HookPlan,
+    (skills, commands, agents): &Lists,
+    registry: &mut record::Registry,
+    aside: &mut record::Aside,
+) -> Result<record::Record> {
+    let installed = config_dir.join("cc-plugins").join(&plugin.name);
+    let (skill_dst, cmd_dst, agent_dst) = (
+        config_dir.join("skills"),
+        config_dir.join("commands"),
+        config_dir.join("agents"),
+    );
+    let kept = |dir: &Path, rel: &String| !opts.force && dir.join(rel).exists();
     let mut written = record::Record {
         version: plugin.version.clone(),
         source: source.to_string(),
+        skills: skills
+            .iter()
+            .filter(|n| !kept(&skill_dst, n))
+            .cloned()
+            .collect(),
+        commands: commands
+            .iter()
+            .filter(|c| !kept(&cmd_dst, c))
+            .cloned()
+            .collect(),
+        agents: agents
+            .iter()
+            .filter(|a| !kept(&agent_dst, a))
+            .cloned()
+            .collect(),
+        incomplete: true,
         ..Default::default()
     };
+    if opts.hooks {
+        written.hooks = hook_plan
+            .items
+            .iter()
+            .filter(|i| i.status == Status::New)
+            .filter_map(hook_record)
+            .collect();
+    }
     if opts.force {
-        for n in &skills {
-            if collides(&skill_dst, n) {
-                remove_path(skill_dst.join(n))?;
+        for (dir, list) in [
+            (&skill_dst, &written.skills),
+            (&cmd_dst, &written.commands),
+            (&agent_dst, &written.agents),
+        ] {
+            for rel in list {
+                if dir.join(rel).exists() {
+                    aside.take(dir.join(rel))?;
+                }
             }
         }
-        for c in &commands {
-            if collides(&cmd_dst, c) {
-                remove_path(cmd_dst.join(c))?;
-            }
-        }
-        for a in &agents {
-            if collides(&agent_dst, a) {
-                remove_path(agent_dst.join(a))?;
-            }
+        for other in registry.plugins.values_mut() {
+            other.skills.retain(|s| !written.skills.contains(s));
+            other.commands.retain(|c| !written.commands.contains(c));
+            other.agents.retain(|a| !written.agents.contains(a));
         }
     }
-    let kept = |dir: &Path, rel: &String| collides(dir, rel);
-    written.skills = skills
-        .iter()
-        .filter(|n| !kept(&skill_dst, n))
-        .cloned()
-        .collect();
-    written.commands = commands
-        .iter()
-        .filter(|c| !kept(&cmd_dst, c))
-        .cloned()
-        .collect();
-    written.agents = agents
-        .iter()
-        .filter(|a| !kept(&agent_dst, a))
-        .cloned()
-        .collect();
+    registry
+        .plugins
+        .insert(plugin.name.clone(), written.clone());
+    record::save(config_dir, registry)?;
 
     let cat = plugin.catalog();
     let mut counts = copy_catalog_assets(&cat, &cmd_dst, &skill_dst)?;
@@ -495,43 +570,40 @@ pub(crate) fn install_from(
             .map(|i| i.id.clone())
             .collect();
         let outcomes = cc_migrate::apply(&ctx, &hook_plan.items, Some(&ids));
-        for item in &hook_plan.items {
-            let ok = outcomes
-                .iter()
-                .any(|o| o.id == item.id && o.result == "imported");
-            if let (
-                true,
-                cc_migrate::Payload::Hook {
-                    event,
-                    matcher,
-                    entry,
-                    dst,
-                },
-            ) = (ok, &item.payload)
-            {
-                written.hooks.push(HookRecord {
-                    event: event.clone(),
-                    matcher: matcher.clone(),
-                    entry: entry.clone(),
-                    dst: dst.clone(),
-                });
-            }
-        }
+        written.hooks = hook_plan
+            .items
+            .iter()
+            .filter(|i| {
+                outcomes
+                    .iter()
+                    .any(|o| o.id == i.id && o.result == "imported")
+            })
+            .filter_map(hook_record)
+            .collect();
     }
+    written.incomplete = false;
     registry
         .plugins
         .insert(plugin.name.clone(), written.clone());
-    record::save(config_dir, &registry)?;
-    println!(
-        "✓ installed '{}': {} skill(s), {} command(s), {} agent(s), {} hook(s)",
-        plugin.name,
-        written.skills.len(),
-        written.commands.len(),
-        written.agents.len(),
-        written.hooks.len()
-    );
-    println!("  remove with: forge plugin remove {}", plugin.name);
-    Ok(())
+    record::save(config_dir, registry)?;
+    Ok(written)
+}
+
+fn hook_record(item: &cc_migrate::Item) -> Option<HookRecord> {
+    match &item.payload {
+        cc_migrate::Payload::Hook {
+            event,
+            matcher,
+            entry,
+            dst,
+        } => Some(HookRecord {
+            event: event.clone(),
+            matcher: matcher.clone(),
+            entry: entry.clone(),
+            dst: dst.clone(),
+        }),
+        _ => None,
+    }
 }
 
 /// Claude Code plugins installed under `<claude_home>/plugins/cache/<marketplace>/<plugin>/<version>`:

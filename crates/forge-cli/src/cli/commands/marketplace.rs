@@ -197,12 +197,17 @@ pub(crate) async fn clone_for_plugin(url: &str) -> Result<ClonedPlugin> {
 async fn git_clone(target: &str, git_ref: Option<&str>, token: Option<&str>) -> Result<TempDir> {
     let dir = std::env::temp_dir().join(format!("forge-pkg-{}", forge_types::new_id()));
     let url = clone_url(target, token);
+    // `file://` is how a local git marketplace is added; the validator refuses it for remotes.
+    if !url.starts_with("file:///") {
+        forge_core::remote_url::validate_remote_url(&url)
+            .map_err(|e| anyhow::anyhow!("refusing to clone '{target}': {e}"))?;
+    }
     let mut cmd = tokio::process::Command::new("git");
     cmd.arg("clone").arg("--depth").arg("1");
     if let Some(r) = git_ref {
         cmd.arg("--branch").arg(r);
     }
-    cmd.arg(&url).arg(&dir);
+    cmd.arg("--").arg(&url).arg(&dir);
     let out = cmd
         .output()
         .await
@@ -699,6 +704,21 @@ mod tests {
 
     fn tmp(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("forge-mkt-{}-{}", name, forge_types::new_id()))
+    }
+
+    #[tokio::test]
+    async fn clone_refuses_option_and_helper_urls_before_running_git() {
+        for bad in [
+            "ext::sh -c touch /tmp/x",
+            "file:///tmp/repo",
+            "https://-oProxyCommand=x/r",
+        ] {
+            let err = git_clone(bad, None, None).await.err().expect("refused");
+            assert!(
+                err.to_string().contains("refusing to clone"),
+                "{bad}: {err}"
+            );
+        }
     }
 
     #[test]
