@@ -455,6 +455,7 @@ mod tests {
 
     #[test]
     fn only_captured_screenshots_are_listed_in_capture_order() {
+        let _env = crate::serve::tests::FORGE_DB_LOCK.blocking_lock();
         let dir = tempfile::tempdir().unwrap();
         let ledger = Ledger::new(dir.path(), "sess-g").unwrap();
         let capture = |caption: &'static str| forge_tools::evidence::Capture {
@@ -492,6 +493,8 @@ mod tests {
     async fn the_routes_serve_workspace_images_and_the_evidence_list() {
         use tower::ServiceExt;
 
+        // The evidence ledger lives under the data directory, which other tests repoint.
+        let _env = crate::serve::tests::FORGE_DB_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("shot.png"), png(8, 8)).unwrap();
         fs::write(dir.path().join("note.txt"), "hello\n").unwrap();
