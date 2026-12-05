@@ -8,9 +8,11 @@ All notable changes to Forge are documented here. The format follows
 
 ### Added
 - SubQ Snap (`subq-snap-1.3`, alias `subq-snap-latest`) now has its documented 384,000-token context window and its price ($0.04 per million input tokens, output free) built in.
+- Remove one stored key of a provider that has several, and switch providers and models off without deleting anything. `forge auth <provider> --remove --key <suffix>` deletes only the key ending in that masked suffix (as printed by `--list`); `forge auth <provider> --disable` and `--enable` switch a provider off and on in `[mesh] disabled` and keep its keys; `forge models --disabled` lists what is switched off. `/access` in the TUI does the same interactively (Enter switches a provider or model, Delete removes a key).
 
 ### Changed
 - Recovery-phrase encoding uses bip39 3.0.0; the 24-word phrases for existing recovery keys are unchanged (checked against the BIP39 reference vectors).
+- Pinning a model or provider that is disabled is now refused straight away, and the message names the command that re-enables it, instead of failing the turn with "disabled or has no API key".
 
 ### Fixed
 - The scheduled flake hunt now closes its tracking issue on a clean run instead of leaving it open after the flake is fixed.
@@ -22,6 +24,7 @@ All notable changes to Forge are documented here. The format follows
 - Update banners name the build a version belongs to: "Forge (CLI) 2.5.0 is available on the host" and "Updated to Forge Desktop 2.5.0", instead of a bare "Forge 2.5.0" that could mean either.
 - Voice input errors no longer flash by unread. The `/voice` error card (for example "no Linux microphone recorder found; install PipeWire tools...") stayed up for two seconds and was recorded nowhere; it now stays for six and is also written to the transcript. A transcription or model-download worker that ended without a result used to close the card silently and now says so. `docs/features/voice.md` documents the requirements per surface, and a WAV-to-transcript test covers the decode and recognition path.
 - `forge import claude` now brings over the rest of a Claude Code setup and shows a plan first (`--dry-run` writes nothing). Hooks from `~/.claude/settings.json` and the project's `.claude/settings.json` are merged into Forge's hooks without replacing the ones you have, and events or handler types Forge cannot run are listed as skipped with the reason instead of being dropped. Claude Code's auto-memory (`~/.claude/projects/<project>/memory/*.md`) becomes typed Forge memories of that project (`user` and `feedback` are preferences, `project` is a fact, `reference` stays), `permissions.defaultMode` sets the default temper (`bypassPermissions` is deliberately never imported), and `model`, `env` and other keys with no Forge counterpart are reported by name, never by value. Running it again adds nothing twice, and a Forge entry that differs is only replaced with `--force`. The same rows appear under the Claude settings filter of the terminal `/import`, in `GET /api/import/scan` and `POST /api/import`, and in a new Claude Code settings section of the Import screen on desktop, web and phone.
+- The Providers page on desktop and phone can remove a single stored key when a provider has several. Each key shows its own "Remove ...abcd" action beside "Remove stored keys"; the host deletes only the key ending in that masked suffix and refuses an ambiguous one. The route (`DELETE /api/providers/{provider}/keys/{suffix}`) is Direct-only like the rest of provider management and never returns key material.
 
 ## [2.31.0] - 2026-12-02
 

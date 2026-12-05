@@ -46,6 +46,7 @@ pub(crate) fn busy_policy(action: &CommandAction) -> BusyPolicy {
         | CommandAction::Ci
         | CommandAction::Host(_)
         | CommandAction::Control
+        | CommandAction::Access
         | CommandAction::Turns
         | CommandAction::Contract
         | CommandAction::AgentClis
