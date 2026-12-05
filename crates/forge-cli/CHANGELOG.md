@@ -6,6 +6,10 @@ All notable changes to Forge are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- The scheduled flake hunt now closes its tracking issue on a clean run instead of leaving it open after the flake is fixed.
+
 ## [2.31.0] - 2026-12-02
 
 ### Added
