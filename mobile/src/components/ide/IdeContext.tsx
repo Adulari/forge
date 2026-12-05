@@ -11,6 +11,7 @@ import {
   buildQueue,
   flattenQueue,
   isReviewed,
+  isRowReviewed,
   nextToReview,
   stepQueue,
   type QueueAgent,
@@ -193,7 +194,7 @@ export function IdeProvider({ children }: { children: React.ReactNode }) {
   const markActiveReviewed = useCallback(() => {
     const current = activeRowRef.current;
     if (!current) return;
-    if (current.tier === "reviewed") {
+    if (isRowReviewed(marksRef.current, current)) {
       unmarkFileReviewed(current.sessionId, current.path);
       return;
     }

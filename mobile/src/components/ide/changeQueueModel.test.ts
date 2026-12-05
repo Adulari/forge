@@ -5,6 +5,7 @@ import {
   fingerprint,
   flattenQueue,
   isReviewed,
+  isRowReviewed,
   markReviewed,
   nextToReview,
   pruneReviewed,
@@ -167,5 +168,15 @@ describe("fingerprint", () => {
   it("is stable and sensitive to content and boundaries", () => {
     expect(fingerprint(["a", "b"])).toBe(fingerprint(["a", "b"]));
     expect(fingerprint(["ab"])).not.toBe(fingerprint(["a", "b"]));
+  });
+});
+
+describe("isRowReviewed", () => {
+  it("is true for a reviewed file whose tier is shadowed by a waiting agent", () => {
+    const marks = markReviewed({}, "a", "x.ts", "h-x.ts");
+    const [group] = buildQueue({ agents: [agent("a", [file("x.ts")], { waiting: true })], marks, scope: null });
+    expect(group.rows[0].tier).toBe("waiting");
+    expect(isRowReviewed(marks, group.rows[0])).toBe(true);
+    expect(isRowReviewed({}, group.rows[0])).toBe(false);
   });
 });

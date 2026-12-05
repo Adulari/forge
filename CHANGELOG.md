@@ -13,6 +13,13 @@ All notable changes to Forge are documented here. The format follows
 - Recovery-phrase encoding uses bip39 3.0.0; the 24-word phrases for existing recovery keys are unchanged (checked against the BIP39 reference vectors).
 
 ### Fixed
+- IDE mode: the `a` and `x` keys now obey the same rules as the hunk buttons, so `x` can no longer delete a new untracked file (its undo could not bring it back) and neither key runs over a relayed connection or on a renamed, binary or cut-short diff.
+- IDE mode: a reviewed file now shows as reviewed in the change queue, the file header and the `r` key while its agent is waiting or the file is failing or in conflict; before, the tick stayed empty and the next click silently cleared the mark.
+- IDE mode: switching to a project whose changes were not loaded yet no longer shows the previous project's unattributed files, an empty queue, or closes that project's open diff tabs while the answer is in flight.
+- IDE mode: Ctrl/Cmd+Shift+Enter inside an open comment box adds the comment to the review instead of first sending the pending review without it.
+- The light editor keeps a CRLF file CRLF when you save an edit instead of rewriting every line ending to LF.
+- Import: when a later batch of a large import fails, the conversations that already came over are kept in the result and the rest are reported as failed, instead of one "Import failed" for the whole run.
+- Check output links `path:line` for file names with accents or non-Latin letters.
 - The scheduled flake hunt now closes its tracking issue on a clean run instead of leaving it open after the flake is fixed.
 - Forge Desktop on Linux with no display (no `DISPLAY` or `WAYLAND_DISPLAY`, an SSH or headless session) now prints a one-line explanation and exits with status 1 instead of panicking with "Failed to initialize gtk backend!", and that panic is no longer filed as an automatic bug report (#1855).
 - Forge Desktop no longer risks the Windows "cannot move state from Destroyed" panic on quit: the tray icon and global shortcut are removed before the event loop shuts down, and background update tasks stop touching the app once shutdown has begun (#1856).

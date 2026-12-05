@@ -169,3 +169,33 @@ export function mergeReplies(replies: readonly ImportReply[]): ImportReply {
     failed: replies.reduce((n, r) => n + r.failed, 0),
   };
 }
+
+/**
+ * Imports `items` batch by batch through `post`. A batch that fails after earlier ones went through
+ * keeps their results: the rest are reported as failed rather than the whole run vanishing into one
+ * error toast. Nothing imported yet: the error is rethrown so the caller can show its message.
+ */
+export async function importInBatches(
+  items: readonly { agent: ImportAgent; id: string }[],
+  post: (batch: { agent: ImportAgent; id: string }[]) => Promise<ImportReply>,
+): Promise<ImportReply> {
+  const batches = chunk(items, IMPORT_BATCH);
+  const replies: ImportReply[] = [];
+  for (let index = 0; index < batches.length; index += 1) {
+    try {
+      replies.push(await post(batches[index]));
+    } catch (error) {
+      if (replies.length === 0) throw error;
+      const message = error instanceof Error && error.message ? error.message : "Import failed";
+      const rest = batches.slice(index).flat();
+      replies.push({
+        results: rest.map((item) => ({ agent: item.agent, id: item.id, title: "", session_id: null, messages: 0, skipped: false, error: message })),
+        imported: 0,
+        skipped: 0,
+        failed: rest.length,
+      });
+      break;
+    }
+  }
+  return mergeReplies(replies);
+}

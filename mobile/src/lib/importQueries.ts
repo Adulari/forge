@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { request } from "./api";
 import { useAuth } from "./auth";
-import { IMPORT_BATCH, type ImportAgent, type ImportReply, type ImportScan, chunk, mergeReplies } from "./importSessions";
+import { type ImportAgent, type ImportReply, type ImportScan, importInBatches as importBatches } from "./importSessions";
 
 function getImportScan(baseUrl: string): Promise<ImportScan> {
   return request(baseUrl, "/api/import/scan");
@@ -23,14 +23,12 @@ function postImport(
 
 
 
-async function importInBatches(
+function importInBatches(
   baseUrl: string,
   items: { agent: ImportAgent; id: string }[],
   fallbackCwd?: string,
 ): Promise<ImportReply> {
-  const replies: ImportReply[] = [];
-  for (const batch of chunk(items, IMPORT_BATCH)) replies.push(await postImport(baseUrl, batch, fallbackCwd));
-  return mergeReplies(replies);
+  return importBatches(items, (batch) => postImport(baseUrl, batch, fallbackCwd));
 }
 
 export const scanKey = (baseUrl: string | null) => ["import-scan", baseUrl] as const;

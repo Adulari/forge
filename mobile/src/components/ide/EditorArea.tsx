@@ -27,6 +27,7 @@ import { undoRequests, undoStepsForFile } from "./hunkUndo";
 import { useFileDiff } from "./useFileDiff";
 import { rowBackground } from "./rowStyle";
 import type { DiffMode } from "./diffRows";
+import { isRowReviewed } from "./changeQueueModel";
 
 const DiffView = React.lazy(() => import("./DiffView").then((m) => ({ default: m.DiffView })));
 const FileView = React.lazy(() => import("./FileView").then((m) => ({ default: m.FileView })));
@@ -117,12 +118,12 @@ function Crumbs({ path }: { path: string }) {
 function FileHeader({ tab, mode, onMode }: { tab: EditorTab; mode: DiffMode | "auto"; onMode: (mode: DiffMode | "auto") => void }) {
   const tokens = useTokens();
   const toast = useToast();
-  const { activeRow, toggleReviewed, setScope, focusComposer, sessions, openChange, openFile, changes } = useIde();
+  const { activeRow, marks, toggleReviewed, setScope, focusComposer, sessions, openChange, openFile, changes } = useIde();
   const discard = useDiscardPaths();
   const hunkMutation = useGitHunk();
   const [confirming, setConfirming] = useState(false);
   const agent = sessions.find((row) => row.id === tab.sessionId);
-  const reviewed = activeRow?.tier === "reviewed";
+  const reviewed = activeRow ? isRowReviewed(marks, activeRow) : false;
   const changedFile = changes.get(tab.sessionId)?.files.find((file) => file.path === tab.path);
   const untracked = changedFile?.bucket === "untracked";
   const worktree = !!agent?.worktree;

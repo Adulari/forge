@@ -84,3 +84,13 @@ describe("appendOutput", () => {
     expect(big.endsWith("tail")).toBe(true);
   });
 });
+
+describe("parseFileRefs with non-ASCII names", () => {
+  it("links a path with accents or CJK", () => {
+    expect(parseFileRefs("error at src/café.ts:12:3")).toEqual([{ path: "src/café.ts", line: 12, column: 3 }]);
+    expect(parseFileRefs("  --> 日本語/モジュール.rs:4:1")).toEqual([{ path: "日本語/モジュール.rs", line: 4, column: 1 }]);
+  });
+  it("splits such a line around the link", () => {
+    expect(splitLineRefs("at src/café.ts:12").map((s) => s.ref?.path ?? null)).toEqual([null, "src/café.ts"]);
+  });
+});

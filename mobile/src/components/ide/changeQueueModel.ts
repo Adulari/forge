@@ -104,6 +104,11 @@ export interface QueueRow {
   tier: AttentionTier;
 }
 
+/** Whether the row's file is marked reviewed at its current content, whatever tier it sorts under. */
+export function isRowReviewed(marks: ReviewedMarks, row: Pick<QueueRow, "sessionId" | "path" | "file">): boolean {
+  return isReviewed(marks, row.sessionId, row.path, row.file.hash);
+}
+
 export interface QueueGroup {
   sessionId: string;
   name: string;

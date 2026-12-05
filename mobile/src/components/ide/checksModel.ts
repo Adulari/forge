@@ -21,8 +21,10 @@ export interface FileRef {
 }
 
 // `path:line[:col]` (rustc, pytest, go, eslint-stylish -> after a path line), `path(line,col)` (tsc).
-const COLON_REF = /(?:^|[\s("'`>])((?:\.{0,2}\/)?[\w@.+~-]+(?:\/[\w@.+~-]+)*\.[A-Za-z][A-Za-z0-9]{0,5}):(\d+)(?::(\d+))?/g;
-const PAREN_REF = /(?:^|[\s("'`>])((?:\.{0,2}\/)?[\w@.+~-]+(?:\/[\w@.+~-]+)*\.[A-Za-z][A-Za-z0-9]{0,5})\((\d+)(?:,(\d+))?\)/g;
+const SEGMENT = String.raw`[\p{L}\p{N}_@.+~-]+`;
+const PATH = String.raw`(?:\.{0,2}\/)?${SEGMENT}(?:\/${SEGMENT})*\.\p{L}[\p{L}\p{N}]{0,5}`;
+const COLON_REF = new RegExp(String.raw`(?:^|[\s("'\u0060>])(${PATH}):(\d+)(?::(\d+))?`, "gu");
+const PAREN_REF = new RegExp(String.raw`(?:^|[\s("'\u0060>])(${PATH})\((\d+)(?:,(\d+))?\)`, "gu");
 
 function refsIn(line: string): FileRef[] {
   const out: FileRef[] = [];

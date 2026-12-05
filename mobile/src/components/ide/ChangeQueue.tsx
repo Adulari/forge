@@ -11,7 +11,7 @@ import { BoundedList } from "../ds/BoundedList";
 import { EmptyState } from "../ds/EmptyState";
 import { Skeleton } from "../ds/Skeleton";
 import { FileTypeIcon } from "../git/FileTypeIcon";
-import { riskLine, riskTotals, type AttentionTier, type QueueGroup, type RiskTotals } from "./changeQueueModel";
+import { isRowReviewed, riskLine, riskTotals, type QueueGroup, type ReviewedMarks, type RiskTotals } from "./changeQueueModel";
 import { useIde } from "./IdeContext";
 import { AgentDot, IdeTextButton, LineDelta, ROW_HEIGHT } from "./ideUi";
 import { rowBackground } from "./rowStyle";
@@ -34,7 +34,7 @@ type Item =
       hash: string;
       adds: number;
       dels: number;
-      tier: AttentionTier;
+      reviewed: boolean;
       risk?: "routine" | "look";
       reason?: string;
     };
@@ -43,7 +43,7 @@ type Item =
  * Per agent: its files, and when the daemon ranked them, a "Look here" and a "Routine" label over
  * the unreviewed ones (the rows are already sorted that way). One summary row leads the list.
  */
-function toItems(groups: readonly QueueGroup[]): Item[] {
+function toItems(groups: readonly QueueGroup[], marks: ReviewedMarks): Item[] {
   const out: Item[] = [];
   const totals = riskTotals(groups.flatMap((group) => group.rows));
   if (totals.ranked && totals.lookHunks + totals.routineHunks > 0) out.push({ type: "summary", key: "summary", totals });
@@ -70,7 +70,7 @@ function toItems(groups: readonly QueueGroup[]): Item[] {
         hash: row.file.hash,
         adds: row.file.adds,
         dels: row.file.dels,
-        tier: row.tier,
+        reviewed: isRowReviewed(marks, row),
         risk: row.file.risk,
         reason: row.file.riskReason,
       });
@@ -135,7 +135,7 @@ const FileRow = React.memo(function FileRow({
   hash,
   adds,
   dels,
-  tier,
+  reviewed,
   risk,
   reason,
   selected,
@@ -147,7 +147,7 @@ const FileRow = React.memo(function FileRow({
   hash: string;
   adds: number;
   dels: number;
-  tier: AttentionTier;
+  reviewed: boolean;
   risk?: "routine" | "look";
   reason?: string;
   selected: boolean;
@@ -158,7 +158,6 @@ const FileRow = React.memo(function FileRow({
   const slash = path.lastIndexOf("/");
   const base = path.slice(slash + 1);
   const dir = slash === -1 ? "" : path.slice(0, slash);
-  const reviewed = tier === "reviewed";
   const open = useCallback(() => onOpen(sessionId, path, false), [onOpen, sessionId, path]);
   const pin = useMemo(() => ({ onDoubleClick: () => onOpen(sessionId, path, true) }) as object, [onOpen, sessionId, path]);
   const toggle = useCallback(() => onToggle(sessionId, path, hash), [onToggle, sessionId, path, hash]);
@@ -203,8 +202,8 @@ const FileRow = React.memo(function FileRow({
 
 export function ChangeQueue() {
   const tokens = useTokens();
-  const { groups, active, openChange, toggleReviewed, changesLoading, sessions, scope } = useIde();
-  const items = useMemo(() => toItems(groups), [groups]);
+  const { groups, marks, active, openChange, toggleReviewed, changesLoading, sessions, scope } = useIde();
+  const items = useMemo(() => toItems(groups, marks), [groups, marks]);
   const selectedKey = active?.kind === "diff" ? `${active.sessionId}\0${active.path}` : null;
 
   const onOpen = useCallback((sessionId: string, path: string, pinned: boolean) => openChange(sessionId, path, pinned), [openChange]);
@@ -224,7 +223,7 @@ export function ChangeQueue() {
           hash={item.hash}
           adds={item.adds}
           dels={item.dels}
-          tier={item.tier}
+          reviewed={item.reviewed}
           risk={item.risk}
           reason={item.reason}
           selected={selectedKey === item.key}

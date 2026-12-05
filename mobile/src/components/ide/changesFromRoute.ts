@@ -72,3 +72,16 @@ export function changesCwd(sessions: readonly SessionRow[]): string | null {
   const shared = sessions.find((row) => !row.worktree);
   return (shared ?? sessions[0])?.cwd ?? null;
 }
+
+/**
+ * The project-changes query keeps the previous project's answer as a placeholder while a new one
+ * loads. That answer belongs to another working tree: reading it here would list its unattributed
+ * files under this project and read this project's agents as having no changes at all.
+ */
+export function usableRouteData<T>(route: { data: T | undefined; isPending: boolean; isPlaceholderData: boolean }): {
+  data: T | undefined;
+  loading: boolean;
+} {
+  if (route.isPlaceholderData) return { data: undefined, loading: true };
+  return { data: route.data, loading: route.isPending };
+}

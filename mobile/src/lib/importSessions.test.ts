@@ -9,6 +9,7 @@ import {
   conversationAge,
   filterCandidates,
   folderOptions,
+  importInBatches,
   importButtonLabel,
   importToast,
   itemKey,
@@ -129,5 +130,28 @@ describe("batching", () => {
       { results: [], imported: 49, skipped: 0, failed: 2 },
     ]);
     expect([merged.imported, merged.skipped, merged.failed]).toEqual([99, 1, 2]);
+  });
+});
+
+describe("importInBatches", () => {
+  const items = Array.from({ length: 120 }, (_, i) => ({ agent: "claude" as const, id: `c${i}` }));
+  const ok = (n: number) => ({ results: [], imported: n, skipped: 0, failed: 0 });
+  it("keeps what earlier batches imported when a later batch fails", async () => {
+    let calls = 0;
+    const reply = await importInBatches(items, async (batch) => {
+      calls += 1;
+      if (calls === 2) throw new Error("timeout");
+      return ok(batch.length);
+    });
+    expect(reply.imported).toBe(50);
+    expect(reply.failed).toBe(70);
+    expect(calls).toBe(2);
+  });
+  it("rethrows when nothing came over", async () => {
+    await expect(importInBatches(items, async () => { throw new Error("down"); })).rejects.toThrow("down");
+  });
+  it("passes every item through when all goes well", async () => {
+    const reply = await importInBatches(items, async (batch) => ok(batch.length));
+    expect(reply.imported).toBe(120);
   });
 });
