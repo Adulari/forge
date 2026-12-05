@@ -15,6 +15,7 @@ All notable changes to Forge are documented here. The format follows
 - Pinning a model or provider that is disabled is now refused straight away, and the message names the command that re-enables it, instead of failing the turn with "disabled or has no API key".
 
 ### Fixed
+- `forge serve` no longer leaves the whole session store in the page cache after its start-up integrity check: on a 1.5 GB store the service's cgroup memory peak at start dropped from 1570 MB to 116 MB while the daemon's own resident memory was unchanged (the "2.2 GB memory peak" systemd reported was file cache, not heap).
 - CI no longer aborts with a stack overflow in the CLI parse tests: the growing command tree overflowed the 2 MiB test-thread stack in debug builds, so the test workflows now run with a 16 MiB minimum stack.
 - The scheduled flake hunt now closes its tracking issue on a clean run instead of leaving it open after the flake is fixed.
 - Forge Desktop on Linux with no display (no `DISPLAY` or `WAYLAND_DISPLAY`, an SSH or headless session) now prints a one-line explanation and exits with status 1 instead of panicking with "Failed to initialize gtk backend!", and that panic is no longer filed as an automatic bug report (#1855).
