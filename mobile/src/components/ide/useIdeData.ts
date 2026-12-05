@@ -17,7 +17,7 @@ import {
   type SessionChanges,
 } from "./changesAdapter";
 import { changesCwd, routeMissing, sessionChangesFromRoute, usableRouteData } from "./changesFromRoute";
-import { pruneReviewedMarks } from "./reviewedStore";
+import { migrateReviewedMarks, pruneReviewedMarks } from "./reviewedStore";
 
 // The same keys lib/queries.ts uses for the Review dock, so a stage, discard or commit there
 // refreshes the queue without any wiring of its own.
@@ -101,9 +101,13 @@ export function useProjectChanges(sessions: readonly SessionRow[]): ProjectChang
   const value = useMemo<ProjectChanges>(() => ({ bySession, loading }), [bySession, loading]);
 
   // Marks for files that changed again or left the set go away, but only for trees that answered.
+  const previousHashes = useRef<Map<string, Map<string, string>>>(new Map());
   useEffect(() => {
     const answer = routeData.data;
     if (fallback || !answer) return;
+    const everything = hashesBySession(bySession);
+    migrateReviewedMarks(previousHashes.current, everything);
+    previousHashes.current = everything;
     const live = new Map<string, Map<string, string>>();
     for (const [id, changes] of bySession) {
       if (answer.sessions.some((group) => group.session_id === id)) {
@@ -113,6 +117,10 @@ export function useProjectChanges(sessions: readonly SessionRow[]): ProjectChang
     if (live.size > 0) pruneReviewedMarks(live);
   }, [bySession, fallback, routeData.data]);
   return value;
+}
+
+function hashesBySession(bySession: ReadonlyMap<string, SessionChanges>): Map<string, Map<string, string>> {
+  return new Map([...bySession].map(([id, changes]) => [id, new Map(changes.files.map((file) => [file.path, file.hash]))]));
 }
 
 /** One query per working tree, for daemons without the project-changes route. */

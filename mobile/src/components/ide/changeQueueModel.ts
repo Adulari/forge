@@ -95,6 +95,31 @@ export function pruneReviewed(
   return changed ? next : marks;
 }
 
+/**
+ * A file's changes can move to another session (the shared tree's unattributed files go to
+ * whichever session was active last). When the same path at the same hash left one session and now
+ * shows under another, the reviewed mark follows it instead of being pruned with the old key.
+ */
+export function migrateReviewed(
+  marks: ReviewedMarks,
+  previous: ReadonlyMap<string, ReadonlyMap<string, string>>,
+  next: ReadonlyMap<string, ReadonlyMap<string, string>>,
+): ReviewedMarks {
+  let out: ReviewedMarks = marks;
+  for (const [key, hash] of Object.entries(marks)) {
+    const split = key.indexOf("\0");
+    const sessionId = key.slice(0, split);
+    const path = key.slice(split + 1);
+    if (previous.get(sessionId)?.get(path) !== hash || next.get(sessionId)?.get(path) === hash) continue;
+    for (const [target, files] of next) {
+      if (target === sessionId || files.get(path) !== hash || reviewKey(target, path) in out) continue;
+      out = markReviewed(unmarkReviewed(out, sessionId, path), target, path, hash);
+      break;
+    }
+  }
+  return out;
+}
+
 export interface QueueRow {
   /** Stable row key: `sessionId\0path`. */
   key: string;

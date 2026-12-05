@@ -180,3 +180,20 @@ describe("isRowReviewed", () => {
     expect(isRowReviewed({}, group.rows[0])).toBe(false);
   });
 });
+
+import { migrateReviewed } from "./changeQueueModel";
+
+describe("migrateReviewed", () => {
+  const live = (entries: Record<string, Record<string, string>>) => new Map(Object.entries(entries).map(([s, f]) => [s, new Map(Object.entries(f))]));
+  it("moves a mark with its file when the same path at the same hash is now listed under another session", () => {
+    const marks = markReviewed({}, "a", "x.ts", "h1");
+    const next = migrateReviewed(marks, live({ a: { "x.ts": "h1" }, b: {} }), live({ a: {}, b: { "x.ts": "h1" } }));
+    expect(isReviewed(next, "b", "x.ts", "h1")).toBe(true);
+    expect(isReviewed(next, "a", "x.ts", "h1")).toBe(false);
+  });
+  it("leaves a mark alone when the content changed or the file simply left", () => {
+    const marks = markReviewed({}, "a", "x.ts", "h1");
+    expect(migrateReviewed(marks, live({ a: { "x.ts": "h1" }, b: {} }), live({ a: {}, b: { "x.ts": "h2" } }))).toBe(marks);
+    expect(migrateReviewed(marks, live({ a: { "x.ts": "h1" } }), live({ a: {} }))).toBe(marks);
+  });
+});

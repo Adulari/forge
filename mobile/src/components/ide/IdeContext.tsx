@@ -19,7 +19,7 @@ import {
   type QueueRow,
   type ReviewedMarks,
 } from "./changeQueueModel";
-import { defaultProject, type SessionChanges } from "./changesAdapter";
+import { defaultProject, projectOfSession, type SessionChanges } from "./changesAdapter";
 import { EMPTY_TABS, activeTab, editorTabsReducer, tabId, type EditorTab, type EditorTabsAction } from "./editorTabsModel";
 import { onIdeClaudeTerminal, onIdeTerminalToggle } from "./ideEvents";
 import { failingPathsOf, setBottomTab, setIdeTerminalId, useFailingChecks } from "./ideSignals";
@@ -144,17 +144,19 @@ export function IdeProvider({ children }: { children: React.ReactNode }) {
   }, [scope, active, sessions]);
   const panelSession = useMemo(() => sessions.find((row) => row.id === panelSessionId) ?? null, [sessions, panelSessionId]);
 
-  // A diff whose file left the change set (reverted, committed) has nothing left to show.
+  // A diff whose file left the change set (reverted, committed) has nothing left to show. One whose
+  // file is now listed under another session (the shared tree's attribution moved) follows it.
   useEffect(() => {
     if (changesLoading) return;
-    const gone = tabState.tabs
-      .filter((tab) => tab.kind === "diff")
-      .filter((tab) => {
-        const changed = bySession.get(tab.sessionId);
-        if (!changed) return false;
-        return !changed.files.some((file) => file.path === tab.path);
-      })
-      .map((tab) => tab.id);
+    const gone: string[] = [];
+    for (const tab of tabState.tabs) {
+      if (tab.kind !== "diff") continue;
+      const changed = bySession.get(tab.sessionId);
+      if (!changed || changed.files.some((file) => file.path === tab.path)) continue;
+      const heir = [...bySession].find(([, other]) => other.files.some((file) => file.path === tab.path));
+      if (heir) dispatch({ type: "retarget", from: tab.id, sessionId: heir[0] });
+      else gone.push(tab.id);
+    }
     if (gone.length > 0) dispatch({ type: "drop", ids: gone });
   }, [bySession, changesLoading, tabState.tabs]);
 
@@ -164,6 +166,11 @@ export function IdeProvider({ children }: { children: React.ReactNode }) {
   const openFile = useCallback((sessionId: string, path: string, pinned = false) => {
     dispatch({ type: "open", kind: "file", sessionId, path, pinned });
   }, []);
+
+  const allSessionsRef = useRef(allSessions);
+  useEffect(() => {
+    allSessionsRef.current = allSessions;
+  });
 
   const rowsRef = useRef(rows);
   useEffect(() => {
@@ -211,6 +218,9 @@ export function IdeProvider({ children }: { children: React.ReactNode }) {
   useEffect(
     () =>
       onIdeClaudeTerminal((sessionId) => {
+        // A session of another project is not in this project's scope: switch to it first.
+        const owner = projectOfSession(allSessionsRef.current, sessionId);
+        if (owner) setChosenProject(owner);
         setScopeState(sessionId);
         setIdeTerminalId(CLAUDE_TERMINAL_ID);
         setBottomTab("terminal");

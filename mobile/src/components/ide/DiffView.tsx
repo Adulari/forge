@@ -25,13 +25,13 @@ import type { DiffCell } from "../git/diffModel";
 import { languageForPath, styledSpans } from "../git/diffHighlight";
 import { buildHunkPatch, classifyHunkError, hunkActionDone, hunkActionsFor } from "../git/hunkActions";
 import { isGitReviewReadOnly } from "../git/gitReviewSupport";
-import { type BlameMap, isTraceable } from "./blameModel";
+import { type BlameMap, isTraceable, traceApplies } from "./blameModel";
 import { registerDiffController } from "./diffController";
 import { useFileDiff } from "./useFileDiff";
 import { DIFF_LINE_HEIGHT, HUNK_HEIGHT, buildDiffRows, hunkTarget, type DiffMode, type DiffRow } from "./diffRows";
 import { currentHunkIndex, hunkSelection, lineSelection } from "./hunkSelection";
 import { hunkKeyBlock } from "./hunkGuard";
-import { undoRequests, undoStepForHunk, type UndoStep } from "./hunkUndo";
+import { hunkUndoable, undoRequests, undoStepForHunk, type UndoStep } from "./hunkUndo";
 import { useWhyTraceOn } from "./ideSignals";
 import { IdeTextButton } from "./ideUi";
 import { CommentComposer, useAgentSend, type CommentTarget } from "./ReviewDraft";
@@ -115,8 +115,12 @@ export function DiffView({ sessionId, path, worktree, mode: forcedMode, onLoaded
       try {
         await mutation.mutateAsync({ session, path: filePath, hunk_header: hunk.header, patch: buildHunkPatch(current, hunk), action });
         if (action === "revert") {
-          const step = undoStepForHunk(current, hunk);
-          toaster.show("Hunk reverted", { duration: UNDO_TOAST_MS, action: { label: "Undo", onPress: () => void undo([step]) } });
+          if (hunkUndoable(current)) {
+            const step = undoStepForHunk(current, hunk);
+            toaster.show("Hunk reverted", { duration: UNDO_TOAST_MS, action: { label: "Undo", onPress: () => void undo([step]) } });
+          } else {
+            toaster.show("Hunk reverted", { tone: "neutral" });
+          }
         } else {
           toaster.show(hunkActionDone(action), { tone: "success" });
         }
@@ -232,7 +236,7 @@ export function DiffView({ sessionId, path, worktree, mode: forcedMode, onLoaded
           />
         );
       }
-      const showTrace = traceOn;
+      const showTrace = traceOn && traceApplies(bucket);
       if (item.kind === "line") {
         const side = item.cell.kind === "del" ? "old" : "new";
         const info = showTrace && isTraceable(side, item.cell.kind) ? trace.get(item.cell.lineNo) : undefined;
@@ -300,7 +304,7 @@ export function DiffView({ sessionId, path, worktree, mode: forcedMode, onLoaded
         onScrollToIndexFailed={(info) => listRef.current?.scrollToOffset({ offset: info.averageItemLength * info.index, animated: false })}
         ListEmptyComponent={<View />}
       />
-      {traceOn ? (
+      {traceOn && traceApplies(bucket) ? (
         <Suspense fallback={null}>
           <WhyTraceLoader sessionId={sessionId} path={path} onMap={onMap} />
           {traceCard ? <WhyTraceCard info={traceCard.info} path={path} line={traceCard.line} onClose={() => setTraceCard(null)} /> : null}
