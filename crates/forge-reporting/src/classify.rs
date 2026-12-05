@@ -39,6 +39,10 @@ impl Class {
     }
 }
 
+/// tao's panic text when GTK cannot open a display (no `DISPLAY`/`WAYLAND_DISPLAY`, headless
+/// session). The desktop app now exits cleanly before it gets there; older builds still send it.
+const DISPLAY_UNAVAILABLE: &str = "failed to initialize gtk backend";
+
 struct Rules {
     status: Regex,
     list: Vec<(Expected, Vec<&'static str>)>,
@@ -168,6 +172,7 @@ fn rules() -> &'static Rules {
                     "out of memory",
                     "unable to open database",
                     "database is locked",
+                    DISPLAY_UNAVAILABLE,
                 ],
             ),
         ],
@@ -208,8 +213,11 @@ pub fn classify(kind: ErrorKind, message: &str) -> Class {
             | ErrorKind::Manual
     );
     if always_bug {
-        // Only a closed pipe is ever expected from a panic.
+        // Only a closed pipe or a machine with no display is ever expected from a panic.
         if matches!(kind, ErrorKind::Panic | ErrorKind::TauriPanic) {
+            if lower.contains(DISPLAY_UNAVAILABLE) {
+                return Class::Expected(Expected::Environment);
+            }
             if let Some((expected, _)) = r.list.iter().find(|(e, needles)| {
                 *e == Expected::BrokenPipe && needles.iter().any(|n| lower.contains(n))
             }) {
@@ -285,6 +293,14 @@ mod tests {
                 classify(ErrorKind::Internal, msg).is_bug(),
                 "should be a bug: {msg}"
             );
+        }
+    }
+
+    #[test]
+    fn a_missing_display_is_the_environment_not_a_bug() {
+        let msg = "Failed to initialize gtk backend!: BoolError { message: \"Failed to initialize GTK\" }";
+        for kind in [ErrorKind::TauriPanic, ErrorKind::Panic] {
+            assert_eq!(classify(kind, msg), Class::Expected(Expected::Environment));
         }
     }
 

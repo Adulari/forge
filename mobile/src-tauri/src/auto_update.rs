@@ -305,7 +305,7 @@ pub fn start(app: AppHandle) {
             }
             // Every path opens the app once. Not again after a late install: the user may have
             // closed it to the tray while that downloaded.
-            if !opened {
+            if !opened && !crate::lifecycle::is_exiting() {
                 if let Some(main) = app.get_webview_window("main") {
                     let _ = main.show();
                 }
@@ -393,7 +393,9 @@ async fn install_in_background(app: &AppHandle, update: tauri_plugin_updater::Up
             if let Ok(mut v) = INSTALLED_VERSION.lock() {
                 *v = Some(update.version.clone());
             }
-            let _ = app.emit(INSTALLED_EVENT, update.version.clone());
+            if !crate::lifecycle::is_exiting() {
+                let _ = app.emit(INSTALLED_EVENT, update.version.clone());
+            }
         }
         Err(error) => eprintln!(
             "forge: update {} failed to install: {error}",

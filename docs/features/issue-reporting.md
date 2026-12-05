@@ -35,7 +35,7 @@ Forge reports **bugs**, not conditions that are normal for a tool talking to the
 | Internal invariant violations that end a turn or session | Authentication failures, missing keys |
 | Provider replies Forge could not parse (protocol errors) | Network problems, timeouts, being offline, provider outages (5xx) |
 | Store (SQLite) errors that are not disk-full / locked / read-only | A turn you interrupted, a command you cancelled |
-| Failed compactions caused by an internal error | Config errors, a missing file, a stale host path, a database newer than the binary |
+| Failed compactions caused by an internal error | Config errors, a missing file, a stale host path, a database newer than the binary, a desktop launch with no display ("Failed to initialize gtk backend") |
 | Desktop/phone: React error boundaries, unhandled promise rejections, uncaught errors, bug-shaped Tauri command failures, desktop panics | A closed stdout (`forge run \| head`) |
 
 The classification is explicit and tested: `crates/forge-reporting/src/classify.rs` (text rules),
