@@ -236,3 +236,31 @@ fn settings_rows_show_why_and_only_new_ones_can_be_picked() {
     };
     assert_eq!(picks, [(CONFIG_AGENT.to_string(), "Stop".to_string())]);
 }
+
+#[test]
+fn every_filter_draws_at_every_small_size() {
+    let mut m = menu();
+    let mut rows = m.rows.clone();
+    rows.push(ImportRow {
+        agent: CONFIG_AGENT.into(),
+        id: "hook:1".into(),
+        title: "hooks: a very long settings title 漢字 ".repeat(4),
+        cwd_exists: true,
+        note: Some("maps to a Forge hook ".repeat(8)),
+        state: Some("new".into()),
+        ..ImportRow::default()
+    });
+    m.apply_scan(Ok(rows));
+    m.notify(Tone::Warn, "a long notice ".repeat(12));
+    let mut app = App::default();
+    for _ in 0..4 {
+        m.key(KeyKind::Tab);
+        m.key(KeyKind::Right);
+        app.import_menu = m.clone();
+        for w in 0..70u16 {
+            for h in 0..14u16 {
+                screen(&app, w, h);
+            }
+        }
+    }
+}

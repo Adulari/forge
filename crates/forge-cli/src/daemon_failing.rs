@@ -137,6 +137,12 @@ pub(crate) fn current_line() -> Option<String> {
     (now().saturating_sub(marker.last) < 24 * 3600).then(|| describe(&marker))
 }
 
+/// Failed starts on a marker that is still current, for the TUI statusline chip.
+pub(crate) fn current_failures() -> Option<u32> {
+    let marker = read()?;
+    (now().saturating_sub(marker.last) < 24 * 3600).then_some(marker.failures)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

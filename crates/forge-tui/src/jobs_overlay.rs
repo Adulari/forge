@@ -81,7 +81,14 @@ impl JobsOverlay {
             return;
         }
         let lines: Vec<String> = text.lines().map(str::to_string).collect();
-        self.scroll = lines.len();
+        // A reload keeps the place of a reader who scrolled up; one at the bottom follows the log.
+        let reading_up = matches!(&self.viewing, Some((open, old))
+            if *open == id && self.scroll + 1 < old.len());
+        self.scroll = if reading_up {
+            self.scroll.min(lines.len().saturating_sub(1))
+        } else {
+            lines.len()
+        };
         self.viewing = Some((id, lines));
     }
 
@@ -380,5 +387,70 @@ mod late_read_tests {
         o.key(KeyKind::Esc);
         o.set_tail(7, "a\nb\nc");
         assert!(o.viewing().is_none(), "the late reload must be dropped");
+    }
+}
+
+#[cfg(test)]
+mod reload_tests {
+    use super::*;
+
+    #[test]
+    fn a_reload_keeps_the_place_of_a_reader_who_scrolled_up() {
+        let mut o = JobsOverlay::default();
+        o.open();
+        o.set_rows(vec![JobRow {
+            id: 7,
+            command: "x".into(),
+            running: true,
+            status: "running".into(),
+            age_secs: 1,
+        }]);
+        o.key(KeyKind::Enter);
+        o.set_tail(7, "1\n2\n3\n4\n5");
+        o.key(KeyKind::Char('k'));
+        o.key(KeyKind::Char('k'));
+        let before = o.scroll;
+        o.set_tail(7, "1\n2\n3\n4\n5\n6");
+        assert_eq!(o.scroll, before);
+        o.key(KeyKind::End);
+        o.set_tail(7, "1\n2\n3\n4\n5\n6\n7");
+        assert_eq!(o.scroll, 7, "a reader at the bottom follows");
+    }
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    #[test]
+    fn drawing_never_panics_at_any_small_size() {
+        let mut o = JobsOverlay::default();
+        o.open();
+        o.set_rows(
+            (0..30)
+                .map(|id| JobRow {
+                    id,
+                    command: "a very long command line ".repeat(8),
+                    running: id % 2 == 0,
+                    status: "running".into(),
+                    age_secs: 4000,
+                })
+                .collect(),
+        );
+        o.notice = Some("note ".repeat(30));
+        for view in [false, true] {
+            if view {
+                o.key(KeyKind::Enter);
+                o.set_tail(0, &"log line é wide 漢字 ".repeat(20));
+            }
+            for w in 0..60u16 {
+                for h in 0..12u16 {
+                    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+                    term.draw(|f| render_jobs_overlay(f, &o, 3)).unwrap();
+                }
+            }
+        }
     }
 }

@@ -351,3 +351,49 @@ async fn low_disk_reaches_the_board_as_a_chip_a_reclaim_dialog_and_a_result_toas
         _ => panic!("expected the result toast"),
     }
 }
+
+#[test]
+fn a_daemon_restart_triggers_a_fleet_read_when_the_socket_comes_back() {
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = std_listener.local_addr().unwrap().port();
+    let start = |listener: std::net::TcpListener| {
+        listener.set_nonblocking(true).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let app = Router::new()
+            .route(&format!("/{TOKEN}/ws/fleet"), get(fleet_ws))
+            .with_state(Arc::new(Fixture::default()));
+        let listener = rt.block_on(async { tokio::net::TcpListener::from_std(listener).unwrap() });
+        rt.spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        rt
+    };
+    let first = start(std_listener);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let (refresh_tx, mut refresh_rx) = mpsc::unbounded_channel();
+        let watcher = tokio::spawn(fleet_watcher(
+            format!("http://127.0.0.1:{port}"),
+            TOKEN.into(),
+            refresh_tx,
+            ev_tx,
+        ));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(
+            refresh_rx.try_recv().is_err(),
+            "the first connection is not a reconnect"
+        );
+        first.shutdown_background();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let again = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let second = std::thread::spawn(move || start(again)).join().unwrap();
+        tokio::time::sleep(Duration::from_millis(3_500)).await;
+        assert!(
+            refresh_rx.try_recv().is_ok(),
+            "the board must re-read the fleet after the daemon came back"
+        );
+        watcher.abort();
+        second.shutdown_background();
+    });
+}

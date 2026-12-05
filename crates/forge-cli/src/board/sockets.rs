@@ -65,9 +65,16 @@ pub(crate) async fn fleet_watcher(
         }
     };
     let mut attempt = 0usize;
+    let mut connected_before = false;
     loop {
         match crate::attach::ws_connect(&url).await {
             Ok((mut socket, _)) => {
+                // Changes made while the socket was down were never announced: after an outage the
+                // fleet is read at once instead of at the next fallback poll.
+                if connected_before && refresh.send(()).is_err() {
+                    return;
+                }
+                connected_before = true;
                 attempt = 0;
                 set_conn(&ev, &mut state, ConnState::Live);
                 while let Some(message) = socket.next().await {

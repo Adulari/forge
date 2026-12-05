@@ -28,6 +28,7 @@ const HISTORY_HITS: usize = 40;
 const HISTORY_CONTEXT_BEFORE: i64 = 4;
 const HISTORY_CONTEXT_AFTER: i64 = 8;
 const HISTORY_VIEW_CHARS: usize = 14_000;
+const DAEMON_MARKER_EVERY: Duration = Duration::from_secs(5);
 const MCP_EVERY: Duration = Duration::from_secs(5);
 /// Untracked files larger than this, or past this many, are listed without their content.
 const UNTRACKED_MAX_BYTES: u64 = 200 * 1024;
@@ -52,6 +53,7 @@ pub(crate) struct PaneHost {
     jobs_at: Option<Instant>,
     jobs_inflight: bool,
     mcp_at: Option<Instant>,
+    daemon_at: Option<Instant>,
 }
 
 pub(crate) fn now_secs() -> u64 {
@@ -140,6 +142,7 @@ impl PaneHost {
             jobs_at: None,
             jobs_inflight: false,
             mcp_at: None,
+            daemon_at: None,
         }
     }
 
@@ -356,6 +359,17 @@ impl PaneHost {
     ) -> bool {
         let mut dirty = false;
         self.keep_strip_feed(app);
+        if self
+            .daemon_at
+            .is_none_or(|at| at.elapsed() >= DAEMON_MARKER_EVERY)
+        {
+            self.daemon_at = Some(Instant::now());
+            let failing = crate::daemon_failing::current_failures();
+            if failing != app.daemon_failing {
+                app.daemon_failing = failing;
+                dirty = true;
+            }
+        }
         if app.diff_overlay.open && app.diff_overlay.loading && !self.tree_inflight {
             self.spawn_tree(app);
         }
@@ -388,7 +402,10 @@ impl PaneHost {
         while let Ok(msg) = self.rx.try_recv() {
             dirty = true;
             match msg {
-                Msg::Fleet(Ok(rows)) => app.session_strip.set_fleet(&rows),
+                Msg::Fleet(Ok(rows)) => {
+                    app.session_strip.set_fleet(&rows);
+                    app.session_strip.follow(&app.session_id);
+                }
                 Msg::Fleet(Err(_)) => {
                     app.session_strip.set_fleet(&[]);
                     app.session_strip.offline = true;
