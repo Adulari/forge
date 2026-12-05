@@ -14,8 +14,11 @@
 | `@shot.png` in a prompt | Attached as an image (previously reported as `(binary)`). |
 | `/image <path>` | Same loader; accepts quotes, `~`, `file://`. |
 
-PDF paths are recognised but not yet attachable (a note says so); a document attachment type
-is future work.
+PDF paths are not attachable to a prompt (a note says so); the agent reads them instead:
+`read_file` on a `.pdf` returns the text extracted by `pdftotext -layout` (package poppler),
+capped at 512 KiB with a 30 s timeout, and says so in one line when `pdftotext` is not on PATH.
+`start_line`/`end_line` page through the extracted text. Scanned PDFs have no text layer and are
+not OCRed.
 
 A path that is under `/home/<user>` or `/Users/<user>` and does not exist on this machine (a
 laptop path pasted into a remote session) is reported as "not on this machine" instead of being
