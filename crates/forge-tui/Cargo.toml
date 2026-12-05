@@ -41,5 +41,6 @@ jiff.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+forge-types = { workspace = true, features = ["test-support"] }
 # In-memory secret_store for tests (resolver=2: does not leak into production builds).
 forge-config = { workspace = true, features = ["test-secrets"] }

@@ -23,6 +23,8 @@ pub mod interaction;
 mod permission_mode;
 pub mod self_exe;
 pub mod subscription_pacing;
+#[cfg(feature = "test-support")]
+pub mod test_cpu;
 mod turn_outcome;
 pub use harness_notice::{
     format_heartbeat_delivery, format_wakeup_delivery, format_wakeup_prompt, parse_harness_notice,

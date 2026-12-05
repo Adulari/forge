@@ -2451,6 +2451,7 @@ dependencies = [
 name = "forge-agent-types"
 version = "2.31.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "uuid",
