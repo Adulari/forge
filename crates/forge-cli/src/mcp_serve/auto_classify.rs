@@ -86,7 +86,13 @@ impl AutoClassify {
         cooldown: std::time::Duration,
         command: &str,
     ) -> Classified {
-        if let Some(hit) = self.cache.lock().unwrap().get(command).cloned() {
+        if let Some(hit) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(command)
+            .cloned()
+        {
             return hit;
         }
         let cwd = std::env::current_dir().unwrap_or_default();
@@ -105,7 +111,10 @@ impl AutoClassify {
             };
             match run_classifier(provider, store, session, model, cooldown, max_wait, input).await {
                 Ok(answered) => {
-                    self.cache.lock().unwrap().insert(command, answered.clone());
+                    self.cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(command, answered.clone());
                     return answered;
                 }
                 Err(why) => last = why,

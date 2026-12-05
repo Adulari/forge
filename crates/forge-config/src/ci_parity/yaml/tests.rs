@@ -211,3 +211,54 @@ fn deep_nesting_is_an_error_not_a_stack_overflow() {
     let nested = format!("a: {}1{}", "[".repeat(32), "]".repeat(32));
     assert!(parse(&nested).is_ok());
 }
+
+#[test]
+fn a_stray_closer_in_a_flow_sequence_is_an_error_not_an_endless_loop() {
+    for src in ["a: [}]", "a: [}}x]", "a: [x, }]", "a: [{b: 1}, }]"] {
+        assert!(parse(src).is_err(), "{src}");
+    }
+    assert_eq!(
+        ok("a: [1, , 2]"),
+        Yaml::Map(vec![(
+            "a".into(),
+            Yaml::Seq(vec![s("1"), Yaml::Null, s("2")])
+        )])
+    );
+}
+
+#[test]
+fn mutated_and_truncated_workflows_never_panic() {
+    let doc = "name: CI\non:\n  push:\n    branches: [main, 'dev']\njobs:\n  build:\n    runs-on: ubuntu-latest\n    env:\n      A: \"x${{ matrix.os }}y\" # note\n      B: 'it''s'\n    steps:\n      - uses: actions/checkout@v4\n      - run: |\n          echo hi\n      - name: é ${{ github.sha }}\n        run: cargo test\n? complex\n: key\n";
+    let inserts = [
+        "é", "😀", "'", "\"", "${{", "}}", "#", " #", "- ", "?", "\t", ":", "\\", "\r\n", "[", "{",
+        "|", ">", "&a", "*a", "!!", "}", "]", ",",
+    ];
+    for (at, _) in doc.char_indices().chain(std::iter::once((doc.len(), ' '))) {
+        let _ = parse(&doc[..at]);
+        for insert in inserts {
+            let mut mutated = String::from(&doc[..at]);
+            mutated.push_str(insert);
+            mutated.push_str(&doc[at..]);
+            let _ = parse(&mutated);
+        }
+    }
+    for src in [
+        "",
+        "\u{feff}",
+        "?",
+        "?é",
+        "'",
+        "\"",
+        "'é",
+        "\"\\",
+        "- ",
+        "-é",
+        "é:",
+        ":é",
+        "${{",
+        "a: ${{",
+        "a: '${{ é",
+    ] {
+        let _ = parse(src);
+    }
+}

@@ -99,7 +99,7 @@ impl Approver for JobApprover {
 
     fn approve(&self, challenge: &str, safety_code: Option<&str>) -> anyhow::Result<bool> {
         {
-            let mut view = self.job.view.lock().unwrap();
+            let mut view = self.job.view.lock().unwrap_or_else(|e| e.into_inner());
             view.phase = JobPhase::AwaitingApproval;
             view.safety_code = safety_code.map(str::to_string);
         }
@@ -109,8 +109,16 @@ impl Approver for JobApprover {
             .unwrap_or_default();
         // Whatever the answer, the job no longer waits on the person: a decline or a failed
         // approve ends the job at once instead of leaving buttons that do nothing.
-        self.job.view.lock().unwrap().phase = JobPhase::Running;
-        self.job.decision.lock().unwrap().take();
+        self.job
+            .view
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .phase = JobPhase::Running;
+        self.job
+            .decision
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         if allowed {
             return LocalApprover { confirm: true }.approve(challenge, safety_code);
         }
@@ -167,10 +175,10 @@ async fn start_add(State(_): State<Arc<DaemonState>>, Json(request): Json<AddReq
         decision: Mutex::new(Some(tx)),
     });
     {
-        let mut all = jobs().lock().unwrap();
+        let mut all = jobs().lock().unwrap_or_else(|e| e.into_inner());
         let active = |j: &Arc<Job>| {
             matches!(
-                j.view.lock().unwrap().phase,
+                j.view.lock().unwrap_or_else(|e| e.into_inner()).phase,
                 JobPhase::Running | JobPhase::AwaitingApproval
             )
         };
@@ -182,12 +190,14 @@ async fn start_add(State(_): State<Arc<DaemonState>>, Json(request): Json<AddReq
         }
         if all
             .values()
-            .any(|j| active(j) && j.view.lock().unwrap().target == target)
+            .any(|j| active(j) && j.view.lock().unwrap_or_else(|e| e.into_inner()).target == target)
         {
             let existing_id = all
                 .values()
-                .find(|j| active(j) && j.view.lock().unwrap().target == target)
-                .map(|j| j.view.lock().unwrap().id.clone());
+                .find(|j| {
+                    active(j) && j.view.lock().unwrap_or_else(|e| e.into_inner()).target == target
+                })
+                .map(|j| j.view.lock().unwrap_or_else(|e| e.into_inner()).id.clone());
             return (
                 StatusCode::CONFLICT,
                 [(axum::http::header::CONTENT_TYPE, "application/json")],
@@ -226,7 +236,7 @@ fn run_job(job: Arc<Job>, options: AddOptions, decisions: Receiver<bool>) {
     };
     let progress_job = job.clone();
     let result = add_host(&options, &remote, &approver, &mut |event| {
-        let mut view = progress_job.view.lock().unwrap();
+        let mut view = progress_job.view.lock().unwrap_or_else(|e| e.into_inner());
         match event {
             Event::Step(text) => view.step = text,
             Event::Remote(line) => {
@@ -239,7 +249,7 @@ fn run_job(job: Arc<Job>, options: AddOptions, decisions: Receiver<bool>) {
         }
     });
     let outcome = result.and_then(|o| hosts::upsert(o.record.clone()).map(|()| o));
-    let mut view = job.view.lock().unwrap();
+    let mut view = job.view.lock().unwrap_or_else(|e| e.into_inner());
     match outcome {
         Ok(o) => {
             view.phase = JobPhase::Done;
@@ -251,19 +261,26 @@ fn run_job(job: Arc<Job>, options: AddOptions, decisions: Receiver<bool>) {
         }
     }
     view.safety_code = None;
-    job.decision.lock().unwrap().take();
+    job.decision
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
 }
 
 fn find_job(id: &str) -> Option<Arc<Job>> {
-    jobs().lock().unwrap().get(id).cloned()
+    jobs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(id)
+        .cloned()
 }
 
 async fn list_jobs() -> Response {
     let mut running: Vec<JobView> = jobs()
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .values()
-        .map(|job| job.view.lock().unwrap().clone())
+        .map(|job| job.view.lock().unwrap_or_else(|e| e.into_inner()).clone())
         .filter(|view| matches!(view.phase, JobPhase::Running | JobPhase::AwaitingApproval))
         .collect();
     running.sort_by(|a, b| a.id.cmp(&b.id));
@@ -272,7 +289,7 @@ async fn list_jobs() -> Response {
 
 async fn job_status(AxumPath(id): AxumPath<String>) -> Response {
     match find_job(&id) {
-        Some(job) => json_response(&*job.view.lock().unwrap()),
+        Some(job) => json_response(&*job.view.lock().unwrap_or_else(|e| e.into_inner())),
         None => err_response(StatusCode::NOT_FOUND, "no such job"),
     }
 }
@@ -289,7 +306,7 @@ async fn job_approve(
     let Some(job) = find_job(&id) else {
         return err_response(StatusCode::NOT_FOUND, "no such job");
     };
-    if job.view.lock().unwrap().phase != JobPhase::AwaitingApproval {
+    if job.view.lock().unwrap_or_else(|e| e.into_inner()).phase != JobPhase::AwaitingApproval {
         return err_response(
             StatusCode::CONFLICT,
             "this machine is not waiting for approval",
@@ -298,7 +315,7 @@ async fn job_approve(
     let sent = job
         .decision
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .map(|tx| tx.send(request.approve).is_ok())
         .unwrap_or(false);
@@ -448,6 +465,24 @@ mod tests {
         });
         jobs().lock().unwrap().insert(id.into(), job.clone());
         job
+    }
+
+    #[tokio::test]
+    async fn a_panicked_lock_holder_does_not_break_the_next_request() {
+        let job = running_job("poisoned-1", "poison@host");
+        let holder = job.clone();
+        let _ = std::thread::spawn(move || {
+            let _view = holder.view.lock().unwrap();
+            let _decision = holder.decision.lock().unwrap();
+            panic!("handler died holding the job locks");
+        })
+        .join();
+        assert!(job.view.is_poisoned() && job.decision.is_poisoned());
+        let (status, body) = call("GET", "/tok/api/hosts/jobs/poisoned-1", "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = call("GET", "/tok/api/hosts/jobs", "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("poisoned-1"), "{body}");
     }
 
     #[tokio::test]

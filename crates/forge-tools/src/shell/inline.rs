@@ -4,16 +4,19 @@
 static INLINE: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 
 pub(super) fn mark(pid: u32) {
-    INLINE.lock().unwrap().push(pid);
+    INLINE.lock().unwrap_or_else(|e| e.into_inner()).push(pid);
 }
 
 pub(super) fn release(pid: u32) {
-    INLINE.lock().unwrap().retain(|p| *p != pid);
+    INLINE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|p| *p != pid);
 }
 
 /// Remove `pid` and report whether it was marked: the exit watcher's one-lock check-and-release.
 pub(super) fn take(pid: u32) -> bool {
-    let mut inline = INLINE.lock().unwrap();
+    let mut inline = INLINE.lock().unwrap_or_else(|e| e.into_inner());
     let before = inline.len();
     inline.retain(|p| *p != pid);
     inline.len() != before
@@ -23,7 +26,7 @@ pub(super) fn take(pid: u32) -> bool {
 /// has looked, so the watcher cannot queue a notice for a result the caller is returning itself.
 /// Returns whether the pid was released.
 pub(super) fn release_unless(pid: u32, exited: impl FnOnce() -> bool) -> bool {
-    let mut inline = INLINE.lock().unwrap();
+    let mut inline = INLINE.lock().unwrap_or_else(|e| e.into_inner());
     if exited() {
         return false;
     }

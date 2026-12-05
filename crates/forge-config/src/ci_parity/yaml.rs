@@ -594,10 +594,14 @@ impl Flow {
                             return Ok(Yaml::Seq(items));
                         }
                         Some(_) => {
+                            let before = self.i;
                             items.push(self.value()?);
                             self.ws();
                             if self.chars.get(self.i) == Some(&',') {
                                 self.i += 1;
+                            } else if self.i == before {
+                                // `[}`: no item consumed anything, so looping would push nulls forever.
+                                return fail(self.no, "unexpected character in a flow sequence");
                             }
                         }
                         None => return fail(self.no, "unterminated flow sequence"),

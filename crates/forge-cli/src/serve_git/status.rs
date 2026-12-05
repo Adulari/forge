@@ -17,7 +17,10 @@ pub(super) fn parse_status_z(raw: &str) -> Vec<(char, char, String, Option<Strin
         let (Some(x), Some(y)) = (chars.next(), chars.next()) else {
             continue;
         };
-        let path = record[3..].to_string();
+        let Some(path) = record.get(3..) else {
+            continue;
+        };
+        let path = path.to_string();
         let orig = if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
             fields.next().map(str::to_string)
         } else {

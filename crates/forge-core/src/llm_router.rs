@@ -94,11 +94,17 @@ impl LlmRouter {
     }
 
     fn is_dead(&self, model: &str) -> bool {
-        self.dead.lock().unwrap().contains(model)
+        self.dead
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(model)
     }
 
     fn mark_dead(&self, model: &str) {
-        self.dead.lock().unwrap().insert(model.to_string());
+        self.dead
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(model.to_string());
     }
 }
 
