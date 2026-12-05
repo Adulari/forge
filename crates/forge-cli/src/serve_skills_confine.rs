@@ -18,7 +18,12 @@ const SKILL_PATHS: &[&str] = &[
 pub(crate) fn escaping_path(root: &Path) -> Option<&'static str> {
     let canonical_root = std::fs::canonicalize(root).ok()?;
     SKILL_PATHS.iter().copied().find(|rel| {
-        std::fs::canonicalize(root.join(rel)).is_ok_and(|real| !real.starts_with(&canonical_root))
+        let path = root.join(rel);
+        match std::fs::canonicalize(&path) {
+            Ok(real) => !real.starts_with(&canonical_root),
+            // A link that goes nowhere yet is still followed by a write, which creates its target.
+            Err(_) => std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_symlink()),
+        }
     })
 }
 
@@ -46,6 +51,18 @@ mod tests {
         std::fs::remove_dir_all(repo.join(".forge")).unwrap();
         std::os::unix::fs::symlink(base.join("home"), repo.join(".forge")).unwrap();
         assert_eq!(escaping_path(&repo), Some(".forge"));
+        std::fs::remove_file(repo.join(".forge")).unwrap();
+        std::fs::create_dir_all(repo.join(".forge")).unwrap();
+        std::os::unix::fs::symlink(
+            base.join("home/not-yet"),
+            repo.join(".forge/installed-skills.toml"),
+        )
+        .unwrap();
+        assert_eq!(
+            escaping_path(&repo),
+            Some(".forge/installed-skills.toml"),
+            "a dangling link is still followed by the lockfile write"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

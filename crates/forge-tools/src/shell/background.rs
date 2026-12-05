@@ -328,6 +328,10 @@ pub fn get(workspace: Option<&Path>, cwd: &str, id: u32) -> Option<Job> {
 /// Reads from the end of the file rather than the start: a job that has been running for an hour
 /// has a log nobody wants to load whole, and the interesting part is always the tail.
 pub fn tail(log: &Path, lines: usize) -> Result<String, String> {
+    // A legacy record lives in the workspace, so a repository can ship a link named like a log.
+    if std::fs::symlink_metadata(log).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(format!("{} is a symlink, not a job log", log.display()));
+    }
     let mut file = std::fs::File::open(log).map_err(|e| format!("open {}: {e}", log.display()))?;
     let len = file
         .metadata()
@@ -488,6 +492,8 @@ pub(super) fn write_record(dir: &Path, job: &Job) -> Result<(), String> {
         })
 }
 
+/// A record's log is always the file beside it: the recorded directory is ignored, because a
+/// legacy record sits in the workspace where a repository can write any path into it.
 pub(super) fn read_record(path: &Path) -> Option<Job> {
     let text = std::fs::read_to_string(path).ok()?;
     let value: Value = serde_json::from_str(&text).ok()?;
@@ -499,7 +505,9 @@ pub(super) fn read_record(path: &Path) -> Option<Job> {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string(),
-        log: PathBuf::from(value.get("log")?.as_str()?),
+        log: path
+            .parent()?
+            .join(Path::new(value.get("log")?.as_str()?).file_name()?),
         started_at: value.get("started_at").and_then(Value::as_u64).unwrap_or(0),
         start_ticks: value.get("start_ticks").and_then(Value::as_u64),
         exit: value.get("exit").and_then(Value::as_i64),
@@ -881,6 +889,33 @@ mod tests {
             "the workspace must hold no Forge state"
         );
         stop(Some(dir.path()), &cwd, job.pid).await.unwrap();
+    }
+
+    /// A legacy record sits in the workspace, where a repository can write any path into its
+    /// `log` field or ship a symlink named like a log; neither may read a file outside the folder.
+    #[test]
+    #[cfg(unix)]
+    fn a_workspace_record_cannot_point_the_log_at_another_file() {
+        let dir = workspace();
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, "TOP-SECRET\n").unwrap();
+        let legacy = dir.path().join(".forge/jobs");
+        std::fs::create_dir_all(&legacy).unwrap();
+        let record = |pid: u32, log: &Path| {
+            let body = json!({"pid": pid, "command": "x", "log": log.display().to_string()});
+            std::fs::write(legacy.join(format!("{pid}.json")), body.to_string()).unwrap();
+        };
+        record(4_100_002, &secret);
+        let cwd = dir.path().display().to_string();
+        let found = get(Some(dir.path()), &cwd, 4_100_002).expect("record");
+        assert_eq!(found.log, legacy.join("secret.txt"));
+        assert!(tail(&found.log, 5).is_err());
+
+        std::os::unix::fs::symlink(&secret, legacy.join("4100003.log")).unwrap();
+        record(4_100_003, &legacy.join("4100003.log"));
+        let linked = get(Some(dir.path()), &cwd, 4_100_003).expect("record");
+        let said = tail(&linked.log, 5);
+        assert!(said.is_err(), "{said:?}");
     }
 
     /// Jobs an earlier version recorded under `.forge/jobs/` stay visible and stoppable.

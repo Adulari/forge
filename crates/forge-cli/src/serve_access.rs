@@ -240,7 +240,17 @@ pub(crate) fn required(method: &Method, path: &str) -> Need {
     if read || path.starts_with("/api/push/") || path == "/api/ws-ticket" {
         return Need::Scope(Scope::View);
     }
-    if path.starts_with("/api/sessions/") && path.ends_with("/ship") {
+    // Ship commits and pushes; merge and discard land or delete the session's branch and worktree;
+    // clone, init and pull create or rewrite checkouts anywhere the daemon user can write.
+    if (path.starts_with("/api/sessions/")
+        && ["/ship", "/merge", "/discard"]
+            .iter()
+            .any(|leaf| path.ends_with(leaf)))
+        || matches!(
+            path,
+            "/api/projects/clone" | "/api/projects/init" | "/api/worktrees/pull"
+        )
+    {
         return Need::Scope(Scope::WorkspaceWrite);
     }
     if [

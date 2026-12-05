@@ -435,13 +435,15 @@ pub(crate) fn repo_relative(raw: &str) -> Result<String, String> {
     if path.is_absolute() {
         return Err("path must be relative to the repository root".to_string());
     }
-    for component in path.components() {
+    // Backslashes become separators below, so a `..` hidden between two of them counts too.
+    let slashed = trimmed.replace('\\', "/");
+    for component in Path::new(&slashed).components() {
         match component {
             std::path::Component::Normal(_) | std::path::Component::CurDir => {}
             _ => return Err("path must stay inside the repository".to_string()),
         }
     }
-    Ok(trimmed.replace('\\', "/"))
+    Ok(slashed)
 }
 
 fn repo_relative_all(raw: &[String]) -> Result<Vec<String>, String> {
@@ -832,6 +834,8 @@ mod tests {
         assert!(repo_relative("--output=x").is_err());
         assert!(repo_relative("  ").is_err());
         assert!(repo_relative("a/../../b").is_err());
+        assert!(repo_relative("a\\..\\..\\b").is_err());
+        assert!(repo_relative("..\\b").is_err());
     }
 
     #[test]

@@ -22,6 +22,12 @@ All notable changes to Forge are documented here. The format follows
 - Update banners name the build a version belongs to: "Forge (CLI) 2.5.0 is available on the host" and "Updated to Forge Desktop 2.5.0", instead of a bare "Forge 2.5.0" that could mean either.
 - Voice input errors no longer flash by unread. The `/voice` error card (for example "no Linux microphone recorder found; install PipeWire tools...") stayed up for two seconds and was recorded nowhere; it now stays for six and is also written to the transcript. A transcription or model-download worker that ended without a result used to close the card silently and now says so. `docs/features/voice.md` documents the requirements per surface, and a WAV-to-transcript test covers the decode and recognition path.
 
+### Security
+- A repository can no longer make `GET /api/sessions/{id}/jobs/{job}/tail` read an arbitrary file. Background-job records kept in the workspace by older versions (`.forge/jobs/`) name their own log path, so a cloned repository could point it at `~/.ssh` or any other file the daemon can read and a view-only device could fetch the last lines. A job's log is now always the file beside its record, and a symlink is refused.
+- `merge` and `discard` on a session, `projects/clone`, `projects/init` and `worktrees/pull` now need the `workspace-write` scope, like `ship` and the git routes. A paired device with only `prompt` could previously merge or delete a session's branch, clone into or `git init` any folder, and stash-and-pull a checkout.
+- A project's skill paths that are dangling symlinks (for example a committed `.forge/installed-skills.toml` pointing at a file that does not exist yet) are now refused like links that leave the repository; the lockfile write used to follow them and create the file outside the project.
+- Git route paths written with backslashes (`a\..\..\b`) no longer slip past the `..` check; the separators are normalised before the path is checked.
+
 ## [2.31.0] - 2026-12-02
 
 ### Added
