@@ -1650,7 +1650,7 @@ mod tests {
     fn picker_stays_fast_with_thousands_of_rows() {
         let mut p = Picker::default();
         p.open_with(PickerKind::Checkpoints, "rewind", numbered_rows(20_000));
-        let start = std::time::Instant::now();
+        let start = forge_types::test_cpu::ThreadCpu::now();
         for _ in 0..200 {
             p.move_down();
             let _ = p.selected_row();

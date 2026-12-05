@@ -12,9 +12,13 @@ name = "forge_types"
 
 [features]
 # Test-only helpers; enabled by dependents' [dev-dependencies] so production builds never carry them.
-test-support = []
+test-support = ["dep:libc"]
 
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# Thread CPU clock for the perf-budget tests (`test_cpu`); only linked with `test-support`.
+libc = { workspace = true, optional = true }
