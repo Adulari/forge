@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { GitDiffFile } from "../../lib/api";
 import { buildHunkPatch } from "../git/hunkActions";
-import { reverseHunk, reverseHunkHeader, undoRequests, undoStepForHunk, undoStepsForFile } from "./hunkUndo";
+import { hunkUndoable, reverseHunk, reverseHunkHeader, undoRequests, undoStepForHunk, undoStepsForFile } from "./hunkUndo";
 
 const hunk = { header: "@@ -3,3 +3,4 @@ fn main()", lines: [" keep", "-old", "+new", "+extra", " tail"] };
 const file: GitDiffFile = {
@@ -69,8 +69,6 @@ describe("undoStepsForFile", () => {
     expect(requests).toHaveLength(2);
   });
 });
-
-import { hunkUndoable } from "./hunkUndo";
 
 describe("hunkUndoable", () => {
   it("only offers undo for a modified file whose diff rebuilds from its hunks", () => {

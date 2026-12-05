@@ -7,13 +7,14 @@ import {
   isReviewed,
   isRowReviewed,
   markReviewed,
+  migrateReviewed,
   nextToReview,
   pruneReviewed,
   reviewKey,
   stepQueue,
-  unmarkReviewed,
   type ChangedFile,
   type QueueAgent,
+  unmarkReviewed,
 } from "./changeQueueModel";
 
 const file = (path: string, extra: Partial<ChangedFile> = {}): ChangedFile => ({
@@ -180,8 +181,6 @@ describe("isRowReviewed", () => {
     expect(isRowReviewed({}, group.rows[0])).toBe(false);
   });
 });
-
-import { migrateReviewed } from "./changeQueueModel";
 
 describe("migrateReviewed", () => {
   const live = (entries: Record<string, Record<string, string>>) => new Map(Object.entries(entries).map(([s, f]) => [s, new Map(Object.entries(f))]));

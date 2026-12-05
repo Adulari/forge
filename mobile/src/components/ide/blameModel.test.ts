@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { BlameLine } from "../../lib/api";
-import { blameMap, isTraceable, runStarts, whenLabel, whySummary } from "./blameModel";
+import { blameMap, isTraceable, runStarts, traceApplies, whenLabel, whySummary } from "./blameModel";
 
 const line = (n: number, call: string, turn = 2): BlameLine => ({ line: n, session_id: "s", turn, model: "inferhub::cb/x", tool_call_id: call, prompt_summary: " fix it ", created_at: 100 });
 
@@ -27,8 +27,6 @@ describe("blame", () => {
     expect(whenLabel(1_700_000_000_000, 1_700_000_000 + 7300)).toBe("2 h ago");
   });
 });
-
-import { traceApplies } from "./blameModel";
 
 describe("traceApplies", () => {
   it("blame is of the working tree, so a staged (index) diff has no valid mapping", () => {

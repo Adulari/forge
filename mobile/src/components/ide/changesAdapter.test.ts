@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { GitDiffFile, GitStatusResponse, SessionRow } from "../../lib/api";
-import { defaultProject, filesFromGitStatus, filesFromSessionDiff, planChangeQueries, projectSessions } from "./changesAdapter";
+import { defaultProject, filesFromGitStatus, filesFromSessionDiff, planChangeQueries, projectOfSession, projectSessions } from "./changesAdapter";
 
 const row = (id: string, extra: Partial<SessionRow> = {}): SessionRow =>
   ({
@@ -81,8 +81,6 @@ describe("changes adapter", () => {
     ]);
   });
 });
-
-import { projectOfSession } from "./changesAdapter";
 
 describe("projectOfSession", () => {
   it("names the project a session belongs to, so a hand-off can switch to it", () => {
