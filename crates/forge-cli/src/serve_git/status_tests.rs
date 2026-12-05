@@ -125,6 +125,8 @@ fn a_hostile_repository_config_runs_nothing_for_status_or_diff() {
     std::fs::write(&script, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     git_ok(dir.path(), &["init", "-q", "-b", "main"]);
+    git_ok(dir.path(), &["config", "user.email", "t@example.com"]);
+    git_ok(dir.path(), &["config", "user.name", "T"]);
     std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
     git_ok(dir.path(), &["add", "."]);
     git_ok(dir.path(), &["commit", "-qm", "init"]);
