@@ -3636,7 +3636,7 @@ pub fn write_permission_mode(permission: PermissionMode) -> Result<PathBuf, Conf
 
 /// Set the top-level `permission_mode` key by editing the text, so comments, ordering and every
 /// other key survive (a parse-and-reserialize drops all comments).
-fn set_top_level_permission_mode(existing: &str, mode: &str) -> String {
+pub fn set_top_level_permission_mode(existing: &str, mode: &str) -> String {
     let line = format!("permission_mode = \"{mode}\"");
     let mut out: Vec<String> = Vec::new();
     let mut replaced = false;

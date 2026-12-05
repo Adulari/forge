@@ -12,24 +12,29 @@ function postImport(
   baseUrl: string,
   items: { agent: ImportAgent; id: string }[],
   fallbackCwd?: string,
+  config: string[] = [],
 ): Promise<ImportReply> {
   return request(
     baseUrl,
     "/api/import",
-    { method: "POST", body: JSON.stringify({ items, fallback_cwd: fallbackCwd || undefined }) },
+    { method: "POST", body: JSON.stringify({ items, config, fallback_cwd: fallbackCwd || undefined }) },
     120_000,
   );
 }
 
-
-
+/** The settings ride with the first batch; a settings-only import is one request of its own. */
 async function importInBatches(
   baseUrl: string,
   items: { agent: ImportAgent; id: string }[],
   fallbackCwd?: string,
+  config: string[] = [],
 ): Promise<ImportReply> {
+  const batches = chunk(items, IMPORT_BATCH);
+  if (batches.length === 0) batches.push([]);
   const replies: ImportReply[] = [];
-  for (const batch of chunk(items, IMPORT_BATCH)) replies.push(await postImport(baseUrl, batch, fallbackCwd));
+  for (const [i, batch] of batches.entries()) {
+    replies.push(await postImport(baseUrl, batch, fallbackCwd, i === 0 ? config : []));
+  }
   return mergeReplies(replies);
 }
 
@@ -51,8 +56,12 @@ export function useImportScan() {
 export function useImportSessions() {
   const { baseUrl } = useAuth();
   const queryClient = useQueryClient();
-  return useMutation<ImportReply, Error, { items: { agent: ImportAgent; id: string }[]; fallbackCwd?: string }>({
-    mutationFn: ({ items, fallbackCwd }) => importInBatches(baseUrl as string, items, fallbackCwd),
+  return useMutation<
+    ImportReply,
+    Error,
+    { items: { agent: ImportAgent; id: string }[]; fallbackCwd?: string; config?: string[] }
+  >({
+    mutationFn: ({ items, fallbackCwd, config }) => importInBatches(baseUrl as string, items, fallbackCwd, config),
     // After a timeout the host may still have finished: a rescan shows what really came over,
     // and importing is idempotent per conversation, so trying again is safe.
     onSettled: () => {

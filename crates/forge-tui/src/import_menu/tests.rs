@@ -21,6 +21,8 @@ fn row(agent: &str, id: &str, title: &str, cwd: Option<&str>) -> ImportRow {
         modified: now() - 3 * 86_400,
         imported: false,
         linked: false,
+        note: None,
+        state: None,
     }
 }
 
@@ -69,6 +71,9 @@ fn the_search_and_agent_filters_narrow_the_list() {
             .collect::<Vec<_>>(),
         ["x1", "x2"]
     );
+    m.key(KeyKind::Tab);
+    assert_eq!(m.agent, AgentFilter::Settings);
+    assert!(m.visible().is_empty());
     m.key(KeyKind::Tab);
     for c in "flaky".chars() {
         m.key(KeyKind::Char(c));
@@ -190,4 +195,44 @@ fn a_space_in_the_search_is_typed_not_a_selection() {
     assert_eq!(m.visible().len(), 1);
     m.key(KeyKind::Right);
     assert_eq!(m.selected_count(), 1, "Right selects the matches");
+}
+
+#[test]
+fn settings_rows_show_why_and_only_new_ones_can_be_picked() {
+    let mut m = ImportMenu::default();
+    m.open("/h".into());
+    let cfg = |id: &str, state: &str, note: &str| ImportRow {
+        agent: CONFIG_AGENT.into(),
+        id: id.into(),
+        title: format!("hook: {id}"),
+        cwd_exists: true,
+        imported: state != "new",
+        note: Some(note.into()),
+        state: Some(state.into()),
+        ..ImportRow::default()
+    };
+    m.apply_scan(Ok(vec![
+        cfg("Stop", "new", "matcher fires on shell"),
+        cfg(
+            "TeammateIdle",
+            "skipped",
+            "Forge has no `TeammateIdle` event yet",
+        ),
+    ]));
+    m.agent = AgentFilter::Settings;
+    m.key(KeyKind::Right);
+    assert_eq!(m.selected_count(), 1, "the skipped row stays out");
+    let mut app = App::default();
+    app.import_menu = m;
+    app.import_menu.cursor = 1;
+    let text = screen(&app, 100, 14);
+    assert!(text.contains("skipped"), "{text}");
+    assert!(
+        text.contains("Forge has no `TeammateIdle` event yet"),
+        "{text}"
+    );
+    let ImportAction::Import(picks) = app.import_menu.key(KeyKind::Enter) else {
+        panic!("expected an import");
+    };
+    assert_eq!(picks, [(CONFIG_AGENT.to_string(), "Stop".to_string())]);
 }

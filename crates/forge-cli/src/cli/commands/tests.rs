@@ -964,6 +964,19 @@ fn import_claude_scope_and_legacy_project_alias() {
             source: ImportSource::Claude { hooks: true, .. }
         }
     ));
+    // The plan and the replace switch are explicit.
+    let cli = Cli::try_parse_from(["forge", "import", "claude", "--dry-run", "--force"]).unwrap();
+    assert!(matches!(
+        cli.command.unwrap(),
+        Command::Import {
+            source: ImportSource::Claude {
+                dry_run: true,
+                force: true,
+                hooks: false,
+                ..
+            }
+        }
+    ));
     // Default (neither flag) → user scope: scope None + project false.
     let cli = Cli::try_parse_from(["forge", "import", "codex"]).unwrap();
     assert!(matches!(
