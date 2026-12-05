@@ -5,6 +5,8 @@
 //! the rows current from the daemon's `/ws/fleet` socket and `GET /api/sessions` and performs the
 //! attach when [`SessionStrip::slot`] names a row; nothing here touches the network.
 
+use std::cell::Cell;
+
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
@@ -35,7 +37,7 @@ pub struct SessionStrip {
     pub enabled: bool,
     rows: Vec<StripRow>,
     /// Index of the first row on the strip; moves so the session this chat is stays on screen.
-    first: usize,
+    first: Cell<usize>,
     /// The daemon could not be reached on the last refresh.
     pub offline: bool,
 }
@@ -68,14 +70,15 @@ impl SessionStrip {
     /// Slide the window of nine so the row for `own_id` is inside it.
     pub fn follow(&mut self, own_id: &str) {
         let max_first = self.rows.len().saturating_sub(MAX_SLOTS);
-        self.first = self.first.min(max_first);
+        let mut first = self.first.get().min(max_first);
         if let Some(at) = self.rows.iter().position(|r| r.id == own_id) {
-            if at < self.first {
-                self.first = at;
-            } else if at >= self.first + MAX_SLOTS {
-                self.first = at + 1 - MAX_SLOTS;
+            if at < first {
+                first = at;
+            } else if at >= first + MAX_SLOTS {
+                first = at + 1 - MAX_SLOTS;
             }
         }
+        self.first.set(first);
     }
 
     /// The row Alt+`n` (1-based) selects, counted from the first row on the strip.
@@ -84,7 +87,7 @@ impl SessionStrip {
         if index >= MAX_SLOTS {
             return None;
         }
-        self.rows.get(self.first + index)
+        self.rows.get(self.first.get() + index)
     }
 
     /// How many sessions wait on the person.
@@ -147,24 +150,56 @@ pub fn render_strip(
     }
     // Leave room for the overflow chip so the last entry never pushes it off the row.
     let reserve = 6usize;
-    let mut shown = 0usize;
-    for (i, row) in strip
-        .rows
-        .iter()
-        .skip(strip.first)
-        .take(MAX_SLOTS)
-        .enumerate()
-    {
-        let (mark, mark_style) = if row.waiting {
+    let title_max = TITLE_MAX.min(width.saturating_sub(7 + reserve)).max(1);
+    let marks = |row: &StripRow| -> (String, ratatui::style::Style) {
+        if row.waiting {
             (glyphs.live_dot.to_string(), styles::warn())
         } else if row.busy {
             (glyphs.spin(tick).to_string(), styles::spinner(tick))
         } else {
             ("·".to_string(), styles::faint())
-        };
+        }
+    };
+    let cell_w = |i: usize, row: &StripRow| {
+        format!(
+            " {} {} {} ",
+            i + 1,
+            marks(row).0,
+            clip(&row.title, title_max)
+        )
+        .width()
+    };
+    let fit = |start: usize| {
+        let mut used = 0usize;
+        let mut shown = 0usize;
+        for (i, row) in strip.rows.iter().skip(start).take(MAX_SLOTS).enumerate() {
+            let w = cell_w(i, row);
+            if used + w + reserve > width && shown > 0 {
+                break;
+            }
+            used += w;
+            shown += 1;
+        }
+        shown
+    };
+    // The window follows the width: slide it until this session's slot is drawn, and keep it
+    // there so Alt+N selects the number on screen.
+    let mut start = strip.first.get().min(strip.rows.len() - 1);
+    if let Some(own_at) = strip.rows.iter().position(|r| r.id == own_id) {
+        if own_at < start {
+            start = own_at;
+        }
+        while own_at >= start + fit(start) && start < own_at {
+            start += 1;
+        }
+    }
+    strip.first.set(start);
+    let mut shown = 0usize;
+    for (i, row) in strip.rows.iter().skip(start).take(MAX_SLOTS).enumerate() {
+        let (mark, mark_style) = marks(row);
         let own = row.id == own_id;
-        let title = clip(&row.title, TITLE_MAX);
-        let cell_w = format!(" {} {} {} ", i + 1, mark, title).width();
+        let title = clip(&row.title, title_max);
+        let cell_w = cell_w(i, row);
         if used + cell_w + reserve > width && shown > 0 {
             break;
         }
@@ -307,6 +342,26 @@ mod tests {
         strip.set_fleet(&fleet);
         let text = screen(&strip, "id0", 40);
         assert!(text.contains("+"), "{text}");
+    }
+
+    #[test]
+    fn the_current_session_is_always_drawn_whole_at_narrow_widths() {
+        let mut strip = SessionStrip {
+            enabled: true,
+            ..SessionStrip::default()
+        };
+        let fleet: Vec<FleetRow> = (0..9)
+            .map(|i| row(&format!("id{i}"), &format!("title{i}"), false, false))
+            .collect();
+        strip.set_fleet(&fleet);
+        strip.follow("id6");
+        for w in [20u16, 30, 40, 50, 60] {
+            let text = screen(&strip, "id6", w);
+            assert!(text.contains("title6"), "width {w}: {text}");
+            let n =
+                strip.rows().iter().position(|r| r.id == "id6").unwrap() - strip.first.get() + 1;
+            assert_eq!(strip.slot(n as u8).unwrap().id, "id6", "width {w}");
+        }
     }
 
     #[test]

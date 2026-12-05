@@ -264,3 +264,20 @@ fn every_filter_draws_at_every_small_size() {
         }
     }
 }
+
+#[test]
+fn picks_hidden_by_the_filter_are_counted_and_still_imported() {
+    let mut app = App::default();
+    app.import_menu = menu();
+    app.import_menu.key(KeyKind::Char(' '));
+    app.import_menu.key(KeyKind::Tab);
+    app.import_menu.key(KeyKind::Tab);
+    assert_eq!(app.import_menu.selected_count(), 1);
+    assert_eq!(app.import_menu.hidden_selected_count(), 1);
+    let s = screen(&app, 100, 30);
+    assert!(s.contains("1 selected (1 hidden by filter)"), "{s}");
+    match app.import_menu.key(KeyKind::Enter) {
+        ImportAction::Import(p) => assert_eq!(p, vec![("claude".to_string(), "c1".to_string())]),
+        other => panic!("{other:?}"),
+    }
+}

@@ -257,6 +257,9 @@ impl BoardApp {
             }
         }
         super::dispatch::annotate(&mut cards, &self.rows, &self.dispatch.list);
+        let known: HashSet<&str> = cards.iter().map(|c| c.id.as_str()).collect();
+        self.first_seen.retain(|id, _| known.contains(id.as_str()));
+        self.was_busy.retain(|id, _| known.contains(id.as_str()));
         cards.retain(|c| self.passes_filter(c));
 
         for c in &cards {

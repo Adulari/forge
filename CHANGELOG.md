@@ -25,6 +25,10 @@ All notable changes to Forge are documented here. The format follows
 - When both Forge and Claude Code have turns the other has not seen, `forge switch`, `/claude`, `/continue-claude` and the daemon routes no longer hop in place and leave each side without the other's turns. Going to Forge imports Claude Code's version as a new linked Forge session; going to Claude Code writes Forge's version to a new Claude Code session; the old one is untouched on each side. The daemon routes return `diverged: true` and the desktop and phone toasts say so.
 
 ### Fixed
+- Terminal `/import`: picks hidden by the search or agent filter are now counted in the header (`N selected (M hidden by filter)`) and still imported, matching the Import screen in the app.
+- `forge board` no longer keeps its first-seen and was-busy bookkeeping for sessions that left the fleet.
+- The session strip keeps the current session's slot fully visible on a narrow terminal: the window of slots slides with the width, and Alt+N follows the numbers drawn.
+- The app's chat shows the watch-match job notice (`[background job N matched "pattern"]`, its matching line and tail) instead of leaving it as raw text.
 - Terminal UI: the session strip slides to keep this session on screen when more than nine are running (Alt+1-9 follow it); `/jobs` keeps your place in a log when it reloads and no longer reopens a log after Esc; the board re-reads the fleet as soon as its socket reconnects after a daemon restart; `/access` closes instead of showing a deleted key when nothing is left and keeps your place after a Delete.
 - CI no longer aborts with a stack overflow in the CLI parse tests: the growing command tree overflowed the 2 MiB test-thread stack in debug builds, so the test workflows now run with a 16 MiB minimum stack.
 - The scheduled flake hunt now closes its tracking issue on a clean run instead of leaving it open after the flake is fixed.
