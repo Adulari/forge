@@ -118,12 +118,18 @@ pub struct UndoStep {
     pub patch: String,
 }
 
-pub fn undo_step_for_hunk(path: &str, hunk: &WireHunk) -> UndoStep {
+pub fn undo_step_for_hunk(path: &str, kind: &str, hunk: &WireHunk) -> UndoStep {
     let reversed = reverse_hunk(hunk);
-    // The file header stays a/<path> b/<path>: the daemon only accepts that pair.
+    // Undoing the revert of a deleted file deletes it again, and the reverse for a created one:
+    // the reversed hunk needs the reversed `/dev/null` side, or the file comes back empty.
+    let undone_kind = match kind {
+        "deleted" => "created",
+        "created" => "deleted",
+        _ => "modified",
+    };
     UndoStep {
         hunk_header: reversed.header.clone(),
-        patch: build_patch(path, "modified", &reversed),
+        patch: build_patch(path, undone_kind, &reversed),
     }
 }
 
@@ -137,7 +143,7 @@ pub fn undo_steps_for_file(file: &WireDiffFile) -> Vec<UndoStep> {
     }
     file.hunks
         .iter()
-        .map(|hunk| undo_step_for_hunk(&file.path, hunk))
+        .map(|hunk| undo_step_for_hunk(&file.path, &file.kind, hunk))
         .collect()
 }
 
@@ -281,12 +287,29 @@ mod tests {
 
     #[test]
     fn the_undo_patch_reverts_into_the_original() {
-        let step = undo_step_for_hunk("src/a.rs", &hunk());
+        let step = undo_step_for_hunk("src/a.rs", "modified", &hunk());
         assert_eq!(step.hunk_header, "@@ -3,3 +3,2 @@ fn x");
         assert!(step
             .patch
             .starts_with("--- a/src/a.rs\n+++ b/src/a.rs\n@@ -3,3 +3,2 @@ fn x\n"));
         assert!(step.patch.contains("\n+old\n-new\n-extra\n"));
+    }
+
+    #[test]
+    fn undoing_the_revert_of_a_deleted_or_created_file_swaps_the_dev_null_side() {
+        let deleted = WireHunk {
+            header: "@@ -1 +0,0 @@".to_string(),
+            lines: vec!["-to delete".to_string()],
+            ..Default::default()
+        };
+        let step = undo_step_for_hunk("gone.txt", "deleted", &deleted);
+        assert_eq!(
+            step.patch,
+            "--- /dev/null\n+++ b/gone.txt\n@@ -0,0 +1 @@\n+to delete\n"
+        );
+        let created = reverse_hunk(&deleted);
+        let step = undo_step_for_hunk("new.txt", "created", &created);
+        assert!(step.patch.starts_with("--- a/new.txt\n+++ /dev/null\n"));
     }
 
     #[test]

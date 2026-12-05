@@ -177,9 +177,18 @@ pub fn prune_reviewed(
 }
 
 /// The persisted shape of the marks: a flat JSON object.
-pub fn marks_to_json(marks: &ReviewedMarks, cap: usize) -> String {
+/// Marks beyond `cap` are dropped oldest first: `recent` lists the keys marked since the file was
+/// read (oldest first), and every one of them outranks a mark loaded from disk.
+pub fn marks_to_json(marks: &ReviewedMarks, cap: usize, recent: &[String]) -> String {
     let skip = marks.len().saturating_sub(cap);
-    let kept: BTreeMap<&String, &String> = marks.iter().skip(skip).collect();
+    let mut order: Vec<&String> = marks
+        .keys()
+        .filter(|key| !recent.contains(key))
+        .chain(recent.iter().filter(|key| marks.contains_key(*key)))
+        .collect();
+    order.drain(..skip.min(order.len()));
+    let kept: BTreeMap<&String, &String> =
+        order.into_iter().map(|key| (key, &marks[key])).collect();
     serde_json::to_string(&kept).unwrap_or_else(|_| "{}".to_string())
 }
 
@@ -221,6 +230,14 @@ pub struct QueueGroup {
     /// One plain line: what this agent left for you.
     pub summary: String,
     pub rows: Vec<QueueRow>,
+}
+
+/// The tie-break `localeCompare` gives the app: letters compare without regard to case, and
+/// lowercase comes first when only case differs. (Not the full ICU collation.)
+fn locale_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    a.to_lowercase()
+        .cmp(&b.to_lowercase())
+        .then_with(|| b.cmp(a))
 }
 
 fn tier_of(agent: &QueueAgent, file: &ChangedFile, marks: &ReviewedMarks) -> Tier {
@@ -300,7 +317,7 @@ pub fn build_queue(
                 .cmp(&b.tier)
                 .then_with(|| a.file.risk_rank().cmp(&b.file.risk_rank()))
                 .then_with(|| (b.file.adds + b.file.dels).cmp(&(a.file.adds + a.file.dels)))
-                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| locale_cmp(&a.path, &b.path))
         });
         let (mut adds, mut dels, mut reviewed, mut conflicts) = (0, 0, 0, 0);
         for row in &rows {
@@ -337,7 +354,7 @@ pub fn build_queue(
         a.tier
             .cmp(&b.tier)
             .then_with(|| last(&b.session_id).cmp(&last(&a.session_id)))
-            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| locale_cmp(&a.name, &b.name))
     });
     groups
 }
@@ -488,6 +505,21 @@ mod tests {
         let groups = build_queue(&[agent("a", vec![b, a, big])], &ReviewedMarks::new(), None);
         let paths: Vec<&str> = groups[0].rows.iter().map(|r| r.path.as_str()).collect();
         assert_eq!(paths, ["big.ts", "a.ts", "b.ts"]);
+    }
+
+    #[test]
+    fn path_ties_ignore_case_like_the_apps_locale_compare() {
+        let groups = build_queue(
+            &[agent(
+                "a",
+                vec![file("Zeta.ts"), file("alpha.ts"), file("Beta.ts")],
+            )],
+            &ReviewedMarks::new(),
+            None,
+        );
+        let paths: Vec<&str> = groups[0].rows.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, ["alpha.ts", "Beta.ts", "Zeta.ts"]);
+        assert_eq!(locale_cmp("a", "A"), std::cmp::Ordering::Less);
     }
 
     #[test]
@@ -648,7 +680,7 @@ mod tests {
     #[test]
     fn marks_round_trip_through_json_and_ignore_junk() {
         let marks = marked("s", "f.ts", "v1");
-        let json = marks_to_json(&marks, 10);
+        let json = marks_to_json(&marks, 10, &[]);
         assert_eq!(marks_from_json(&json), marks);
         assert!(marks_from_json("not json").is_empty());
         assert!(marks_from_json(r#"{"no-nul":"x","a\u0000b":1}"#).is_empty());
@@ -660,6 +692,25 @@ mod tests {
         for n in 0..5 {
             mark_reviewed(&mut marks, "s", &format!("f{n}"), "h");
         }
-        assert_eq!(marks_from_json(&marks_to_json(&marks, 2)).len(), 2);
+        assert_eq!(marks_from_json(&marks_to_json(&marks, 2, &[])).len(), 2);
+    }
+
+    #[test]
+    fn trimming_drops_the_oldest_marks_and_keeps_what_was_just_marked() {
+        let mut marks = ReviewedMarks::new();
+        for name in ["a", "b", "c", "z"] {
+            mark_reviewed(&mut marks, "s", name, "h");
+        }
+        let recent = vec![review_key("s", "a")];
+        let kept = marks_from_json(&marks_to_json(&marks, 2, &recent));
+        assert!(
+            kept.contains_key(&review_key("s", "a")),
+            "newest survives: {kept:?}"
+        );
+        assert_eq!(kept.len(), 2);
+        assert!(
+            !kept.contains_key(&review_key("s", "b")),
+            "oldest alphabetical goes first"
+        );
     }
 }

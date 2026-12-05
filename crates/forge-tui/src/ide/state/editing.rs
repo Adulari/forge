@@ -157,6 +157,7 @@ impl IdeApp {
             return Vec::new();
         }
         edit.saving = true;
+        edit.saving_version = buf.version();
         let content = buf.to_text();
         let expected = (!overwrite).then(|| edit.hash.clone());
         let (session_id, path) = (edit.session_id.clone(), edit.path.clone());
@@ -276,8 +277,10 @@ impl IdeApp {
         match result {
             Ok(hash) => {
                 edit.hash = hash;
+                edit.own_save = true;
+                let saved = edit.saving_version;
                 if let Some(buf) = edit.buf.as_mut() {
-                    buf.mark_saved();
+                    buf.mark_saved_at(saved);
                 }
                 self.say(ToastLevel::Ok, format!("saved {path}"));
                 let mut actions = vec![IdeAction::RefreshChanges];
@@ -320,7 +323,17 @@ impl IdeApp {
         let now = self
             .file_hash(&edit.session_id, &edit.path)
             .map(str::to_string);
-        if now.is_none() || now == edit.queue_hash || edit.loading {
+        if edit.loading {
+            return Vec::new();
+        }
+        if edit.own_save {
+            if let Some(edit) = self.tools.edit.as_mut() {
+                edit.own_save = false;
+                edit.queue_hash = now;
+            }
+            return Vec::new();
+        }
+        if now.is_none() || now == edit.queue_hash {
             return Vec::new();
         }
         if edit.dirty() {
