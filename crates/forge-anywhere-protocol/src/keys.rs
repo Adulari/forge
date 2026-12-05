@@ -213,6 +213,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recovery_words_match_bip39_reference_vectors() {
+        let zero = format!("{}art", "abandon ".repeat(23));
+        let ones = format!("{}vote", "zoo ".repeat(23));
+        let secret = RecoverySecret::from_entropy([0x00; 32]).expect("valid entropy");
+        assert_eq!(secret.words().expect("encode words"), zero);
+        let secret = RecoverySecret::from_entropy([0xff; 32]).expect("valid entropy");
+        assert_eq!(secret.words().expect("encode words"), ones);
+        let parsed = RecoverySecret::from_words(&zero).expect("parse words");
+        assert_eq!(parsed.as_bytes(), &[0x00; 32]);
+    }
+
+    #[test]
     fn recovery_words_round_trip() {
         let secret = RecoverySecret::from_entropy([0x42; 32]).expect("valid entropy");
         let words = secret.words().expect("encode words");
