@@ -106,7 +106,7 @@ mod tests {
 
     #[test]
     fn agrees_with_the_recursive_definition_on_every_small_input() {
-        let alphabet = [b'a', b'b', b'/', b'*', b'?'];
+        let alphabet = *b"ab/*?";
         let words = |max: usize| {
             let mut out = vec![Vec::new()];
             let mut frontier = vec![Vec::new()];
