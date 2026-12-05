@@ -1,6 +1,22 @@
 //! Provider request, stream handling, and failover policy for a model-loop step.
 
 use super::*;
+
+/// The first-event deadline for a side call that sends `messages` (the whole transcript, for the
+/// final-answer and architect calls) on `model`: `idle`, raised to a long-prefill model's allowance
+/// for a prompt this size so a multi-million-token SubQ prompt is not cut before its first token.
+pub(crate) fn side_call_first_event(
+    model: &str,
+    idle: std::time::Duration,
+    messages: &[Message],
+) -> std::time::Duration {
+    first_event_deadline(
+        model,
+        idle,
+        idle.as_secs(),
+        forge_provider::rough_prompt_tokens(messages),
+    )
+}
 use crate::failure_verdict::{
     any_credentials_available, classify_attempt_failure, failure_verdict, in_set_advance_reason,
     pinned_failure_error, rejected_model_error,
@@ -953,6 +969,36 @@ mod tests {
         assert_eq!(
             classify_attempt_failure(&forge_provider::ProviderError::NoModelAccess("x".into())),
             AttemptFailure::Capability
+        );
+    }
+}
+
+#[cfg(test)]
+mod side_call_first_event_tests {
+    use super::*;
+
+    fn big(bytes: usize) -> Vec<Message> {
+        vec![Message::user("x".repeat(bytes))]
+    }
+
+    #[test]
+    fn a_huge_transcript_on_subq_gets_the_prefill_allowance() {
+        let idle = std::time::Duration::from_secs(180);
+        let got = side_call_first_event("subq::subq-savant-1.4", idle, &big(6_000_000));
+        // 6 MB ~ 2M tokens: 120 s + 500 s.
+        assert!(got.as_secs() >= 600, "got {got:?}");
+    }
+
+    #[test]
+    fn a_small_transcript_or_another_model_keeps_the_idle_window() {
+        let idle = std::time::Duration::from_secs(180);
+        assert_eq!(
+            side_call_first_event("subq::subq-savant-1.4", idle, &big(100)).as_secs(),
+            180
+        );
+        assert_eq!(
+            side_call_first_event("kimi::k3", idle, &big(6_000_000)),
+            idle
         );
     }
 }

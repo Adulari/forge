@@ -620,7 +620,10 @@ Rules:\n\
                 // Empty tool slice — the planner must not call tools.
                 let fut =
                     provider.complete_with(&model, &planner_msgs, &[], &completion_opts, &mut sink);
-                stream_with_idle_timeout(fut, &activity, None, stream_idle).await
+                let first_event =
+                    crate::model_request::side_call_first_event(&model, stream_idle, &planner_msgs);
+                stream_with_first_event_timeout(fut, &activity, None, stream_idle, first_event)
+                    .await
             };
 
             match result {

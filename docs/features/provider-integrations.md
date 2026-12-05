@@ -226,13 +226,22 @@ duplicate models); it can be deleted.
   `logprobs`, `logit_bias`, `functions`, `web_search_options`.
 - **Long prefill.** A cold multi-million-token prompt may send nothing for minutes. The first-token
   deadline for `subq::` is 120 s plus 1 s per 4,000 prompt tokens (about 6 min at 1M tokens, 19 min
-  at 4M) for turns, subagents and compaction; the usual idle window applies once tokens flow.
+  at 4M) for turns, subagents, compaction and the side calls that send the whole transcript (the
+  final answer after a loop guard, and the architect plan phase); the usual idle window applies once
+  tokens flow. Side calls that send a bounded snippet (shell-error diagnosis, recap, suggestion,
+  memory capture, `/btw` excerpt, goal judge and contract, expert consult, routing classifier, auto
+  classifier, vision description) keep their own short deadlines: their prompts are small.
 - **Errors.** 429 `model_rejected_request` (busy) and 529 `model_overloaded` are retried with
   back-off or failed over; 429 `rate_limit_exceeded` is a normal rate limit; 402
   `insufficient_credits` is reported as an account problem (the provider is excluded until the next
   re-probe, so top up and it recovers); 403 `model_not_allowed` skips that model only.
 - **Pricing.** $0.10 / $0.01 cached / $0.50 per million tokens, flat at every length. SubQ allows
   250 requests and 5M input tokens per minute and 10 concurrent requests.
+- **SubQ Snap.** `subq-snap-1.3` (alias `subq-snap-latest`) is built in too: 384,000-token window,
+  $0.04 per million text input tokens, output free. The docs publish no cached-input price, so
+  cached tokens bill at the input rate, and image input ($0.08) is not priced separately. Other
+  Snap ids (deprecated `subq-snap-1.2` and earlier) have no documented window or price, so they
+  stay unset. Snap is not a long-prefill model and keeps the normal deadlines.
 
 ### Client construction — genai native namespaces (implementation note)
 

@@ -86,6 +86,11 @@ const DEFAULT_RATES: &[(&str, f64, f64)] = &[
     ("gemini::gemini-2.5-pro", 0.00125, 0.01),
     ("deepseek::deepseek-chat", 0.00027, 0.0011),
     ("xai::grok-4", 0.003, 0.015),
+    // SubQ Snap: $0.04 per 1M text input (images $0.08, not modelled), output free, no cached-input
+    // price published, so cached tokens bill at the input rate (docs.subq.ai/using-the-api/models,
+    // 2026-12-05). `subq-snap-latest` is an alias of 1.3.
+    ("subq::subq-snap-1.3", 0.00004, 0.0),
+    ("subq::subq-snap-latest", 0.00004, 0.0),
     // Local models (ollama::*) and gateway/per-model providers (open_router::*, where the
     // effective price depends on the routed model) are intentionally absent -> free unless
     // priced via config. cost_for() returns 0.0 for any unlisted model (never panics).
@@ -415,6 +420,9 @@ pub const CONSERVATIVE_CONTEXT_WINDOW: u32 = 32_000;
 /// SubQ Savant's documented context window (input + `max_tokens`).
 pub const SUBQ_SAVANT_CONTEXT_WINDOW: u32 = 4_000_000;
 
+/// SubQ Snap's documented context window ("384K tokens"; read as 384,000, the lower reading).
+pub const SUBQ_SNAP_CONTEXT_WINDOW: u32 = 384_000;
+
 /// A provider-independent context window that Forge knows authoritatively and should prefer over
 /// missing or stale discovery metadata. Keep this deliberately narrow: most API models belong in
 /// the fetched `model_context` cache, while entries here cover documented models whose compatible
@@ -434,6 +442,13 @@ pub fn authoritative_context_limit(model: &str) -> Option<u32> {
         // SubQ's `/v1/models` carries no `context_length`; the documented window is 4M tokens,
         // shared by input and `max_tokens`.
         Some(SUBQ_SAVANT_CONTEXT_WINDOW)
+    } else if model.starts_with("subq::")
+        && matches!(
+            model_id.to_lowercase().as_str(),
+            "subq-snap-1.3" | "subq-snap-latest"
+        )
+    {
+        Some(SUBQ_SNAP_CONTEXT_WINDOW)
     } else {
         None
     }
@@ -668,6 +683,17 @@ mod tests {
         assert!((cost - 0.51).abs() < 1e-9, "got {cost}");
         assert!((p.cost_for("subq::subq-savant-1.4", 1_000_000, 0) - 0.10).abs() < 1e-9);
         assert!((p.cost_for("subq::subq-savant-1.4", 0, 1_000_000) - 0.50).abs() < 1e-9);
+    }
+
+    #[test]
+    fn subq_snap_has_its_documented_window_and_prices() {
+        for model in ["subq::subq-snap-1.3", "subq::subq-snap-latest"] {
+            assert_eq!(authoritative_context_limit(model), Some(384_000), "{model}");
+        }
+        assert_eq!(authoritative_context_limit("subq::subq-snap-1.2"), None);
+        let p = Pricing::default();
+        assert!((p.cost_for("subq::subq-snap-1.3", 1_000_000, 0) - 0.04).abs() < 1e-9);
+        assert_eq!(p.cost_for("subq::subq-snap-1.3", 0, 1_000_000), 0.0);
     }
 
     #[test]

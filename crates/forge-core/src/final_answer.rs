@@ -61,7 +61,8 @@ impl Session {
         let fut = self
             .provider
             .complete_with(model, &msgs, &[], &opts, &mut sink);
-        let mut resp = stream_with_idle_timeout(fut, &activity, None, idle)
+        let first_event = crate::model_request::side_call_first_event(model, idle, &msgs);
+        let mut resp = stream_with_first_event_timeout(fut, &activity, None, idle, first_event)
             .await
             .ok()?;
         if resp.content.trim().is_empty() || !resp.tool_calls.is_empty() {

@@ -6,6 +6,14 @@ All notable changes to Forge are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A turn that a loop guard ended, and the architect's plan phase, no longer die as "stalled" when the session model is SubQ Savant and the conversation is huge. Both send the whole transcript, so they now get the same minutes-long first-token allowance as a normal turn instead of the 3-minute idle window.
+
+### Added
+
+- SubQ Snap (`subq-snap-1.3`, alias `subq-snap-latest`) now has its documented 384,000-token context window and its price ($0.04 per million input tokens, output free) built in.
+
 ## [2.31.0] - 2026-12-02
 
 ### Added
