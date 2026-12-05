@@ -19,6 +19,8 @@ pub(crate) struct Continued {
     pub(crate) appended: usize,
     /// Why the hop was not clean (both sides changed, Claude Code rewound), when it was not.
     pub(crate) warning: Option<String>,
+    /// Both sides had new turns, so `session_id` is a new session from Claude Code's version.
+    pub(crate) diverged: bool,
 }
 
 pub(crate) fn continue_claude_session(
@@ -35,6 +37,14 @@ pub(crate) fn continue_claude_session(
     let link = store
         .cc_link_for_cc(cc_id)?
         .filter(|l| store.session_exists(&l.forge_session_id).unwrap_or(false));
+    let transcript = link
+        .as_ref()
+        .map(|l| PathBuf::from(&l.cc_path))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| found.path.clone());
+    if let Some(why) = super::switch::claude_open_reason(store, &transcript, cc_id) {
+        bail!("Claude Code looks open on this session ({why}): close it there first");
+    }
     let Some(link) = link else {
         let pick = Selection {
             agent: Agent::Claude,
@@ -55,6 +65,7 @@ pub(crate) fn continue_claude_session(
             imported: true,
             appended: outcome.messages,
             warning: None,
+            diverged: false,
         });
     };
     let own = PathBuf::from(&link.cc_path);
@@ -65,7 +76,7 @@ pub(crate) fn continue_claude_session(
     };
     let report = sync::mirror_from_claude(store, &path, mode)?;
     let (imported, appended) = match report.kind {
-        Mirrored::Imported | Mirrored::Reimported => (true, 0),
+        Mirrored::Imported | Mirrored::Reimported | Mirrored::Diverged => (true, 0),
         Mirrored::Appended(n) => (false, n),
         Mirrored::Unchanged => (false, 0),
     };
@@ -74,6 +85,7 @@ pub(crate) fn continue_claude_session(
         imported,
         appended,
         warning: report.warning,
+        diverged: report.kind == Mirrored::Diverged,
     })
 }
 

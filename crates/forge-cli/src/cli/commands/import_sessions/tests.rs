@@ -230,3 +230,27 @@ fn naming_a_conversation_twice_or_importing_it_again_makes_one_session() {
     assert!(retry.iter().all(|o| o.skipped));
     assert_eq!(store.list_sessions().unwrap().len(), 2);
 }
+
+#[test]
+fn a_session_whose_head_has_no_plain_prompt_is_still_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("-work-proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let write = |id: &str, content: &str| {
+        let line = json!({"type": "user", "uuid": "u1", "parentUuid": null, "cwd": "/work/proj",
+            "entrypoint": "cli", "message": {"role": "user", "content": content}});
+        std::fs::write(project.join(format!("{id}.jsonl")), format!("{line}\n")).unwrap();
+    };
+    write(
+        "echo",
+        "<command-name>/clear</command-name><command-message>clear</command-message>",
+    );
+    write(
+        "ide",
+        "<ide_opened_file>The user opened a.rs</ide_opened_file> tighten the retry loop",
+    );
+    let found = scan_in(Some(dir.path()), None, None);
+    let title = |id: &str| found.iter().find(|c| c.id == id).map(|c| c.title.clone());
+    assert_eq!(title("ide").as_deref(), Some("tighten the retry loop"));
+    assert!(title("echo").unwrap().starts_with("(untitled)"));
+}

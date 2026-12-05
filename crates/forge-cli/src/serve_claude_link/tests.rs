@@ -242,6 +242,7 @@ async fn continuing_a_linked_session_syncs_instead_of_importing_again() {
     assert_eq!(row["linked_session_id"], id);
 
     append_claude_turn(&path, "ran the benchmarks");
+    settle(&path);
     let (status, synced) = http_post(
         &app,
         &format!("/api/claude/sessions/{cc_id}/continue"),
@@ -276,6 +277,7 @@ async fn continuing_an_unknown_claude_session_imports_it_and_a_missing_one_is_40
     let (_, exported) = http_post(&app, &format!("/api/sessions/{source}/claude"), json!({})).await;
     let cc_id = exported["cc_session_id"].as_str().unwrap().to_string();
 
+    settle(&fx.transcript(&cc_id));
     // A daemon that never saw the link: the same transcript, an empty store.
     let other = router(Arc::new(Store::open_in_memory().unwrap()), fx.work.path());
     let (status, body) = http_post(
@@ -326,4 +328,69 @@ async fn a_driver_that_went_busy_after_the_check_is_not_shut_down() {
     assert!(registry.get("busy").await.is_some());
     assert!(registry.remove_if_idle("idle").await.unwrap().is_some());
     assert!(registry.get("idle").await.is_none());
+}
+
+#[tokio::test]
+async fn continuing_while_claude_code_has_the_session_open_is_409() {
+    let fx = Fixture::new();
+    let id = fx.session(&[("user", "hi"), ("assistant", "hello")]);
+    let app = fx.router();
+    let (_, exported) = http_post(&app, &format!("/api/sessions/{id}/claude"), json!({})).await;
+    let cc_id = exported["cc_session_id"].as_str().unwrap().to_string();
+    let path = fx.transcript(&cc_id);
+    append_claude_turn(&path, "mid tool call");
+    let mut claude = std::process::Command::new("bash")
+        .args(["-c", &format!("exec -a claude sleep 30 # {cc_id}")])
+        .current_dir(fx.work.path())
+        .spawn()
+        .unwrap();
+    let (status, body) = http_post(
+        &app,
+        &format!("/api/claude/sessions/{cc_id}/continue"),
+        json!({}),
+    )
+    .await;
+    let _ = claude.kill();
+    let _ = claude.wait();
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.to_string().contains("looks open"), "{body}");
+}
+
+#[tokio::test]
+async fn when_both_sides_changed_the_routes_open_a_new_session_and_say_so() {
+    let fx = Fixture::new();
+    let id = fx.session(&[("user", "hi"), ("assistant", "hello")]);
+    let app = fx.router();
+    let (_, exported) = http_post(&app, &format!("/api/sessions/{id}/claude"), json!({})).await;
+    assert_eq!(exported["diverged"], false);
+    let cc_id = exported["cc_session_id"].as_str().unwrap().to_string();
+    let path = fx.transcript(&cc_id);
+    append_claude_turn(&path, "on the claude side");
+    settle(&path);
+    fx.add_turns(&id, 2, &[("user", "on the forge side")]);
+
+    let (status, body) = http_post(
+        &app,
+        &format!("/api/claude/sessions/{cc_id}/continue"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["diverged"], true);
+    let fresh = body["session_id"].as_str().unwrap();
+    assert_ne!(fresh, id);
+    assert!(body["warning"].as_str().unwrap().contains(&id));
+
+    // The other direction, on a new pair.
+    let id2 = fx.session(&[("user", "again"), ("assistant", "ok")]);
+    let (_, exported) = http_post(&app, &format!("/api/sessions/{id2}/claude"), json!({})).await;
+    let cc2 = exported["cc_session_id"].as_str().unwrap().to_string();
+    let path2 = fx.transcript(&cc2);
+    append_claude_turn(&path2, "claude moved");
+    settle(&path2);
+    fx.add_turns(&id2, 2, &[("user", "forge moved")]);
+    let (status, body) = http_post(&app, &format!("/api/sessions/{id2}/claude"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["diverged"], true);
+    assert_ne!(body["cc_session_id"], cc2.as_str());
 }

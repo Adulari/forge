@@ -4,6 +4,7 @@ import {
   claudePickerRows,
   continueToast,
   copyableCommand,
+  exportToast,
   linkedClaudeId,
   queueInitialCommand,
   shellQuote,
@@ -79,6 +80,16 @@ describe("handoff helpers", () => {
     expect(continueToast({ mode: "synced", appended: 0 })).toBe("Already up to date");
     expect(continueToast({ mode: "synced", appended: 1 })).toBe("Synced 1 new turn from Claude Code");
     expect(continueToast({ mode: "synced", appended: 4 })).toBe("Synced 4 new turns from Claude Code");
+  });
+
+  it("says plainly when both sides had new turns", () => {
+    expect(continueToast({ mode: "imported", appended: 0, diverged: true })).toBe(
+      "Both sides had new turns: opened a new session from Claude Code's version",
+    );
+    expect(exportToast({ diverged: true })).toBe(
+      "Both sides had new turns: opened a new Claude Code session from Forge's version",
+    );
+    expect(exportToast({})).toBe("Opening Claude Code in the terminal");
   });
 
   it("finds the Claude Code conversation of a Forge session", () => {

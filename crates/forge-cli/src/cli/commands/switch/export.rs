@@ -23,6 +23,8 @@ pub(crate) struct ExportContext<'a> {
     pub(crate) cwd: &'a str,
     pub(crate) version: &'a str,
     pub(crate) git_branch: Option<&'a str>,
+    /// Timestamp of the newest entry already in the file: nothing appended may be older.
+    pub(crate) floor_ms: i64,
 }
 
 #[derive(Debug, Default)]
@@ -369,7 +371,7 @@ pub(crate) fn build_entries(
         ctx,
         out: Exported::default(),
         parent: parent.map(str::to_string),
-        clock_ms: 0,
+        clock_ms: ctx.floor_ms,
     };
     if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
         w.meta(json!({"type": "custom-title", "customTitle": t, "sessionId": ctx.cc_session_id}));

@@ -17,6 +17,7 @@ fn ctx() -> ExportContext<'static> {
         cwd: CWD,
         version: "9.9.9",
         git_branch: Some("main"),
+        floor_ms: 0,
     }
 }
 
@@ -558,51 +559,115 @@ fn a_session_imported_from_claude_code_switches_back_incrementally() {
 }
 
 #[test]
-fn when_both_sides_changed_each_direction_warns_and_keeps_every_turn() {
+fn when_both_sides_changed_forge_turns_go_to_a_new_claude_code_session() {
+    let rig = Rig::new();
+    let first = rig.export();
+    let path = rig.cc_path();
+    cc_turn(&path, "cc-q", "cc-a");
+    let claude_before = std::fs::read(&path).unwrap();
+    add(&rig.store, &rig.forge, Role::User, "forge-q");
+    let report = rig.export();
+    assert!(report.diverged);
+    assert_ne!(report.cc_session_id, first.cc_session_id);
+    let warning = report.warning.as_deref().unwrap();
+    assert!(warning.contains("both sides had new turns"), "{warning}");
+    assert!(warning.contains(&first.cc_session_id), "{warning}");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        claude_before,
+        "the Claude Code session is left exactly as it was"
+    );
+    let fresh = rig.cc_path();
+    assert_ne!(fresh, path);
+    let texts_of = |p: &Path| -> Vec<String> { cc_texts(p).into_iter().map(|(_, t)| t).collect() };
+    assert_eq!(texts_of(&fresh), ["q1", "a1", "forge-q"]);
+    assert_eq!(texts_of(&path), ["q1", "a1", "cc-q", "cc-a"]);
+    assert_resumable(&fresh);
+    let link = rig.store.cc_link_for_forge(&rig.forge).unwrap().unwrap();
+    assert_eq!(link.cc_session_id, report.cc_session_id);
+    assert!(rig.export().warning.is_none(), "the new pair is in sync");
+}
+
+#[test]
+fn when_both_sides_changed_claude_code_turns_open_a_new_forge_session() {
     let rig = Rig::new();
     rig.export();
     let path = rig.cc_path();
     cc_turn(&path, "cc-q", "cc-a");
     add(&rig.store, &rig.forge, Role::User, "forge-q");
-    let report = rig.export();
-    assert!(report
-        .warning
-        .as_deref()
-        .unwrap()
-        .contains("both sides changed"));
-    let cc: Vec<String> = cc_texts(&path).into_iter().map(|(_, t)| t).collect();
-    assert_eq!(cc, ["q1", "a1", "cc-q", "cc-a", "forge-q"]);
-    let all = lines_of(&path);
-    let forge_entry = all
-        .iter()
-        .find(|e| e["message"]["content"] == "forge-q")
-        .unwrap();
-    let cc_leaf = all
-        .iter()
-        .find(|e| e["message"]["content"][0]["text"] == "cc-a")
-        .unwrap();
+    let mirrored = rig.mirror();
+    assert_eq!(mirrored.kind, Mirrored::Diverged);
+    assert_ne!(mirrored.forge_id, rig.forge);
+    let warning = mirrored.warning.as_deref().unwrap();
+    assert!(warning.contains("both sides had new turns"), "{warning}");
+    assert!(warning.contains(&rig.forge), "{warning}");
+    let said =
+        |id: &str| -> Vec<String> { texts(&rig.store, id).into_iter().map(|(_, t)| t).collect() };
     assert_eq!(
-        forge_entry["parentUuid"], cc_leaf["uuid"],
-        "Forge's turn hangs off Claude Code's real leaf"
+        said(&rig.forge),
+        ["q1", "a1", "forge-q"],
+        "Forge's version is untouched"
     );
+    assert_eq!(said(&mirrored.forge_id), ["q1", "a1", "cc-q", "cc-a"]);
+    assert!(rig
+        .store
+        .cc_link_for_forge(&mirrored.forge_id)
+        .unwrap()
+        .is_some());
+    assert!(rig.store.cc_link_for_forge(&rig.forge).unwrap().is_none());
+    assert_eq!(
+        mirror_from_claude(&rig.store, &path, "Default")
+            .unwrap()
+            .kind,
+        Mirrored::Unchanged,
+        "the new pair is in sync"
+    );
+}
 
-    // The same divergence met from the Claude Code side.
+#[test]
+fn exported_turns_never_carry_a_timestamp_older_than_what_the_file_already_holds() {
     let rig = Rig::new();
     rig.export();
-    cc_turn(&rig.cc_path(), "cc-q", "cc-a");
-    add(&rig.store, &rig.forge, Role::User, "forge-q");
-    let mirrored = rig.mirror();
-    assert_eq!(mirrored.kind, Mirrored::Appended(2));
-    assert!(mirrored
-        .warning
-        .as_deref()
+    let path = rig.cc_path();
+    let text = std::fs::read_to_string(&path)
         .unwrap()
-        .contains("both sides changed"));
-    let forge: Vec<String> = texts(&rig.store, &rig.forge)
-        .into_iter()
-        .map(|(_, t)| t)
-        .collect();
-    assert_eq!(forge, ["q1", "a1", "forge-q", "cc-q", "cc-a"]);
+        .replace("\"timestamp\":\"20", "\"timestamp\":\"29");
+    std::fs::write(&path, &text).unwrap();
+    assert!(text.contains("\"timestamp\":\"29"));
+    add(&rig.store, &rig.forge, Role::User, "q2");
+    let report = rig.export();
+    assert!(!report.diverged);
+    assert_resumable(&path);
+}
+
+#[test]
+fn an_unlinked_transcript_is_open_when_a_claude_runs_in_the_directory_it_records() {
+    let work = tempfile::tempdir().unwrap();
+    let cwd = work.path().display().to_string();
+    let projects = tempfile::tempdir().unwrap();
+    let dir = projects.path().join(cc_fs::slug(&cwd));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("abc.jsonl");
+    std::fs::write(
+        &path,
+        format!(
+            "{}\n",
+            json!({"type": "user", "uuid": "u", "entrypoint": "cli", "cwd": cwd,
+                   "message": {"role": "user", "content": "hi"}})
+        ),
+    )
+    .unwrap();
+    assert_eq!(cc_fs::recorded_cwd(&path).as_deref(), Some(cwd.as_str()));
+    let store = Store::open_in_memory().unwrap();
+    let mut claude = std::process::Command::new("bash")
+        .args(["-c", "exec -a claude sleep 30"])
+        .current_dir(work.path())
+        .spawn()
+        .unwrap();
+    let why = claude_open_reason(&store, &path, "abc");
+    let _ = claude.kill();
+    let _ = claude.wait();
+    assert!(why.is_some(), "written just now, claude running in {cwd}");
 }
 
 #[test]

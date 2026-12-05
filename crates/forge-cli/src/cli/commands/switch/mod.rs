@@ -294,12 +294,17 @@ async fn blockers(store: &Store, source: &Source) -> Result<Vec<String>> {
         }
     }
     if let Some((id, path)) = cc {
-        let cwd = path_cwd(store, &path, &id);
-        if let Some(why) = cc_fs::open_reason(&id, &path, &cwd) {
+        if let Some(why) = claude_open_reason(store, &path, &id) {
             out.push(format!("Claude Code session {id} looks open: {why}"));
         }
     }
     Ok(out)
+}
+
+/// Why this Claude Code session looks open right now (see [`cc_fs::open_reason`]), in the working
+/// directory its Forge twin or its own transcript records.
+pub(crate) fn claude_open_reason(store: &Store, path: &Path, cc_id: &str) -> Option<String> {
+    cc_fs::open_reason(cc_id, path, &path_cwd(store, path, cc_id))
 }
 
 fn path_cwd(store: &Store, path: &Path, cc_id: &str) -> String {
@@ -309,6 +314,7 @@ fn path_cwd(store: &Store, path: &Path, cc_id: &str) -> String {
         .flatten()
         .and_then(|l| store.session_meta(&l.forge_session_id).ok().flatten())
         .map(|m| m.cwd)
+        .or_else(|| cc_fs::recorded_cwd(path))
         .or_else(|| path.parent().map(|p| p.display().to_string()))
         .unwrap_or_default()
 }

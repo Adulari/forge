@@ -61,13 +61,71 @@ pub(crate) fn project_dir(projects: &Path, cwd: &str) -> Result<PathBuf> {
     if slug.len() <= SLUG_MAX {
         return Ok(projects.join(slug));
     }
+    // Claude Code appends a hash to long names that this module cannot reproduce, so a directory
+    // is only the one when a transcript in it records exactly this working directory.
     let prefix: String = slug.chars().take(SLUG_MAX).collect();
     for entry in std::fs::read_dir(projects).into_iter().flatten().flatten() {
-        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+        if entry.file_name().to_string_lossy().starts_with(&prefix)
+            && records_cwd(&entry.path(), cwd)
+        {
             return Ok(entry.path());
         }
     }
     bail!("{cwd} is too long for Claude Code's project directory naming; open it once in claude first")
+}
+
+fn records_cwd(dir: &Path, cwd: &str) -> bool {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
+        .take(50)
+        .any(|p| recorded_cwd(&p).as_deref() == Some(cwd))
+}
+
+/// The string value of `"key":"..."` in a line that may be cut off mid-way.
+fn json_string_field(line: &str, key: &str) -> Option<String> {
+    let (_, rest) = line.split_once(&format!("\"{key}\":\""))?;
+    let mut escaped = false;
+    let end = rest.char_indices().find_map(|(i, c)| {
+        let hit = c == '"' && !escaped;
+        escaped = c == '\\' && !escaped;
+        hit.then_some(i)
+    })?;
+    serde_json::from_str(&format!("\"{}\"", &rest[..end])).ok()
+}
+
+/// The working directory a transcript records, read from its first entries.
+pub(crate) fn recorded_cwd(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(file.take(HEAD_BYTES));
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+        if !line.contains("\"isSidechain\":true") {
+            if let Some(cwd) = json_string_field(&line, "cwd").filter(|c| !c.is_empty()) {
+                return Some(cwd);
+            }
+        }
+        line.clear();
+    }
+    None
+}
+
+/// When the newest entry of a transcript was written, in epoch milliseconds.
+pub(crate) fn last_timestamp_ms(path: &Path) -> Option<i64> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES)))
+        .ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    String::from_utf8_lossy(&bytes).lines().rev().find_map(|l| {
+        let v = serde_json::from_str::<serde_json::Value>(l).ok()?;
+        v.get("uuid")?;
+        crate::timefmt::parse_rfc3339_millis(v.get("timestamp")?.as_str()?)
+    })
 }
 
 /// A Claude Code transcript of a person's own session.
@@ -510,5 +568,41 @@ mod tests {
         assert!(!is_claude(&a(&["vim", "claude.md"])));
         assert!(!is_interactive_process(&a(&["claude", "-p", "hi"])));
         assert!(is_interactive_process(&a(&["claude", "--resume", "x"])));
+    }
+}
+
+#[cfg(test)]
+mod long_path_tests {
+    use super::*;
+
+    #[test]
+    fn a_long_project_directory_is_only_the_one_that_records_this_exact_cwd() {
+        let long = |tail: &str| format!("/{}/{tail}", "d".repeat(210));
+        let (mine, sibling) = (long("mine"), long("mate"));
+        let projects = tempfile::tempdir().unwrap();
+        let make = |dir: &str, cwd: &str| {
+            let d = projects.path().join(dir);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(
+                d.join("s.jsonl"),
+                format!("{{\"type\":\"user\",\"uuid\":\"u\",\"cwd\":\"{cwd}\"}}\n"),
+            )
+            .unwrap();
+        };
+        let prefix: String = slug(&mine).chars().take(SLUG_MAX).collect();
+        make(&format!("{prefix}-aaaa"), &sibling);
+        assert!(
+            project_dir(projects.path(), &mine).is_err(),
+            "a sibling that shares the first 200 characters is not this directory"
+        );
+        make(&format!("{prefix}-bbbb"), &mine);
+        assert_eq!(
+            project_dir(projects.path(), &mine).unwrap(),
+            projects.path().join(format!("{prefix}-bbbb"))
+        );
+        assert_eq!(
+            project_dir(projects.path(), &sibling).unwrap(),
+            projects.path().join(format!("{prefix}-aaaa"))
+        );
     }
 }

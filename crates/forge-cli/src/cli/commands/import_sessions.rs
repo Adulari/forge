@@ -92,8 +92,23 @@ fn first_text(content: &Value) -> Option<String> {
             .join(" "),
         _ => return None,
     };
-    let t = text.trim();
+    let t = strip_leading_tags(&text);
     (!t.is_empty() && !t.starts_with('<')).then(|| t.to_string())
+}
+
+/// `text` without the `<tag>...</tag>` blocks it opens with (IDE context, slash-command echoes):
+/// what is left is what the person typed.
+fn strip_leading_tags(text: &str) -> &str {
+    let mut t = text.trim();
+    while let Some(rest) = t.strip_prefix('<') {
+        let Some(name_end) = rest.find(['>', ' ']) else {
+            break;
+        };
+        let close = format!("</{}>", &rest[..name_end]);
+        let Some(at) = rest.find(&close) else { break };
+        t = rest[at + close.len()..].trim_start();
+    }
+    t
 }
 
 /// `(cwd, title, first prompt)` from the start of a Claude Code transcript.
@@ -162,6 +177,18 @@ fn scan_claude(projects: &Path, out: &mut Vec<Candidate>) {
     }
 }
 
+/// The name of a session with no title and no readable first prompt in its head.
+fn untitled(meta: &std::fs::Metadata) -> String {
+    let when = meta
+        .modified()
+        .ok()
+        .and_then(|t| crate::timefmt::utc(secs(t), "%Y-%m-%d %H:%M UTC"));
+    match when {
+        Some(w) => format!("(untitled) {w}"),
+        None => "(untitled)".to_string(),
+    }
+}
+
 /// What a Claude Code transcript contributes to a scan (its cwd and title, or nothing when it is
 /// not an interactive session with a title), remembered per path while its size and mtime stay
 /// the same. A scan otherwise reads the head of every transcript, twice — about a gigabyte on a
@@ -181,7 +208,11 @@ fn claude_head_cached(path: &Path, meta: &std::fs::Metadata) -> Option<(Option<S
     let head = super::switch::cc_fs::is_interactive(path)
         .then(|| {
             let (cwd, title, prompt) = claude_head(path);
-            let title = title.or(prompt).as_deref().and_then(clean_title)?;
+            let title = title
+                .or(prompt)
+                .as_deref()
+                .and_then(clean_title)
+                .unwrap_or_else(|| untitled(meta));
             Some((cwd, title))
         })
         .flatten();

@@ -16,6 +16,7 @@ import {
   type ClaudeContinueReply,
   type ClaudeExportReply,
   continueToast,
+  exportToast,
   copyableCommand,
   queueInitialCommand,
   takeInitialCommand,
@@ -70,7 +71,7 @@ export function useContinueInClaudeCode(): (sessionId: string) => void {
             requestIdeClaudeTerminal(sessionId) ||
             requestOpenActionOutput({ sessionId, terminalId: CLAUDE_TERMINAL_ID, title: CLAUDE_TERMINAL_TITLE });
           if (opened) {
-            toast.show("Opening Claude Code in the terminal", {
+            toast.show(exportToast(reply), {
               tone: "success",
               action: { label: "Copy command", onPress: copy },
             });

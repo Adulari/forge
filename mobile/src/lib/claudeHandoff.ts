@@ -18,6 +18,8 @@ export interface ClaudeExportReply {
   /** What resumes the conversation in Claude Code, e.g. `claude --resume <id>`. */
   command: string;
   warning?: string;
+  /** Both sides had new turns: `cc_session_id` is a new Claude Code session; the old one is untouched. */
+  diverged?: boolean;
 }
 
 export interface ClaudeContinueReply {
@@ -26,6 +28,8 @@ export interface ClaudeContinueReply {
   mode: "imported" | "synced";
   appended: number;
   warning?: string;
+  /** Both sides had new turns: `session_id` is a new Forge session; the old one is untouched. */
+  diverged?: boolean;
 }
 
 /** The daemon terminal Claude Code runs in, so it never types into a shell already busy elsewhere. */
@@ -105,10 +109,18 @@ export function claudePickerRows(items: readonly ImportCandidate[], query: strin
     .sort((a, b) => b.modified - a.modified || a.id.localeCompare(b.id));
 }
 
-export function continueToast(reply: Pick<ClaudeContinueReply, "mode" | "appended">): string {
+export function continueToast(reply: Pick<ClaudeContinueReply, "mode" | "appended" | "diverged">): string {
+  if (reply.diverged) return "Both sides had new turns: opened a new session from Claude Code's version";
   if (reply.mode === "imported") return "Imported from Claude Code";
   if (reply.appended === 0) return "Already up to date";
   return `Synced ${reply.appended} new ${reply.appended === 1 ? "turn" : "turns"} from Claude Code`;
+}
+
+/** What the toast says after handing a session to Claude Code. */
+export function exportToast(reply: Pick<ClaudeExportReply, "diverged">): string {
+  return reply.diverged
+    ? "Both sides had new turns: opened a new Claude Code session from Forge's version"
+    : "Opening Claude Code in the terminal";
 }
 
 /** The scan row for a Claude Code conversation, by its Forge session. */

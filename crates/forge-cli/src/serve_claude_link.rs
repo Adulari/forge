@@ -56,6 +56,9 @@ struct ExportBody {
     command: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     warning: Option<String>,
+    /// Both sides had new turns: `cc_session_id` is a new Claude Code session holding Forge's
+    /// version, and the earlier one keeps its own.
+    diverged: bool,
 }
 
 #[derive(Serialize)]
@@ -66,6 +69,9 @@ struct ContinueBody {
     appended: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     warning: Option<String>,
+    /// Both sides had new turns: `session_id` is a new Forge session holding Claude Code's
+    /// version, and the earlier one keeps its own.
+    diverged: bool,
 }
 
 fn internal(e: impl std::fmt::Display) -> Response {
@@ -162,6 +168,7 @@ async fn export(State(state): State<Arc<DaemonState>>, AxumPath(id): AxumPath<St
                 cwd: meta.cwd,
                 command: launch.display(),
                 warning: report.warning,
+                diverged: report.diverged,
             })
         })
         .await;
@@ -207,6 +214,17 @@ async fn continue_session(
                 .cc_link_for_cc(&cc_id)
                 .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.into()))?
                 .filter(|l| store.session_exists(&l.forge_session_id).unwrap_or(false));
+            let transcript = link
+                .as_ref()
+                .map(|l| PathBuf::from(&l.cc_path))
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| found.path.clone());
+            if let Some(why) = switch::claude_open_reason(&store, &transcript, &cc_id) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!("Claude Code looks open on this session: {why}"),
+                ));
+            }
             let Some(link) = link else {
                 let pick = Selection {
                     agent: Agent::Claude,
@@ -241,6 +259,7 @@ async fn continue_session(
                     mode: "imported",
                     appended: outcome.messages,
                     warning: None,
+                    diverged: false,
                 });
             };
             let own = PathBuf::from(&link.cc_path);
@@ -252,7 +271,7 @@ async fn continue_session(
             let report = sync::mirror_from_claude(&store, &path, &mode)
                 .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))?;
             let (mode, appended) = match report.kind {
-                Mirrored::Imported | Mirrored::Reimported => ("imported", 0),
+                Mirrored::Imported | Mirrored::Reimported | Mirrored::Diverged => ("imported", 0),
                 Mirrored::Appended(n) => ("synced", n),
                 Mirrored::Unchanged => ("synced", 0),
             };
@@ -261,6 +280,7 @@ async fn continue_session(
                 mode,
                 appended,
                 warning: report.warning,
+                diverged: report.kind == Mirrored::Diverged,
             })
         })
         .await;

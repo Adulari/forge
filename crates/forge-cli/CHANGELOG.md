@@ -10,9 +10,12 @@ All notable changes to Forge are documented here. The format follows
 - SubQ Snap (`subq-snap-1.3`, alias `subq-snap-latest`) now has its documented 384,000-token context window and its price ($0.04 per million input tokens, output free) built in.
 
 ### Changed
+- When both Forge and Claude Code have turns the other has not seen, `forge switch`, `/claude`, `/continue-claude` and the daemon routes no longer hop in place and leave each side without the other's turns. Going to Forge imports Claude Code's version as a new linked Forge session; going to Claude Code writes Forge's version to a new Claude Code session; the old one is untouched on each side. The daemon routes return `diverged: true` and the desktop and phone toasts say so.
 - Recovery-phrase encoding uses bip39 3.0.0; the 24-word phrases for existing recovery keys are unchanged (checked against the BIP39 reference vectors).
 
 ### Fixed
+- The daemon's continue-from-Claude-Code route and `/continue-claude` now refuse while Claude Code looks open on that session (409), as `forge switch` already did, and the check for a Claude Code session Forge has not linked uses the working directory its transcript records instead of the project folder name.
+- Turns Forge appends to a Claude Code transcript are never stamped earlier than the transcript's newest entry; a Claude Code session whose first prompt is an IDE or slash-command echo is listed in the picker instead of hidden; a project path over 200 characters only matches the directory whose transcripts record exactly that path.
 - A session Forge exported to Claude Code that used a Forge-only tool (such as `spawn_agents`) was taken for one of Forge's own headless bridge runs, so `forge switch` with no argument, the continue-from-Claude-Code routes and the `/continue-claude` picker could no longer find it to carry the conversation back. Only the bridge's own `mcp__forge__shell`, `read_file`, `write_file`, `edit_file`, `glob`, `search`, `web_fetch` and `web_search` calls now mark a transcript as headless, and a first prompt longer than 256 KB no longer hides a session from the picker.
 - Importing or syncing a Claude Code transcript whose messages were chained through older `progress` entries no longer stops at the first of them: the earlier conversation is kept instead of being cut off or re-imported as a rewind.
 - `/continue-claude` in the terminal chat now shows the "both sides changed" and "Claude Code rewound" warnings that `forge switch` prints.
