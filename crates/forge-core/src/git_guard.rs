@@ -49,6 +49,21 @@ pub fn read_command(dir: &std::path::Path, args: &[&str]) -> Command {
     command
 }
 
+/// Trimmed stdout of `git -C dir args`, or git's trimmed stderr when it fails.
+pub fn stdout(dir: &std::path::Path, args: &[&str], hooks: bool) -> Result<String, String> {
+    let out = Command::new("git")
+        .args(config_args(hooks))
+        .arg("-C")
+        .arg(dir)
+        .args(with_diff_flags(args))
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
 /// Credential helpers the user configured globally or system-wide. The repository's own
 /// `credential.helper` is an arbitrary command, so network commands reset the list and re-add
 /// only these.
