@@ -21,7 +21,7 @@ import {
 } from "./hostStatus";
 import { reportInputError } from "./scopeDenied";
 import { TWebSocket } from "./transport";
-import { backoffDelay, shouldRediscover } from "./wsBackoff";
+import { backoffDelay, shouldRediscover, stateOnBackground } from "./wsBackoff";
 import { decideSnapshotRevision } from "./sessionReconciler";
 import { isValidSnapshotFrame as isValidSnapshotIdentity } from "./remoteProtocol";
 export { PROTOCOL_VERSION } from "./remoteProtocol";
@@ -736,7 +736,7 @@ export function useSessionSocket(
     const goBackground = () => {
       shouldRunRef.current = false;
       teardown();
-      setConnectionState("paused");
+      setConnectionState((current) => stateOnBackground<ConnectionState>(current, "closed", "paused"));
     };
     const goForeground = () => {
       shouldRunRef.current = true;

@@ -7,6 +7,7 @@ import { useAppVersion } from "../lib/appVersion";
 import { daemonFailingMessage, detectDaemonFailing, type DaemonFailing } from "../lib/desktopServe";
 import { assessCompatibility, mismatchMessage } from "../lib/diagnostics";
 import { useDiagnostics } from "../lib/queries";
+import { createSerialPoll } from "../lib/serialPoll";
 import { PROTOCOL_VERSION } from "../lib/remoteProtocol";
 import { HostPressureBanner } from "./HostPressureBanner";
 import { UpdateBannerHost } from "./UpdateBannerHost";
@@ -26,15 +27,11 @@ const DAEMON_FAILING_POLL_MS = 15_000;
 function useDaemonFailing(): DaemonFailing | null {
   const [failing, setFailing] = useState<DaemonFailing | null>(null);
   useEffect(() => {
-    let active = true;
-    const poll = () =>
-      void detectDaemonFailing().then((next) => {
-        if (active) setFailing(next);
-      });
-    poll();
-    const timer = setInterval(poll, DAEMON_FAILING_POLL_MS);
+    const polling = createSerialPoll(detectDaemonFailing, setFailing);
+    polling.tick();
+    const timer = setInterval(polling.tick, DAEMON_FAILING_POLL_MS);
     return () => {
-      active = false;
+      polling.stop();
       clearInterval(timer);
     };
   }, []);
