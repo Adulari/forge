@@ -684,6 +684,7 @@ pub(crate) async fn picker_accept(
             }
         }
         forge_tui::PickerKind::ControlTools => super::control_menu::accept(app, row),
+        forge_tui::PickerKind::Access => super::access_menu::accept(app, row),
         forge_tui::PickerKind::Turns => super::turns_menu::accept(app, row),
         forge_tui::PickerKind::Contract => super::contract_menu::accept(app, row),
         // Assay's choice is handled in the render loop (it spawns a background task), never here.

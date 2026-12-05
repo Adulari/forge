@@ -288,24 +288,23 @@ the deprecated `"v1Compatible"` layout, alongside the existing desktop version g
 confirmed only by a real `app-desktop.yml` run producing `.sig` files; that run is a re-dispatch
 against the existing `v2.13.0` tag, which is not moved.
 
-## No way to remove / disable a provider key or model
+## No way to remove / disable a provider key or model (fixed)
 
-**Symptom:** Once a provider key is set (env or keyring) there is no command to remove
-it or to disable a specific provider/model. Workaround used in practice: set the key
-to a junk value so auth fails and the mesh benches/avoids it.
+**Was:** there was no command to remove one of several stored keys, no way to switch a provider off
+without deleting its key from the terminal, and the TUI had no menu for any of it.
 
-**Shipped:**
-- `forge auth --remove <provider>` deletes the keyring entry (idempotent — reports if nothing
-  was stored).
-- `[mesh] disabled = ["openai", "gemini::antigravity-preview-05-2026"]` excludes a provider
-  or exact model id from discovery and routing.
-- `forge models --disable <model-or-provider>` / `--enable` edits that list without hand-editing
-  config. It takes the same two forms the config key does — a full model id or a bare provider —
-  and leaves the credential alone, which is the remedy when a stale key is causing failover noise
-  but you do not want to delete it.
-- `forge models --clear` wipes stale model benches.
+**Already shipped before the fix:** `forge auth --remove <provider>` (all stored keys),
+`[mesh] disabled` (provider or exact model id, honoured by discovery, ranking, failover, side calls
+and subagents), `forge models --disable/--enable`, `forge models --clear`, and the daemon's provider
+enable switch and key removal on the desktop and phone Providers page.
 
-**Status:** shipped + tested.
+**Fixed (PR #PRNUM):** `forge auth <provider> --remove --key <suffix>` deletes one stored key chosen
+by its masked suffix (`forge_config::remove_api_key_by_suffix`); `forge auth <provider>
+--disable/--enable` and `forge models --disabled` cover provider switching and listing; the `/access`
+TUI menu does all of it interactively; pinning a disabled model is refused up front, and the
+request-time error names the exact `--enable` command. Docs: docs/features/provider-integrations.md.
+
+**Status:** shipped + tested. Per-key removal on the desktop and phone Providers page is a follow-up.
 
 ## Shell tool: Windows execution (fixed) — denylist OS-awareness (fixed)
 

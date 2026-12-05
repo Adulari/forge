@@ -242,7 +242,23 @@ pub(crate) async fn models(
     clear: bool,
     disable: Option<String>,
     enable: Option<String>,
+    list_disabled: bool,
 ) -> Result<()> {
+    if list_disabled {
+        let disabled = forge_config::load()?.mesh.disabled;
+        if disabled.is_empty() {
+            println!("nothing is disabled");
+        }
+        for entry in &disabled {
+            let kind = if entry.contains("::") {
+                "model"
+            } else {
+                "provider"
+            };
+            println!("{entry}  ({kind})");
+        }
+        return Ok(());
+    }
     if let Some(entry) = disable.as_deref().or(enable.as_deref()) {
         // Both at once is a contradiction rather than a precedence question, so refuse instead of
         // silently honouring one.

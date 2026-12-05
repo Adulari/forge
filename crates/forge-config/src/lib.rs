@@ -13,6 +13,10 @@ use forge_types::{
 use serde::{Deserialize, Serialize};
 
 mod adaptive_effort;
+mod disable_hint;
+pub use disable_hint::{disabled_refusal, unsendable_reason};
+mod key_removal;
+pub use key_removal::{remove_api_key_by_suffix, KeyRemoval};
 pub mod advisor;
 pub mod ci_parity;
 pub mod expert;

@@ -41,7 +41,23 @@ pub(crate) fn clear_auth_exclusion_in(store: &Store, provider: &str) {
     }
 }
 
-pub(crate) fn auth(provider: &str, remove: bool, list: bool, replace: bool) -> Result<()> {
+/// `Some(true)` for `--disable`, `Some(false)` for `--enable`.
+pub(crate) fn toggle_provider(disable: bool, enable: bool) -> Option<bool> {
+    match (disable, enable) {
+        (true, _) => Some(true),
+        (_, true) => Some(false),
+        _ => None,
+    }
+}
+
+pub(crate) fn auth(
+    provider: &str,
+    remove: bool,
+    key_suffix: Option<&str>,
+    list: bool,
+    replace: bool,
+    disable: Option<bool>,
+) -> Result<()> {
     let known_provider = forge_config::known_key_providers().any(|p| p == provider);
     let known_search = forge_config::known_search_providers().any(|p| p == provider);
     // `artificialanalysis` is the benchmark Data API key (ADR-0011), not a model/search provider,
@@ -77,6 +93,49 @@ pub(crate) fn auth(provider: &str, remove: bool, list: bool, replace: bool) -> R
                 fps.join(", ")
             );
         }
+        return Ok(());
+    }
+    if let Some(disabled) = disable {
+        if !known_provider {
+            anyhow::bail!(
+                "'{provider}' is not a model provider, so the mesh has nothing to disable"
+            );
+        }
+        let changed =
+            forge_config::set_model_disabled(forge_config::ConfigScope::User, provider, disabled)
+                .context("updating mesh.disabled")?;
+        let state = if disabled { "disabled" } else { "enabled" };
+        if !changed {
+            println!("{provider} was already {state}; nothing to change");
+        } else if disabled {
+            println!(
+                "{provider} disabled — the mesh stops routing to it; its keys are untouched. \
+                 Re-enable with `forge auth {provider} --enable`"
+            );
+        } else {
+            println!("{provider} enabled — the mesh can route to it again");
+        }
+        return Ok(());
+    }
+    if let (true, Some(suffix)) = (remove, key_suffix) {
+        use forge_config::KeyRemoval;
+        match forge_config::remove_api_key_by_suffix(provider, suffix)
+            .with_context(|| format!("removing a {provider} key"))?
+        {
+            KeyRemoval::Removed { remaining } => {
+                println!(
+                    "removed the {provider} key ending {suffix}; {remaining} stored key(s) remain"
+                )
+            }
+            KeyRemoval::NotFound => anyhow::bail!(
+                "no stored {provider} key ends with {suffix} — see `forge auth {provider} --list` \
+                 (keys from environment variables can't be removed here)"
+            ),
+            KeyRemoval::Ambiguous { matches } => anyhow::bail!(
+                "{matches} stored {provider} keys end with {suffix} — give a longer suffix"
+            ),
+        }
+        clear_auth_exclusion(provider);
         return Ok(());
     }
     if remove {

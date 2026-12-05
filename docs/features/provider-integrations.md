@@ -58,6 +58,29 @@ both are high-leverage for routing.
 anything. Simpler alternative considered (rely on genai's name-inference alone): rejected,
 it's fragile (ambiguous model names) and can't express OpenRouter's custom base URL.
 
+## Removing and switching off keys, providers and models
+
+Everything here edits stored credentials or `[mesh] disabled` in your user config; keys are only
+ever shown as a masked `...abcd` suffix.
+
+| Goal | Command | TUI |
+|---|---|---|
+| See stored keys | `forge auth <provider> --list` | `/access` |
+| Remove one key of several | `forge auth <provider> --remove --key <suffix>` (at least 4 characters; an ambiguous suffix removes nothing) | `/access`, Delete on the key row |
+| Remove every stored key | `forge auth <provider> --remove` | `/config` |
+| Switch a provider off, keep its keys | `forge auth <provider> --disable` (undo `--enable`) | `/access`, Enter on the provider |
+| Switch one model off | `forge models --disable <provider::model>` (undo `--enable`) | `/access`, Enter on a disabled model re-enables it |
+| List what is switched off | `forge models --disabled` | `/access` |
+
+A disabled model or provider never enters the catalog, so the mesh does not rank, route, fail over
+to or use it for side calls and subagents. Pinning one (`/model`, the picker, a remote client) is
+refused with the exact command that re-enables it; a pin that arrives some other way fails the turn
+with the same sentence. Keys that come from environment variables cannot be removed by Forge: unset
+the variable, or use `--disable`. Running sessions keep the provider router they started with; new
+sessions and the next catalog refresh (Ctrl+R in the TUI) see the change. The daemon exposes the
+provider-wide actions to the desktop and phone Providers page; those routes are Direct-only and are
+not part of the Anywhere bridge allowlist.
+
 ## A2. Scope — user stories (MoSCoW)
 
 **Must have**

@@ -845,6 +845,7 @@ and keep going."
             app.note("/run needs the interactive TUI; define actions under [[actions]] in .forge/config.toml");
         }
         CommandAction::Control => super::control_menu::open(app, None),
+        CommandAction::Access => super::access_menu::open(app, None),
         CommandAction::Turns => {
             match super::slash_commands::session_store(session, &app.session_id) {
                 Some((store, id)) => super::turns_menu::open(app, &store, &id),

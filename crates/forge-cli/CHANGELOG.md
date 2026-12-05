@@ -6,6 +6,14 @@ All notable changes to Forge are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Remove one stored key of a provider that has several, and switch providers and models off without deleting anything. `forge auth <provider> --remove --key <suffix>` deletes only the key ending in that masked suffix (as printed by `--list`); `forge auth <provider> --disable` and `--enable` switch a provider off and on in `[mesh] disabled` and keep its keys; `forge models --disabled` lists what is switched off. `/access` in the TUI does the same interactively (Enter switches a provider or model, Delete removes a key).
+
+### Changed
+
+- Pinning a model or provider that is disabled is now refused straight away, and the message names the command that re-enables it, instead of failing the turn with "disabled or has no API key".
+
 ## [2.31.0] - 2026-12-02
 
 ### Added

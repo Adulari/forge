@@ -410,6 +410,7 @@ pub(crate) async fn dispatch(command: Command) -> Result<()> {
             clear,
             disable,
             enable,
+            disabled,
             report,
             repo,
             days,
@@ -418,7 +419,7 @@ pub(crate) async fn dispatch(command: Command) -> Result<()> {
             if report {
                 crate::cli::commands::models::model_report_cmd(repo, days, json)
             } else {
-                models(probe, all, clear, disable, enable).await
+                models(probe, all, clear, disable, enable, disabled).await
             }
         }
         Command::Mesh {
@@ -461,6 +462,9 @@ pub(crate) async fn dispatch(command: Command) -> Result<()> {
         Command::Auth {
             provider,
             remove,
+            key,
+            disable,
+            enable,
             list,
             replace,
             account,
@@ -478,7 +482,14 @@ pub(crate) async fn dispatch(command: Command) -> Result<()> {
                      `forge auth codex-oauth` (multi-account OAuth) — '{provider}' is a plain API-key provider"
                 )
             } else {
-                auth(&provider, remove, list, replace)
+                auth(
+                    &provider,
+                    remove,
+                    key.as_deref(),
+                    list,
+                    replace,
+                    crate::cli::commands::local::toggle_provider(disable, enable),
+                )
             }
         }
         Command::Provider { cmd } => provider_cmd(cmd),

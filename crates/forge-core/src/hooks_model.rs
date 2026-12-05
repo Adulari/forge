@@ -26,6 +26,15 @@ impl Session {
         to: Option<String>,
         source: &str,
     ) -> Result<(), String> {
+        if let Some(refusal) = to.as_deref().and_then(|set| {
+            forge_mesh::parse_pin_set(set)
+                .iter()
+                .find_map(|model| forge_config::disabled_refusal(model, &self.config.mesh.disabled))
+        }) {
+            self.presenter
+                .emit(PresenterEvent::Warning(format!("⎇ {refusal}")));
+            return Err(refusal);
+        }
         let from = self
             .restored_turn_state()
             .model
