@@ -116,10 +116,6 @@ pub(crate) fn import_cmd(source: ImportSource) -> Result<()> {
         println!("nothing to import: {} does not exist", home.display());
         return Ok(());
     }
-    if dry_run {
-        return claude_migration(&home, project, import_hooks, force, true);
-    }
-
     let (cmd_dst, skill_dst, agent_dst) = if project {
         (
             std::path::PathBuf::from("./.forge/commands"),
@@ -151,6 +147,15 @@ pub(crate) fn import_cmd(source: ImportSource) -> Result<()> {
             .unwrap_or_default(),
     };
     let cat = forge_skills::Catalog::load(&sources);
+    if dry_run {
+        println!("Claude Code import plan (nothing is written):");
+        let agent_src = agents_sub.map(|a| home.join(a));
+        for line in assets_plan::plan(&cat, agent_src.as_deref(), &cmd_dst, &skill_dst, &agent_dst)
+        {
+            println!("{line}");
+        }
+        return claude_migration(&home, project, import_hooks, force, true);
+    }
     let mut counts = copy_catalog_assets(&cat, &cmd_dst, &skill_dst)?;
 
     // Agents: CC and Forge use the same .md front-matter format — direct file copy.
@@ -208,6 +213,7 @@ pub(crate) fn import_cmd(source: ImportSource) -> Result<()> {
     Ok(())
 }
 
+mod assets_plan;
 pub(crate) mod cc_migrate;
 mod claude;
 mod claude_statusline;
@@ -235,7 +241,6 @@ fn claude_migration(
     };
     let plan = cc_migrate::build_plan(&ctx);
     if dry_run {
-        println!("Claude Code import plan (nothing is written):");
         println!("{}", cc_migrate::render(&plan, None, !hooks));
         print_installed_plugins(home);
         return Ok(());
