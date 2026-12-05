@@ -47,6 +47,7 @@ import {
   updateModel,
   type UpdateModelRequest,
   storeProviderKey,
+  removeProviderKey,
   removeProviderKeys,
   setProviderEnabled,
   switchOAuthAccount,
@@ -772,6 +773,16 @@ export function useRemoveProviderKeys() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (provider: string) => removeProviderKeys(baseUrl as string, provider),
+    onSuccess: (data) => seedProviders(queryClient, baseUrl, data),
+  });
+}
+
+export function useRemoveProviderKey() {
+  const { baseUrl } = useAuth();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: { provider: string; suffix: string }) =>
+      removeProviderKey(baseUrl as string, body.provider, body.suffix),
     onSuccess: (data) => seedProviders(queryClient, baseUrl, data),
   });
 }

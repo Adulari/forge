@@ -304,7 +304,9 @@ by its masked suffix (`forge_config::remove_api_key_by_suffix`); `forge auth <pr
 TUI menu does all of it interactively; pinning a disabled model is refused up front, and the
 request-time error names the exact `--enable` command. Docs: docs/features/provider-integrations.md.
 
-**Status:** shipped + tested. Per-key removal on the desktop and phone Providers page is a follow-up.
+**Also fixed (follow-up PR):** the desktop and phone Providers page removes one stored key through `DELETE /api/providers/{provider}/keys/{suffix}` (Direct-only, not in the Anywhere bridge allowlist).
+
+**Status:** shipped + tested.
 
 ## Shell tool: Windows execution (fixed) — denylist OS-awareness (fixed)
 

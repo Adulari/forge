@@ -8,6 +8,10 @@ All notable changes to Forge are documented here. The format follows
 
 ### Added
 
+- The Providers page on desktop and phone can remove a single stored key when a provider has several. Each key shows its own "Remove ...abcd" action beside "Remove stored keys"; the host deletes only the key ending in that masked suffix and refuses an ambiguous one. The route (`DELETE /api/providers/{provider}/keys/{suffix}`) is Direct-only like the rest of provider management and never returns key material.
+
+### Added
+
 - Remove one stored key of a provider that has several, and switch providers and models off without deleting anything. `forge auth <provider> --remove --key <suffix>` deletes only the key ending in that masked suffix (as printed by `--list`); `forge auth <provider> --disable` and `--enable` switch a provider off and on in `[mesh] disabled` and keep its keys; `forge models --disabled` lists what is switched off. `/access` in the TUI does the same interactively (Enter switches a provider or model, Delete removes a key).
 
 ### Changed

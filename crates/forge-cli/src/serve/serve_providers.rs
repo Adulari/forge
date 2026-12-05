@@ -17,6 +17,9 @@ use super::{err_response, json_response, DaemonState};
 mod validation;
 use validation::*;
 
+mod single_key;
+pub(super) use single_key::key_routes;
+
 mod rows;
 use rows::{api_key_row, azure_row, oauth_row};
 
@@ -806,6 +809,49 @@ mod tests {
         let text = String::from_utf8(body.to_vec()).unwrap();
         assert!(!text.contains(key));
         assert!(text.contains("…BED1"));
+
+        for extra in [
+            "second-secret-NEVER-ECHO-BED2",
+            "third-secret-NEVER-ECHO-BED3",
+        ] {
+            let request = axum::http::Request::post("/tok/api/providers/bedrock/keys")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({ "key": extra, "mode": "append" }).to_string(),
+                ))
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+        }
+        let single = |suffix: &str| {
+            axum::http::Request::delete(format!("/tok/api/providers/bedrock/keys/{suffix}"))
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        let response = router
+            .clone()
+            .oneshot(single("%E2%80%A6BED2"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(!text.contains("second-secret"));
+        assert!(
+            !text.contains("…BED2"),
+            "the removed key is gone from the page"
+        );
+        assert!(text.contains("…BED1") && text.contains("…BED3"));
+        let response = router
+            .clone()
+            .oneshot(single("%E2%80%A6BED2"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        let response = router.clone().oneshot(single("BE")).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
 
         let request = axum::http::Request::delete("/tok/api/providers/bedrock/keys")
             .body(axum::body::Body::empty())

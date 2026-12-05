@@ -78,7 +78,7 @@ refused with the exact command that re-enables it; a pin that arrives some other
 with the same sentence. Keys that come from environment variables cannot be removed by Forge: unset
 the variable, or use `--disable`. Running sessions keep the provider router they started with; new
 sessions and the next catalog refresh (Ctrl+R in the TUI) see the change. The daemon exposes the
-provider-wide actions to the desktop and phone Providers page; those routes are Direct-only and are
+provider-wide actions and single-key removal to the desktop and phone Providers page; those routes are Direct-only and are
 not part of the Anywhere bridge allowlist.
 
 ## A2. Scope — user stories (MoSCoW)
