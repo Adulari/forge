@@ -62,6 +62,7 @@ All notable changes to Forge are documented here. The format follows
 - A session the host closed stays "closed" when the app goes to the background and returns, instead of showing "paused".
 - The desktop failing-daemon check no longer overlaps itself on a slow answer, and a late answer after the notice unmounts is ignored.
 - A slow history refresh that lands after a newer one no longer removes the newest rows from the transcript until the next refresh.
+- `forge serve` no longer leaves the whole session store in the page cache after its start-up integrity check: on a 1.5 GB store the service's cgroup memory peak at start dropped from 1570 MB to 116 MB while the daemon's own resident memory was unchanged (the "2.2 GB memory peak" systemd reported was file cache, not heap).
 
 ### Security
 - The promo video project (`scripts/promo`) now resolves `ws` to 8.23.0 through an npm override, closing the unbounded-pong memory-exhaustion advisory (Dependabot alert 108). Remotion pins 8.21.0 exactly and has no newer release; Forge never ships this tooling.

@@ -40,6 +40,7 @@ mod migrations;
 mod model_health_store;
 mod model_report_store;
 mod notification_store;
+pub mod page_cache;
 mod path_evidence_store;
 mod permission_decision_store;
 mod project_notes_store;

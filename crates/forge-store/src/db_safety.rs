@@ -236,11 +236,13 @@ pub fn list_backups(db: &Path) -> Vec<BackupInfo> {
 /// Run SQLite's `quick_check` on `db`. Lock contention and unreadable files report
 /// [`Integrity::Unknown`], never damage, so a busy store is not mistaken for a corrupt one.
 pub fn quick_check(db: &Path) -> Integrity {
+    let _trim = crate::page_cache::trim_while_scanning(db);
     check_connection(open_read_only(db))
 }
 
 /// [`quick_check`] for a file that is not in use (a backup), which it leaves untouched.
 fn quick_check_idle(file: &Path) -> Integrity {
+    let _trim = crate::page_cache::trim_while_scanning(file);
     check_connection(open_immutable(file))
 }
 
