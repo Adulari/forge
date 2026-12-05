@@ -334,8 +334,8 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "loop",
-        desc: "re-run a task each turn until done, optionally gated on checks and a budget",
-        usage: "/loop <task> [--gate \"<cmd>\"]... [--max-tokens N] [--max-minutes N]",
+        desc: "re-run a task until done, or `/loop 5m <prompt>` to repeat it on a timer",
+        usage: "/loop <interval> <prompt> | /loop <task> [--gate \"<cmd>\"]... [--max-tokens N] [--max-minutes N]",
     },
     Command {
         name: "effort",

@@ -2028,6 +2028,7 @@ dependencies = [
  "clap",
  "crossterm",
  "ed25519-dalek 3.0.0",
+ "figment",
  "flate2",
  "forge-agent-anywhere-protocol",
  "forge-agent-browser",
@@ -2379,6 +2380,7 @@ version = "2.31.0"
 dependencies = [
  "forge-agent-types",
  "jiff 0.2.46",
+ "libc",
  "r2d2",
  "rusqlite",
  "serde",

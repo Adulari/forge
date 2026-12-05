@@ -18,7 +18,7 @@ import { Skeleton } from "../ds/Skeleton";
 import { useToast } from "../ds/ToastHost";
 import { languageForPath } from "../git/diffHighlight";
 import { highlightLanguage } from "../workspace/fileKind";
-import { EDITOR_LINE_HEIGHT as LH, classifySaveError, externalChange, indentSelection, lineOfOffset, lineWindow, scrollTopFor } from "./editorModel";
+import { EDITOR_LINE_HEIGHT as LH, classifySaveError, externalChange, fromEditorText, indentSelection, lineOfOffset, lineWindow, scrollTopFor, toEditorText, type LineEnding } from "./editorModel";
 import { consumeEditorFocus, setFileDirty, useEditorFocusRequest, useReveal } from "./ideSignals";
 import { IdeTextButton } from "./ideUi";
 import { useLatest } from "./useLatest";
@@ -95,8 +95,10 @@ function Editor({
   const keyword = scheme === "dark" ? tokens.ember.ember300 : tokens.ember.ember600;
   const readOnly = !!loaded.read_only;
 
-  const [draft, setDraft] = useState(loaded.content);
-  const [base, setBase] = useState(loaded.content);
+  const [initial] = useState(() => toEditorText(loaded.content));
+  const [draft, setDraft] = useState(initial.text);
+  const [base, setBase] = useState(initial.text);
+  const eolRef = useRef<LineEnding>(initial.eol);
   const hashRef = useRef(loaded.hash);
   const [conflict, setConflict] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -118,9 +120,11 @@ function Editor({
   useEffect(() => () => setFileDirty(sessionId, path, false), [sessionId, path]);
 
   const adopt = useCallback((next: { content: string; hash: string }) => {
-    setBase(next.content);
+    const { text, eol } = toEditorText(next.content);
+    eolRef.current = eol;
+    setBase(text);
     hashRef.current = next.hash;
-    setDraft(next.content);
+    setDraft(text);
     setConflict(false);
   }, []);
 
@@ -169,7 +173,7 @@ function Editor({
           const fresh = await refetch();
           if (fresh.data) hash = fresh.data.hash;
         }
-        const saved = await write.mutateAsync({ session: sessionId, path: loaded.path, content: draft, expected_hash: hash });
+        const saved = await write.mutateAsync({ session: sessionId, path: loaded.path, content: fromEditorText(draft, eolRef.current), expected_hash: hash });
         setBase(draft);
         hashRef.current = saved.hash;
         setConflict(false);

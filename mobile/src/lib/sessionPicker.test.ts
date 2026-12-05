@@ -29,3 +29,14 @@ describe("session picker", () => {
     expect(isOfflineError(new Error("invalid cwd"))).toBe(false);
   });
 });
+
+describe("filterSessions unicode", () => {
+  const mk = (title: string) => row(title, title, "idle");
+  const composed = "caf\u00e9 menu";
+  const decomposed = "cafe\u0301 menu";
+
+  it("matches a decomposed query against a composed title and the reverse", () => {
+    expect(filterSessions([mk(composed)], "cafe\u0301").length).toBe(1);
+    expect(filterSessions([mk(decomposed)], " caf\u00e9 ").length).toBe(1);
+  });
+});

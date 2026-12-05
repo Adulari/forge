@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { GitDiffFile } from "../../lib/api";
 import { buildHunkPatch } from "../git/hunkActions";
-import { reverseHunk, reverseHunkHeader, undoRequests, undoStepForHunk, undoStepsForFile } from "./hunkUndo";
+import { hunkUndoable, reverseHunk, reverseHunkHeader, undoRequests, undoStepForHunk, undoStepsForFile } from "./hunkUndo";
 
 const hunk = { header: "@@ -3,3 +3,4 @@ fn main()", lines: [" keep", "-old", "+new", "+extra", " tail"] };
 const file: GitDiffFile = {
@@ -67,5 +67,16 @@ describe("undoStepsForFile", () => {
     const requests = undoRequests("s1", file.path, undoStepsForFile(file));
     expect(requests.every((r) => r.action === "revert" && r.session === "s1" && r.path === file.path)).toBe(true);
     expect(requests).toHaveLength(2);
+  });
+});
+
+describe("hunkUndoable", () => {
+  it("only offers undo for a modified file whose diff rebuilds from its hunks", () => {
+    expect(hunkUndoable(file)).toBe(true);
+    expect(hunkUndoable({ ...file, kind: "deleted" })).toBe(false);
+    expect(hunkUndoable({ ...file, kind: "created" })).toBe(false);
+    expect(hunkUndoable({ ...file, orig_path: "old.rs" })).toBe(false);
+    expect(hunkUndoable({ ...file, skipped_lines: 3 })).toBe(false);
+    expect(hunkUndoable({ ...file, binary: true })).toBe(false);
   });
 });

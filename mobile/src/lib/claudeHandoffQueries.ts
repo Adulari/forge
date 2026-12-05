@@ -16,8 +16,10 @@ import {
   type ClaudeContinueReply,
   type ClaudeExportReply,
   continueToast,
+  exportToast,
   copyableCommand,
   queueInitialCommand,
+  releaseInitialCommand,
   takeInitialCommand,
 } from "./claudeHandoff";
 import { openSession } from "./nav";
@@ -65,18 +67,18 @@ export function useContinueInClaudeCode(): (sessionId: string) => void {
         onSuccess: (reply) => {
           const copy = () =>
             void Clipboard.setStringAsync(copyableCommand(reply)).then(() => toast.show("Command copied"));
-          queueInitialCommand(sessionId, CLAUDE_TERMINAL_ID, reply.command);
+          const queued = queueInitialCommand(sessionId, CLAUDE_TERMINAL_ID, reply.command);
           const opened =
             requestIdeClaudeTerminal(sessionId) ||
             requestOpenActionOutput({ sessionId, terminalId: CLAUDE_TERMINAL_ID, title: CLAUDE_TERMINAL_TITLE });
           if (opened) {
-            toast.show("Opening Claude Code in the terminal", {
+            toast.show(queued || reply.diverged ? exportToast(reply) : "Claude Code is already open in its terminal", {
               tone: "success",
               action: { label: "Copy command", onPress: copy },
             });
             return;
           }
-          takeInitialCommand(sessionId, CLAUDE_TERMINAL_ID);
+          if (takeInitialCommand(sessionId, CLAUDE_TERMINAL_ID) != null) releaseInitialCommand(sessionId, CLAUDE_TERMINAL_ID);
           copy();
           router.push(`/session/${sessionId}/terminal` as Parameters<typeof router.push>[0]);
         },

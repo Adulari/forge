@@ -131,3 +131,9 @@ export function planChangeQueries(sessions: readonly SessionRow[]): { row: Sessi
     return { row, sharedWith: holder && holder.id !== row.id ? holder.id : null };
   });
 }
+
+/** The project a session belongs to, or null when the fleet does not list it. */
+export function projectOfSession(rows: readonly SessionRow[], sessionId: string): string | null {
+  const row = rows.find((candidate) => candidate.id === sessionId);
+  return row ? projectName(row.cwd) : null;
+}

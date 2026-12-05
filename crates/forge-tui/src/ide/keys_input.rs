@@ -53,11 +53,34 @@ pub(super) fn edit_key(app: &mut IdeApp, key: KeyEvent) -> Vec<IdeAction> {
 pub fn key_bytes(key: &KeyEvent) -> Option<Vec<u8>> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    // xterm's modifier parameter: 1 + shift + 2 alt + 4 ctrl, on the keys that carry one.
+    let param = 1 + u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(ctrl);
+    if param > 1 {
+        let modified = match key.code {
+            KeyCode::Up => Some(("1", 'A')),
+            KeyCode::Down => Some(("1", 'B')),
+            KeyCode::Right => Some(("1", 'C')),
+            KeyCode::Left => Some(("1", 'D')),
+            KeyCode::Home => Some(("1", 'H')),
+            KeyCode::End => Some(("1", 'F')),
+            KeyCode::PageUp => Some(("5", '~')),
+            KeyCode::PageDown => Some(("6", '~')),
+            KeyCode::Delete => Some(("3", '~')),
+            KeyCode::Insert => Some(("2", '~')),
+            _ => None,
+        };
+        if let Some((number, last)) = modified {
+            return Some(format!("\x1b[{number};{param}{last}").into_bytes());
+        }
+    }
     let mut out: Vec<u8> = match key.code {
         KeyCode::Char(c) if ctrl && c.is_ascii_alphabetic() => {
             vec![(c.to_ascii_lowercase() as u8) & 0x1f]
         }
-        KeyCode::Char(' ') if ctrl => vec![0],
+        KeyCode::Char(' ' | '@') if ctrl => vec![0],
+        KeyCode::Char(c @ ('[' | '\\' | ']' | '^' | '_')) if ctrl => vec![(c as u8) & 0x1f],
+        KeyCode::Char('?') if ctrl => vec![0x7f],
         KeyCode::Char(c) => c.to_string().into_bytes(),
         KeyCode::Enter => vec![b'\r'],
         KeyCode::Backspace => vec![0x7f],

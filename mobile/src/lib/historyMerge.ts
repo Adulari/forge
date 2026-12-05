@@ -22,8 +22,11 @@ export function mergeNewestHistoryPage(
   if (newestKnown === undefined || newestKnown < oldestFresh) {
     return { pages: [fresh], pageParams: data.pageParams.slice(0, 1) };
   }
+  // A refresh that was slow and landed after a newer one is older than what is loaded: the rows
+  // newer than it stay.
+  const newestFresh = fresh[0].seq;
   return {
-    pages: [[...fresh, ...first.filter((row) => row.seq < oldestFresh)], ...rest],
+    pages: [[...first.filter((row) => row.seq > newestFresh), ...fresh, ...first.filter((row) => row.seq < oldestFresh)], ...rest],
     pageParams: data.pageParams,
   };
 }

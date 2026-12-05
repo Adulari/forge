@@ -16,8 +16,8 @@ import {
   projectSessions,
   type SessionChanges,
 } from "./changesAdapter";
-import { changesCwd, routeMissing, sessionChangesFromRoute } from "./changesFromRoute";
-import { pruneReviewedMarks } from "./reviewedStore";
+import { changesCwd, routeMissing, sessionChangesFromRoute, usableRouteData } from "./changesFromRoute";
+import { migrateReviewedMarks, pruneReviewedMarks } from "./reviewedStore";
 
 // The same keys lib/queries.ts uses for the Review dock, so a stage, discard or commit there
 // refreshes the queue without any wiring of its own.
@@ -59,6 +59,7 @@ export function useProjectChanges(sessions: readonly SessionRow[]): ProjectChang
   const cwd = useMemo(() => changesCwd(sessions), [sessions]);
   const route = useProjectChangesRoute(cwd, sessions.length > 0);
   const fallback = route.isError && routeMissing(route.error);
+  const routeData = usableRouteData(route);
   // The fleet already knows when a session's line counts move: refresh right then, not on the poll.
   const fleetSignature = sessions.map((row) => `${row.id}:${row.diff_added ?? "-"}:${row.diff_removed ?? "-"}:${row.busy ? 1 : 0}`).join("|");
   const lastSignature = useRef(fleetSignature);
@@ -70,10 +71,10 @@ export function useProjectChanges(sessions: readonly SessionRow[]): ProjectChang
   }, [fleetSignature, refetch]);
   const legacy = useLegacyChanges(fallback ? sessions : []);
   const bySession = useMemo(
-    () => (route.data && !fallback ? sessionChangesFromRoute(route.data, sessions) : legacy.bySession),
-    [route.data, fallback, sessions, legacy.bySession],
+    () => (routeData.data && !fallback ? sessionChangesFromRoute(routeData.data, sessions) : legacy.bySession),
+    [routeData.data, fallback, sessions, legacy.bySession],
   );
-  const loading = fallback ? legacy.loading : route.isPending && sessions.length > 0;
+  const loading = fallback ? legacy.loading : routeData.loading && sessions.length > 0;
   // An open diff or file must follow an agent's next edit: when a file's content hash moves, the
   // per-file queries for that session are stale.
   const { baseUrl } = useAuth();
@@ -100,17 +101,26 @@ export function useProjectChanges(sessions: readonly SessionRow[]): ProjectChang
   const value = useMemo<ProjectChanges>(() => ({ bySession, loading }), [bySession, loading]);
 
   // Marks for files that changed again or left the set go away, but only for trees that answered.
+  const previousHashes = useRef<Map<string, Map<string, string>>>(new Map());
   useEffect(() => {
-    if (fallback || !route.data) return;
+    const answer = routeData.data;
+    if (fallback || !answer) return;
+    const everything = hashesBySession(bySession);
+    migrateReviewedMarks(previousHashes.current, everything);
+    previousHashes.current = everything;
     const live = new Map<string, Map<string, string>>();
     for (const [id, changes] of bySession) {
-      if (route.data.sessions.some((group) => group.session_id === id)) {
+      if (answer.sessions.some((group) => group.session_id === id)) {
         live.set(id, new Map(changes.files.map((file) => [file.path, file.hash])));
       }
     }
     if (live.size > 0) pruneReviewedMarks(live);
-  }, [bySession, fallback, route.data]);
+  }, [bySession, fallback, routeData.data]);
   return value;
+}
+
+function hashesBySession(bySession: ReadonlyMap<string, SessionChanges>): Map<string, Map<string, string>> {
+  return new Map([...bySession].map(([id, changes]) => [id, new Map(changes.files.map((file) => [file.path, file.hash]))]));
 }
 
 /** One query per working tree, for daemons without the project-changes route. */

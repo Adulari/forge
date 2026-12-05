@@ -17,6 +17,7 @@ fn ctx() -> ExportContext<'static> {
         cwd: CWD,
         version: "9.9.9",
         git_branch: Some("main"),
+        floor_ms: 0,
     }
 }
 
@@ -558,51 +559,115 @@ fn a_session_imported_from_claude_code_switches_back_incrementally() {
 }
 
 #[test]
-fn when_both_sides_changed_each_direction_warns_and_keeps_every_turn() {
+fn when_both_sides_changed_forge_turns_go_to_a_new_claude_code_session() {
+    let rig = Rig::new();
+    let first = rig.export();
+    let path = rig.cc_path();
+    cc_turn(&path, "cc-q", "cc-a");
+    let claude_before = std::fs::read(&path).unwrap();
+    add(&rig.store, &rig.forge, Role::User, "forge-q");
+    let report = rig.export();
+    assert!(report.diverged);
+    assert_ne!(report.cc_session_id, first.cc_session_id);
+    let warning = report.warning.as_deref().unwrap();
+    assert!(warning.contains("both sides had new turns"), "{warning}");
+    assert!(warning.contains(&first.cc_session_id), "{warning}");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        claude_before,
+        "the Claude Code session is left exactly as it was"
+    );
+    let fresh = rig.cc_path();
+    assert_ne!(fresh, path);
+    let texts_of = |p: &Path| -> Vec<String> { cc_texts(p).into_iter().map(|(_, t)| t).collect() };
+    assert_eq!(texts_of(&fresh), ["q1", "a1", "forge-q"]);
+    assert_eq!(texts_of(&path), ["q1", "a1", "cc-q", "cc-a"]);
+    assert_resumable(&fresh);
+    let link = rig.store.cc_link_for_forge(&rig.forge).unwrap().unwrap();
+    assert_eq!(link.cc_session_id, report.cc_session_id);
+    assert!(rig.export().warning.is_none(), "the new pair is in sync");
+}
+
+#[test]
+fn when_both_sides_changed_claude_code_turns_open_a_new_forge_session() {
     let rig = Rig::new();
     rig.export();
     let path = rig.cc_path();
     cc_turn(&path, "cc-q", "cc-a");
     add(&rig.store, &rig.forge, Role::User, "forge-q");
-    let report = rig.export();
-    assert!(report
-        .warning
-        .as_deref()
-        .unwrap()
-        .contains("both sides changed"));
-    let cc: Vec<String> = cc_texts(&path).into_iter().map(|(_, t)| t).collect();
-    assert_eq!(cc, ["q1", "a1", "cc-q", "cc-a", "forge-q"]);
-    let all = lines_of(&path);
-    let forge_entry = all
-        .iter()
-        .find(|e| e["message"]["content"] == "forge-q")
-        .unwrap();
-    let cc_leaf = all
-        .iter()
-        .find(|e| e["message"]["content"][0]["text"] == "cc-a")
-        .unwrap();
+    let mirrored = rig.mirror();
+    assert_eq!(mirrored.kind, Mirrored::Diverged);
+    assert_ne!(mirrored.forge_id, rig.forge);
+    let warning = mirrored.warning.as_deref().unwrap();
+    assert!(warning.contains("both sides had new turns"), "{warning}");
+    assert!(warning.contains(&rig.forge), "{warning}");
+    let said =
+        |id: &str| -> Vec<String> { texts(&rig.store, id).into_iter().map(|(_, t)| t).collect() };
     assert_eq!(
-        forge_entry["parentUuid"], cc_leaf["uuid"],
-        "Forge's turn hangs off Claude Code's real leaf"
+        said(&rig.forge),
+        ["q1", "a1", "forge-q"],
+        "Forge's version is untouched"
     );
+    assert_eq!(said(&mirrored.forge_id), ["q1", "a1", "cc-q", "cc-a"]);
+    assert!(rig
+        .store
+        .cc_link_for_forge(&mirrored.forge_id)
+        .unwrap()
+        .is_some());
+    assert!(rig.store.cc_link_for_forge(&rig.forge).unwrap().is_none());
+    assert_eq!(
+        mirror_from_claude(&rig.store, &path, "Default")
+            .unwrap()
+            .kind,
+        Mirrored::Unchanged,
+        "the new pair is in sync"
+    );
+}
 
-    // The same divergence met from the Claude Code side.
+#[test]
+fn exported_turns_never_carry_a_timestamp_older_than_what_the_file_already_holds() {
     let rig = Rig::new();
     rig.export();
-    cc_turn(&rig.cc_path(), "cc-q", "cc-a");
-    add(&rig.store, &rig.forge, Role::User, "forge-q");
-    let mirrored = rig.mirror();
-    assert_eq!(mirrored.kind, Mirrored::Appended(2));
-    assert!(mirrored
-        .warning
-        .as_deref()
+    let path = rig.cc_path();
+    let text = std::fs::read_to_string(&path)
         .unwrap()
-        .contains("both sides changed"));
-    let forge: Vec<String> = texts(&rig.store, &rig.forge)
-        .into_iter()
-        .map(|(_, t)| t)
-        .collect();
-    assert_eq!(forge, ["q1", "a1", "forge-q", "cc-q", "cc-a"]);
+        .replace("\"timestamp\":\"20", "\"timestamp\":\"29");
+    std::fs::write(&path, &text).unwrap();
+    assert!(text.contains("\"timestamp\":\"29"));
+    add(&rig.store, &rig.forge, Role::User, "q2");
+    let report = rig.export();
+    assert!(!report.diverged);
+    assert_resumable(&path);
+}
+
+#[test]
+fn an_unlinked_transcript_is_open_when_a_claude_runs_in_the_directory_it_records() {
+    let work = tempfile::tempdir().unwrap();
+    let cwd = work.path().display().to_string();
+    let projects = tempfile::tempdir().unwrap();
+    let dir = projects.path().join(cc_fs::slug(&cwd));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("abc.jsonl");
+    std::fs::write(
+        &path,
+        format!(
+            "{}\n",
+            json!({"type": "user", "uuid": "u", "entrypoint": "cli", "cwd": cwd,
+                   "message": {"role": "user", "content": "hi"}})
+        ),
+    )
+    .unwrap();
+    assert_eq!(cc_fs::recorded_cwd(&path).as_deref(), Some(cwd.as_str()));
+    let store = Store::open_in_memory().unwrap();
+    let mut claude = std::process::Command::new("bash")
+        .args(["-c", "exec -a claude sleep 30"])
+        .current_dir(work.path())
+        .spawn()
+        .unwrap();
+    let why = claude_open_reason(&store, &path, "abc");
+    let _ = claude.kill();
+    let _ = claude.wait();
+    assert!(why.is_some(), "written just now, claude running in {cwd}");
 }
 
 #[test]
@@ -1009,4 +1074,247 @@ fn a_non_claude_pin_is_noted_and_a_claude_pin_becomes_the_model_flag() {
     let (launch, note) = claude_launch(&rig.store, &rig.forge, "cc").unwrap();
     assert!(!launch.args.contains(&"--model".to_string()));
     assert!(note.unwrap().contains("opencode::muse"));
+}
+
+/// A transcript as Claude Code writes it for a busy session: parallel calls, a call that never got
+/// a result, thinking, an image, a sidechain, a rewound branch and slash-command plumbing.
+fn kitchen_sink(path: &Path) {
+    let big = "ünï😀 ".repeat(60_000);
+    let base = |kind: &str, uuid: &str, parent: Option<&str>, ts: &str| {
+        json!({"type": kind, "uuid": uuid, "parentUuid": parent, "isSidechain": false,
+               "entrypoint": "cli", "cwd": CWD, "sessionId": "ignored", "timestamp": ts,
+               "userType": "external", "version": "2.1.0"})
+    };
+    let with = |mut v: Value, k: &str, m: Value| {
+        v[k] = m;
+        v
+    };
+    let lines = vec![
+        json!({"type": "file-history-snapshot", "messageId": "m0", "snapshot": {}}),
+        with(
+            base("user", "k1", None, "2026-10-12T09:00:00.000Z"),
+            "message",
+            json!({"role": "user", "content": "<command-name>/model</command-name>"}),
+        ),
+        with(
+            base("user", "k2", Some("k1"), "2026-10-12T09:00:01.000Z"),
+            "message",
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "what is in this picture?"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}]}),
+        ),
+        with(
+            base("assistant", "k3", Some("k2"), "2026-10-12T09:00:02.000Z"),
+            "message",
+            json!({"id": "msg_1", "role": "assistant", "model": "claude-opus-5-5", "content": [
+                {"type": "thinking", "thinking": "hmm", "signature": "sig"}]}),
+        ),
+        with(
+            base("assistant", "k4", Some("k3"), "2026-10-12T09:00:03.000Z"),
+            "message",
+            json!({"id": "msg_1", "role": "assistant", "model": "claude-opus-5-5", "content": [
+                {"type": "tool_use", "id": "toolu_01AAAAAAAAAAAAAAAA", "name": "Bash", "input": {"command": "ls"}}]}),
+        ),
+        with(
+            base("assistant", "k5", Some("k4"), "2026-10-12T09:00:03.500Z"),
+            "message",
+            json!({"id": "msg_1", "role": "assistant", "model": "claude-opus-5-5", "content": [
+                {"type": "tool_use", "id": "toolu_01BBBBBBBBBBBBBBBB", "name": "Read", "input": {"file_path": "/etc/hostname"}},
+                {"type": "tool_use", "id": "toolu_01CCCCCCCCCCCCCCCC", "name": "Bash", "input": {"command": "never answered"}}]}),
+        ),
+        with(
+            base("user", "k6", Some("k5"), "2026-10-12T09:00:04.000Z"),
+            "message",
+            json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_01AAAAAAAAAAAAAAAA", "content": big}]}),
+        ),
+        with(
+            base("user", "k7", Some("k6"), "2026-10-12T09:00:05.000Z"),
+            "message",
+            json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_01BBBBBBBBBBBBBBBB", "content": [{"type": "text", "text": "myhost"}]}]}),
+        ),
+        {
+            let mut v = with(
+                base("assistant", "side", Some("k7"), "2026-10-12T09:00:05.500Z"),
+                "message",
+                json!({"id": "msg_s", "role": "assistant", "model": "claude-haiku-5-5",
+                       "content": [{"type": "text", "text": "subagent chatter"}]}),
+            );
+            v["isSidechain"] = json!(true);
+            v
+        },
+        with(
+            base("assistant", "k8", Some("k7"), "2026-10-12T09:00:06.000Z"),
+            "message",
+            json!({"id": "msg_2", "role": "assistant", "model": "claude-opus-5-5",
+                   "content": [{"type": "text", "text": "It is a cat."}]}),
+        ),
+        with(
+            base("user", "k9", Some("k8"), "2026-10-12T09:00:07.000Z"),
+            "message",
+            json!({"role": "user", "content": "thanks"}),
+        ),
+    ];
+    let mut f = std::fs::File::create(path).unwrap();
+    for l in lines {
+        writeln!(f, "{l}").unwrap();
+    }
+}
+
+/// What `claude --resume` needs of a transcript, checked structurally.
+fn assert_resumable(path: &Path) {
+    let all = lines_of(path);
+    let sid = all[0]["sessionId"].clone();
+    let mut seen: Vec<&str> = Vec::new();
+    let mut last_ts = String::new();
+    let mut last_role = "";
+    let mut open_calls: Vec<String> = Vec::new();
+    for e in &all {
+        assert_eq!(e["sessionId"], sid, "one session id throughout: {e}");
+        let Some(uuid) = e["uuid"].as_str() else {
+            continue;
+        };
+        match e["parentUuid"].as_str() {
+            Some(p) => assert!(seen.contains(&p), "parent {p} precedes {uuid}"),
+            None => assert!(
+                seen.is_empty() || e["subtype"] == "compact_boundary",
+                "only the first entry has no parent"
+            ),
+        }
+        assert!(!seen.contains(&uuid), "uuid {uuid} is unique");
+        seen.push(uuid);
+        let ts = e["timestamp"].as_str().unwrap().to_string();
+        assert!(
+            ts > last_ts,
+            "timestamps strictly increase: {last_ts} < {ts}"
+        );
+        last_ts = ts;
+        if e["subtype"] == "compact_boundary" {
+            continue;
+        }
+        let role = e["message"]["role"].as_str().unwrap();
+        let content = &e["message"]["content"];
+        let blocks: Vec<Value> = match content {
+            Value::String(s) => {
+                assert!(!s.trim().is_empty(), "no empty content: {e}");
+                vec![json!({"type": "text", "text": s})]
+            }
+            Value::Array(b) => b.clone(),
+            other => panic!("content is {other}"),
+        };
+        assert!(!blocks.is_empty());
+        for b in &blocks {
+            if b["type"] == "text" {
+                assert!(!b["text"].as_str().unwrap().trim().is_empty(), "{e}");
+            }
+        }
+        if role == "assistant" {
+            assert_ne!(last_role, "assistant", "assistant entries do not repeat");
+            assert!(open_calls.is_empty());
+            open_calls = blocks
+                .iter()
+                .filter(|b| b["type"] == "tool_use")
+                .map(|b| b["id"].as_str().unwrap().to_string())
+                .collect();
+        } else {
+            let results: Vec<String> = blocks
+                .iter()
+                .filter(|b| b["type"] == "tool_result")
+                .map(|b| b["tool_use_id"].as_str().unwrap().to_string())
+                .collect();
+            let mut want = std::mem::take(&mut open_calls);
+            let mut got = results.clone();
+            want.sort();
+            got.sort();
+            assert_eq!(got, want, "every call is answered by the next user entry");
+        }
+        last_role = if role == "assistant" {
+            "assistant"
+        } else {
+            "user"
+        };
+    }
+    assert!(open_calls.is_empty(), "no call is left hanging at the end");
+}
+
+#[test]
+fn a_busy_claude_code_session_survives_import_and_a_fresh_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(format!("{}.jsonl", forge_types::new_id()));
+    kitchen_sink(&path);
+    let store = Store::open_in_memory().unwrap();
+    let imported = mirror_from_claude(&store, &path, "Default").unwrap();
+    assert_eq!(imported.kind, Mirrored::Imported);
+    let forge = imported.forge_id;
+    let kinds: Vec<Role> = store
+        .load_all_messages(&forge)
+        .unwrap()
+        .iter()
+        .map(|m| m.role)
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            Role::User,
+            Role::User,
+            Role::Assistant,
+            Role::Tool,
+            Role::Tool,
+            Role::Tool,
+            Role::Assistant,
+            Role::User
+        ],
+        "sidechain and thinking-only lines are not messages; the unanswered call gets a result"
+    );
+
+    // Export it as a brand-new Claude Code session (as when the original file is gone).
+    store.delete_cc_link(&forge).unwrap();
+    let projects = tempfile::tempdir().unwrap();
+    let report = export_to_claude_in(&store, &forge, projects.path(), "9.9.9").unwrap();
+    let out = PathBuf::from(store.cc_link_for_forge(&forge).unwrap().unwrap().cc_path);
+    assert_resumable(&out);
+    let text = std::fs::read_to_string(&out).unwrap();
+    assert_eq!(
+        text.matches("it is a cat").count() + text.matches("It is a cat.").count(),
+        1
+    );
+    assert!(!text.contains("subagent chatter"));
+    assert!(
+        text.contains(&"ünï😀 ".repeat(60_000)),
+        "long output is carried whole"
+    );
+    assert_eq!(text.matches("never answered").count(), 1);
+    assert!(text.contains(&report.cc_session_id));
+}
+
+#[test]
+fn an_exported_session_that_used_forge_only_tools_is_still_found_as_the_users_session() {
+    let rig = Rig::new();
+    let seq = rig.store.next_message_seq(&rig.forge).unwrap();
+    rig.store
+        .add_message_full(
+            &rig.forge,
+            seq,
+            Role::Assistant,
+            "fanning out",
+            Some("claude-cli::claude-haiku-5-5"),
+            &[call("c1", "spawn_agents", json!({"tasks": []}))],
+            None,
+        )
+        .unwrap();
+    rig.store
+        .add_message_full(&rig.forge, seq + 1, Role::Tool, "ok", None, &[], Some("c1"))
+        .unwrap();
+    rig.export();
+    let path = rig.cc_path();
+    assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("mcp__forge__spawn_agents"));
+    let found = cc_fs::interactive_sessions(rig.projects.path(), CWD);
+    assert_eq!(
+        found.iter().map(|s| s.path.clone()).collect::<Vec<_>>(),
+        [path],
+        "the transcript Forge wrote is the one `forge switch` must find again"
+    );
 }

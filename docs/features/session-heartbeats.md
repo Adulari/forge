@@ -48,6 +48,7 @@ application code: a partial unique index on `(session_id) WHERE owner = 'user'` 
 
 ```
 /heartbeat every <interval> <prompt>   set or replace it — e.g. /heartbeat every 5m check the CI status
+/loop 5m <prompt>                      Claude Code's spelling of `/heartbeat every 5m <prompt>`
 /heartbeat            (or status)      whether one is set, plus its next-due countdown
 /heartbeat pause                       stop firing, keep the prompt and interval
 /heartbeat resume                      start firing again, rescheduled from now

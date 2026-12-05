@@ -9,7 +9,7 @@ use crate::ide::keys::HELP;
 use crate::surface::{self, SurfaceTone};
 use crate::theme::styles;
 
-pub(super) fn draw(frame: &mut Frame, area: Rect) {
+pub(super) fn draw(frame: &mut Frame, area: Rect, scroll: usize) {
     let width = area.width.saturating_sub(4).min(96);
     let height = (HELP.len() as u16 + 4).min(area.height.saturating_sub(2));
     let rect = Rect {
@@ -31,9 +31,12 @@ pub(super) fn draw(frame: &mut Frame, area: Rect) {
         .max()
         .unwrap_or(8)
         .min(24);
+    let room = usize::from(inner.height).saturating_sub(1);
+    let scroll = scroll.min(HELP.len().saturating_sub(room));
     let lines: Vec<Line> = HELP
         .iter()
-        .take(usize::from(inner.height).saturating_sub(1))
+        .skip(scroll)
+        .take(room)
         .map(|(keys, what)| {
             Line::from(vec![
                 Span::styled(format!(" {keys:<key_w$}  "), styles::key_chip()),
@@ -48,7 +51,14 @@ pub(super) fn draw(frame: &mut Frame, area: Rect) {
         ..inner
     };
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(" any key closes", styles::faint()))),
+        Paragraph::new(Line::from(Span::styled(
+            if HELP.len() > room {
+                " j/k scroll · any other key closes"
+            } else {
+                " any key closes"
+            },
+            styles::faint(),
+        ))),
         hint,
     );
 }

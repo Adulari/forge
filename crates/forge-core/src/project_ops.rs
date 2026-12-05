@@ -57,7 +57,14 @@ fn capture(mut command: Command, timeout: Duration) -> Result<Captured, String> 
 
 fn git_in(dir: &Path, args: &[&str], network: bool, timeout: Duration) -> Result<Captured, String> {
     let mut command = Command::new("git");
-    command.arg("-C").arg(dir).args(args);
+    command.args(crate::git_guard::config_args(true));
+    if network {
+        command.args(crate::git_guard::network_config_args());
+    }
+    command
+        .arg("-C")
+        .arg(dir)
+        .args(crate::git_guard::with_diff_flags(args));
     if network {
         command.envs(NETWORK_ENV);
     }
@@ -99,6 +106,7 @@ pub fn clone_repo(url: &str, parent: &Path, name: Option<&str>) -> Result<PathBu
     }
     let mut command = Command::new("git");
     command
+        .args(crate::git_guard::network_config_args())
         .arg("clone")
         .arg("--no-recurse-submodules")
         .arg("--")
@@ -147,6 +155,8 @@ pub fn init_repo(path: &Path) -> Result<(), String> {
             "user.name=Forge",
             "-c",
             "user.email=forge@adulari.dev",
+            "-c",
+            "core.hooksPath=/dev/null",
             "commit",
             "-q",
             "--allow-empty",

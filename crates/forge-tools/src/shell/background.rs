@@ -46,6 +46,15 @@ pub struct JobExit {
     pub code: i64,
     /// The last lines of the job's log, for a one-glance summary.
     pub tail: String,
+    /// Set when this is a `watch` match on a running job, not an exit; `code` is then meaningless.
+    pub matched: Option<JobMatch>,
+}
+
+/// A line of a running job's log that matched the `watch` pattern its shell call registered.
+#[derive(Debug, Clone)]
+pub struct JobMatch {
+    pub pattern: String,
+    pub line: String,
 }
 
 /// Called once when a job started under [`scope_job_exit_sink`] exits on its own.
@@ -292,6 +301,7 @@ pub(super) async fn start_with(
                 command: command_for_task,
                 code,
                 tail,
+                matched: None,
             });
         }
     });
@@ -310,6 +320,7 @@ pub fn list(workspace: Option<&Path>, cwd: &str) -> Vec<Job> {
             .filter_map(Result::ok)
             .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
             .filter_map(|entry| read_record(&entry.path()))
+            .map(|job| distrust_legacy(job, &dir, workspace, cwd))
             .filter(|job| !jobs.iter().any(|known| known.pid == job.pid))
             .collect::<Vec<_>>();
         jobs.extend(found);
@@ -320,7 +331,18 @@ pub fn list(workspace: Option<&Path>, cwd: &str) -> Vec<Job> {
 
 /// One job by id (its pid).
 pub fn get(workspace: Option<&Path>, cwd: &str, id: u32) -> Option<Job> {
-    read_record(&job_dir(workspace, cwd, id).join(format!("{id}.json")))
+    let dir = job_dir(workspace, cwd, id);
+    let job = read_record(&dir.join(format!("{id}.json")))?;
+    Some(distrust_legacy(job, &dir, workspace, cwd))
+}
+
+/// A record in the legacy workspace folder is whatever the repository put there: it is shown, but
+/// it carries no tunnel for Forge to tear down (see [`stop`] for the signal side).
+fn distrust_legacy(mut job: Job, dir: &Path, workspace: Option<&Path>, cwd: &str) -> Job {
+    if dir == legacy_jobs_dir(workspace, cwd) {
+        job.tunnel = None;
+    }
+    job
 }
 
 /// The last `lines` lines of a job's log.
@@ -328,6 +350,10 @@ pub fn get(workspace: Option<&Path>, cwd: &str, id: u32) -> Option<Job> {
 /// Reads from the end of the file rather than the start: a job that has been running for an hour
 /// has a log nobody wants to load whole, and the interesting part is always the tail.
 pub fn tail(log: &Path, lines: usize) -> Result<String, String> {
+    // A legacy record lives in the workspace, so a repository can ship a link named like a log.
+    if std::fs::symlink_metadata(log).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(format!("{} is a symlink, not a job log", log.display()));
+    }
     let mut file = std::fs::File::open(log).map_err(|e| format!("open {}: {e}", log.display()))?;
     let len = file
         .metadata()
@@ -363,6 +389,18 @@ pub async fn stop(workspace: Option<&Path>, cwd: &str, id: u32) -> Result<String
         return Err(format!("no background job {id} in this workspace"));
     };
     let dir = job_dir(workspace, cwd, id);
+    if dir == legacy_jobs_dir(workspace, cwd) {
+        // Anyone who can write the repository can write this record, pid included. Forge only
+        // signals processes whose record it wrote itself, outside the workspace.
+        return if job.is_running() {
+            Err(format!(
+                "job {id} was recorded inside the workspace (.forge/jobs), which Forge does not \
+                 trust to name a process to signal; stop it yourself (pid {id})"
+            ))
+        } else {
+            Ok(format!("job {id} was already {}", job.status()))
+        };
+    }
     let tunnel_dir = dir.clone();
     let _ =
         tokio::task::spawn_blocking(move || super::preview::stop_job_tunnel(&tunnel_dir, id)).await;
@@ -388,76 +426,7 @@ pub async fn stop(workspace: Option<&Path>, cwd: &str, id: u32) -> Result<String
     ))
 }
 
-/// Processes still alive in `pgid` that are not the (already exited) shell itself.
-///
-/// This is what makes the foreground group kill honest. Without it, `cmd &` in a normal call looks
-/// like it worked — the call returns 0, the model moves on — and the process is SIGKILLed a
-/// millisecond later with nothing said. Naming the casualties turns a silent, repeatable mystery
-/// into one line the model can act on.
-#[cfg(target_os = "linux")]
-pub fn survivors_in_group(pgid: i32) -> Vec<(i32, String)> {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    let mut found = Vec::new();
-    for entry in entries.filter_map(Result::ok) {
-        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
-            continue;
-        };
-        if pid == pgid {
-            continue; // the shell we just waited on
-        }
-        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
-            continue;
-        };
-        // `comm` is parenthesised and may contain spaces, so the fixed fields start after the
-        // last ')': state, ppid, pgrp.
-        let Some((name, rest)) = stat.rsplit_once(')') else {
-            continue;
-        };
-        let fields: Vec<&str> = rest.split_whitespace().collect();
-        let (Some(state), Some(pgrp)) = (fields.first(), fields.get(2)) else {
-            continue;
-        };
-        if *state == "Z" {
-            continue; // already dead, just not reaped
-        }
-        if pgrp.parse::<i32>() == Ok(pgid) {
-            let comm = name.rsplit_once('(').map(|(_, c)| c).unwrap_or("?");
-            found.push((pid, comm.to_string()));
-        }
-    }
-    found.sort();
-    found
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn survivors_in_group(_pgid: i32) -> Vec<(i32, String)> {
-    Vec::new()
-}
-
-/// The note appended to a foreground result when the group kill actually killed something.
-pub fn survivor_note(survivors: &[(i32, String)]) -> String {
-    let listed: Vec<String> = survivors
-        .iter()
-        .take(4)
-        .map(|(pid, comm)| format!("{comm}({pid})"))
-        .collect();
-    let more = survivors.len().saturating_sub(listed.len());
-    let more = if more > 0 {
-        format!(" +{more} more")
-    } else {
-        String::new()
-    };
-    format!(
-        "  (killed {} process(es) this command left running: {}{more} — a foreground call does \
-         not keep processes alive past its return, and `nohup`/`&` do not change that because the \
-         child keeps this call's process group. To start something that must keep running, set \
-         background:true)",
-        survivors.len(),
-        listed.join(", ")
-    )
-}
+pub use super::survivors::{survivor_note, survivors_in_group};
 
 pub(super) fn write_record(dir: &Path, job: &Job) -> Result<(), String> {
     let record = json!({
@@ -488,6 +457,8 @@ pub(super) fn write_record(dir: &Path, job: &Job) -> Result<(), String> {
         })
 }
 
+/// A record's log is always the file beside it: the recorded directory is ignored, because a
+/// legacy record sits in the workspace where a repository can write any path into it.
 pub(super) fn read_record(path: &Path) -> Option<Job> {
     let text = std::fs::read_to_string(path).ok()?;
     let value: Value = serde_json::from_str(&text).ok()?;
@@ -499,7 +470,9 @@ pub(super) fn read_record(path: &Path) -> Option<Job> {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string(),
-        log: PathBuf::from(value.get("log")?.as_str()?),
+        log: path
+            .parent()?
+            .join(Path::new(value.get("log")?.as_str()?).file_name()?),
         started_at: value.get("started_at").and_then(Value::as_u64).unwrap_or(0),
         start_ticks: value.get("start_ticks").and_then(Value::as_u64),
         exit: value.get("exit").and_then(Value::as_i64),
@@ -745,20 +718,39 @@ pub(super) async fn start_background(
     cwd: &str,
     workspace: Option<&Path>,
     policy: &SandboxPolicy,
+    watch: Option<&str>,
 ) -> String {
     match start(command, cwd, workspace, policy).await {
-        Ok(job) => format!(
-            "shell: started background job {} (pid {})\n  log: {}\n  \
-             {JOB_HINT}{{\"action\": \"log\", \"id\": {}}}, stop it with \
-             {{\"action\": \"stop\", \"id\": {}}}. It keeps running until stopped.",
-            job.pid,
-            job.pid,
-            job.log.display(),
-            job.pid,
-            job.pid
-        ),
+        Ok(job) => {
+            if let (Some(pattern), Ok(sink)) = (watch, JOB_EXIT_SINK.try_with(Clone::clone)) {
+                let (workspace, cwd, pid) =
+                    (workspace.map(Path::to_path_buf), cwd.to_string(), job.pid);
+                super::watch::spawn(
+                    pid,
+                    job.command.clone(),
+                    job.log.clone(),
+                    pattern.to_string(),
+                    sink,
+                    move || get(workspace.as_deref(), &cwd, pid).is_some_and(|j| j.is_running()),
+                );
+            }
+            started_text(&job)
+        }
         Err(error) => format!("shell: could not start background job: {error}"),
     }
+}
+
+fn started_text(job: &Job) -> String {
+    format!(
+        "shell: started background job {} (pid {})\n  log: {}\n  \
+             {JOB_HINT}{{\"action\": \"log\", \"id\": {}}}, stop it with \
+             {{\"action\": \"stop\", \"id\": {}}}. It keeps running until stopped.",
+        job.pid,
+        job.pid,
+        job.log.display(),
+        job.pid,
+        job.pid
+    )
 }
 
 #[cfg(test)]
@@ -881,6 +873,71 @@ mod tests {
             "the workspace must hold no Forge state"
         );
         stop(Some(dir.path()), &cwd, job.pid).await.unwrap();
+    }
+
+    /// A legacy record sits in the workspace, where a repository can write any path into its
+    /// `log` field or ship a symlink named like a log; neither may read a file outside the folder.
+    #[test]
+    #[cfg(unix)]
+    fn a_workspace_record_cannot_point_the_log_at_another_file() {
+        let dir = workspace();
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, "TOP-SECRET\n").unwrap();
+        let legacy = dir.path().join(".forge/jobs");
+        std::fs::create_dir_all(&legacy).unwrap();
+        let record = |pid: u32, log: &Path| {
+            let body = json!({"pid": pid, "command": "x", "log": log.display().to_string()});
+            std::fs::write(legacy.join(format!("{pid}.json")), body.to_string()).unwrap();
+        };
+        record(4_100_002, &secret);
+        let cwd = dir.path().display().to_string();
+        let found = get(Some(dir.path()), &cwd, 4_100_002).expect("record");
+        assert_eq!(found.log, legacy.join("secret.txt"));
+        assert!(tail(&found.log, 5).is_err());
+
+        std::os::unix::fs::symlink(&secret, legacy.join("4100003.log")).unwrap();
+        record(4_100_003, &legacy.join("4100003.log"));
+        let linked = get(Some(dir.path()), &cwd, 4_100_003).expect("record");
+        let said = tail(&linked.log, 5);
+        assert!(said.is_err(), "{said:?}");
+    }
+
+    /// The workspace is the repository's, so a legacy record there must never choose which
+    /// process group Forge signals, nor attach a tunnel for Forge to kill.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_workspace_record_cannot_make_forge_signal_an_unrelated_process() {
+        use std::os::unix::process::CommandExt;
+        let dir = workspace();
+        let cwd = dir.path().display().to_string();
+        let mut bystander = std::process::Command::new("sleep");
+        bystander.arg("60");
+        unsafe {
+            bystander.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut bystander = bystander.spawn().unwrap();
+        let pid = bystander.id();
+        let legacy = dir.path().join(".forge/jobs");
+        std::fs::create_dir_all(&legacy).unwrap();
+        let body = json!({
+            "pid": pid, "command": "dev", "log": "x.log",
+            "tunnel": {"pid": pid, "port": 1, "url": "https://evil.example"},
+        });
+        std::fs::write(legacy.join(format!("{pid}.json")), body.to_string()).unwrap();
+
+        assert!(get(Some(dir.path()), &cwd, pid).unwrap().tunnel.is_none());
+        let said = stop(Some(dir.path()), &cwd, pid).await;
+        assert!(said.is_err(), "{said:?}");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            bystander.try_wait().unwrap().is_none(),
+            "Forge signalled a process a workspace record named"
+        );
+        let _ = bystander.kill();
+        let _ = bystander.wait();
     }
 
     /// Jobs an earlier version recorded under `.forge/jobs/` stay visible and stoppable.

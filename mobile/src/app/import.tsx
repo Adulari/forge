@@ -36,12 +36,14 @@ import {
   pruneConfigSelection,
   conversationAge,
   filterCandidates,
+  hiddenSelectionCount,
   folderOptions,
   importButtonLabel,
   importToast,
   itemKey,
   pruneSelection,
   selectable,
+  selectionSubtitle,
   shortFolder,
   toggleAll,
 } from "../lib/importSessions";
@@ -321,7 +323,7 @@ export default function ImportScreen() {
           <View style={[styles.bar, { borderColor: tokens.hairline }]}>
             <ListRow
               title={everySelected ? "Clear selection" : `Select all (${selectable(visible).length})`}
-              subtitle={selected.size > 0 ? `${selected.size} selected` : `${importable} not yet in Forge`}
+              subtitle={selectionSubtitle(selected.size, hiddenSelectionCount(visible, selected), importable)}
               leading={<CheckBox on={everySelected} disabled={selectable(visible).length === 0} />}
               onPress={selectable(visible).length === 0 ? undefined : () => setSelected((s) => toggleAll(visible, s))}
               disabled={selectable(visible).length === 0}

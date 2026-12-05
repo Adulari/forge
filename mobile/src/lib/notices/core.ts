@@ -18,6 +18,8 @@ export interface Notice {
 export interface NoticesResponse {
   notices: Notice[];
   latest: number;
+  /** Random per daemon start. Absent from older daemons. */
+  boot?: string;
 }
 
 /** A position in a host's notice log. `seq` restarts at 1 when the daemon restarts, so `at` is
@@ -40,6 +42,8 @@ export interface HostNotices extends PersistedMarks {
   items: Notice[];
   /** Highest daemon sequence number seen; the `after` of the next fetch. */
   cursor: number;
+  /** The `boot` of the daemon run `cursor` belongs to; a different one voids the cursor. */
+  boot?: string;
 }
 
 export const MAX_ITEMS = 50;
@@ -87,7 +91,9 @@ export function parseNoticesResponse(raw: unknown): NoticesResponse {
     return parsed ? [parsed] : [];
   });
   const latest = typeof raw.latest === "number" && Number.isFinite(raw.latest) ? raw.latest : 0;
-  return { notices, latest: Math.max(latest, ...notices.map((n) => n.seq)) };
+  const parsed: NoticesResponse = { notices, latest: Math.max(latest, ...notices.map((n) => n.seq)) };
+  if (typeof raw.boot === "string" && raw.boot) parsed.boot = raw.boot;
+  return parsed;
 }
 
 export function isAfter(notice: Notice, mark: Mark): boolean {
@@ -126,14 +132,15 @@ export function mergeNotices(host: HostNotices, response: NoticesResponse, nowSe
     .sort(newestFirst);
   const notified = incoming.reduce((mark, n) => laterMark(mark, markOf(n)), host.notified);
   return {
-    host: { ...host, items, notified, cursor: Math.max(host.cursor, response.latest) },
+    host: { ...host, items, notified, cursor: Math.max(host.cursor, response.latest), boot: response.boot ?? host.boot },
     fresh,
   };
 }
 
 /**
- * One cursor-based sync. If the daemon reports a `latest` below our cursor it restarted (the log
- * is in memory), so the old items and cursor are void and the log is re-read from the start.
+ * One cursor-based sync. If the daemon reports a `latest` below our cursor, or a different `boot`
+ * id, it restarted (the log is in memory) and may have grown past the old cursor already, so the
+ * old items and cursor are void and the log is re-read from the start.
  */
 export async function syncHost(
   host: HostNotices,
@@ -142,8 +149,9 @@ export async function syncHost(
 ): Promise<MergeResult> {
   let current = host;
   let response = await fetchAfter(current.cursor);
-  if (response.latest < current.cursor) {
-    current = { ...current, items: [], cursor: 0 };
+  const restarted = response.boot !== undefined && current.boot !== undefined && response.boot !== current.boot;
+  if (restarted || response.latest < current.cursor) {
+    current = { ...current, items: [], cursor: 0, boot: response.boot };
     response = await fetchAfter(0);
   }
   return mergeNotices(current, response, nowSecs);

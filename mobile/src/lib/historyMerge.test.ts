@@ -141,3 +141,11 @@ describe("answerAlreadyShown", () => {
     expect(answerAlreadyShown([msg(3, "assistant", "other")], "  ")).toBe(false);
   });
 });
+
+describe("mergeNewestHistoryPage with a late answer", () => {
+  it("does not drop newer rows already loaded when an older refresh lands after a newer one", () => {
+    const data = { pages: [page(20, 19, 18, 17, 16, 15, 14), page(13, 12)], pageParams: [undefined, 14] };
+    const merged = mergeNewestHistoryPage(data, [row(15), row(14)])!;
+    expect(merged.pages[0].map((r) => r.seq)).toEqual([20, 19, 18, 17, 16, 15, 14]);
+  });
+});

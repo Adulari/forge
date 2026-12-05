@@ -3,7 +3,7 @@
 // mentions (they gain a "failing" mark in the queue), links file:line into the editor, and can hand
 // its failure to the agent.
 import { CheckCircle2, CircleDashed, Loader2, Play, Square, Wand2, XCircle } from "lucide-react-native";
-import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 
 import { openTerminalSocket, type TerminalSocket } from "../../lib/api";
@@ -16,6 +16,7 @@ import { monoFamily, sansFamilyFor } from "../../theme/typography";
 import { BoundedList } from "../ds/BoundedList";
 import { EmptyState } from "../ds/EmptyState";
 import { useToast } from "../ds/ToastHost";
+import { clearOutput, outputKey, setOutput, useOutput } from "./checksOutput";
 import { appendOutput, checkActions, checkState, failingChangedFiles, fixPrompt, parseFileRefs, resolveRefPath, splitLineRefs, stripAnsi, type CheckState, type FileRef } from "./checksModel";
 import { useIde } from "./IdeContext";
 import { revealLine, setActionFailing } from "./ideSignals";
@@ -23,34 +24,13 @@ import { IdeIconButton, IdeTextButton } from "./ideUi";
 import { useAgentSend } from "./ReviewDraft";
 import { rowBackground } from "./rowStyle";
 
-// Output per action lives outside React: a socket feeds it, the open pane subscribes.
-const outputs = new Map<string, string>();
-const listeners = new Set<() => void>();
-let version = 0;
-const outputKey = (sessionId: string, actionId: string) => `${sessionId}/${actionId}`;
-function setOutput(key: string, text: string) {
-  outputs.set(key, text);
-  version += 1;
-  listeners.forEach((listener) => listener());
-}
-function useOutput(key: string | null): string {
-  useSyncExternalStore(
-    (listener) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    () => version,
-    () => version,
-  );
-  return key ? (outputs.get(key) ?? "") : "";
-}
-
 /** Attaches to the action's terminal and keeps its output, for as long as the panel is open. */
 function useActionCapture(sessionId: string, action: ProjectAction, baseUrl: string | null) {
   useEffect(() => {
     if (!baseUrl || !action.terminal_id) return;
     const key = outputKey(sessionId, action.id);
     let text = "";
+    clearOutput(key);
     let socket: TerminalSocket | null = null;
     try {
       socket = openTerminalSocket(

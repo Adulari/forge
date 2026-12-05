@@ -144,6 +144,12 @@ impl Presenter for HeadlessPresenter {
                                 forge_types::JobNotice::Dropped(n) => {
                                     out!("  ⚙ {n} earlier job notice(s) dropped");
                                 }
+                                forge_types::JobNotice::Match(hit) => {
+                                    out!("  ⚙ {}", hit.summary());
+                                    for l in &hit.tail {
+                                        out!("      {}", clean(l));
+                                    }
+                                }
                                 forge_types::JobNotice::Exit(exit) => {
                                     out!("  ⚙ {}", exit.summary());
                                     for l in &exit.tail {

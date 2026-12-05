@@ -704,11 +704,10 @@ fn cancelled_text(d: &DispatchView) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::args::{Cli, Command};
-    use clap::Parser;
+    use crate::cli::args::Command;
 
     fn parse(args: &[&str]) -> (DispatchCmd, Option<String>, Option<String>) {
-        let cli = Cli::try_parse_from(std::iter::once("forge").chain(args.iter().copied()))
+        let cli = crate::cli::try_parse_cli(std::iter::once("forge").chain(args.iter().copied()))
             .unwrap_or_else(|e| panic!("{args:?} should parse: {e}"));
         match cli.command {
             Some(Command::Dispatch { cmd, url, token }) => (cmd, url, token),
@@ -717,7 +716,7 @@ mod tests {
     }
 
     fn rejects(args: &[&str]) -> bool {
-        Cli::try_parse_from(std::iter::once("forge").chain(args.iter().copied())).is_err()
+        crate::cli::try_parse_cli(std::iter::once("forge").chain(args.iter().copied())).is_err()
     }
 
     #[test]

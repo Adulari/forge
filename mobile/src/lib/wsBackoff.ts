@@ -15,3 +15,9 @@ export function backoffDelay(attempt: number, random: () => number = Math.random
 export function shouldRediscover(failedAttempts: number): boolean {
   return failedAttempts > 0 && failedAttempts % REDISCOVER_EVERY_FAILURES === 0;
 }
+
+/** Going to the background pauses a live socket; a session the host closed stays closed (there is
+ * nothing to resume, and coming back to the foreground must not show "paused" for it). */
+export function stateOnBackground<T extends string>(current: T, closed: T, paused: T): T {
+  return current === closed ? current : paused;
+}

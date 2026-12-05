@@ -21,7 +21,7 @@ import { useToast } from "../ds/ToastHost";
 import { sendToAgent } from "./agentBridge";
 import { useIde } from "./IdeContext";
 import { useLatest } from "./useLatest";
-import { onIdeSendReview } from "./ideEvents";
+import { onIdeSendReview, setCommentComposerOpen } from "./ideEvents";
 import { buildReviewPrompt, buildSingleCommentPrompt, draftLabel, groupDraftByFile } from "./reviewDraft";
 import { IdeIconButton, IdeTextButton, Keycap } from "./ideUi";
 
@@ -61,6 +61,7 @@ export function CommentComposer({
   const toast = useToast();
   const send = useAgentSend();
   const [text, setText] = useState("");
+  useEffect(() => setCommentComposerOpen(), []);
   const { selection } = target;
   const make = (): ReviewComment | null => {
     const body = text.trim();

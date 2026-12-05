@@ -5,14 +5,16 @@ import {
   fingerprint,
   flattenQueue,
   isReviewed,
+  isRowReviewed,
   markReviewed,
+  migrateReviewed,
   nextToReview,
   pruneReviewed,
   reviewKey,
   stepQueue,
-  unmarkReviewed,
   type ChangedFile,
   type QueueAgent,
+  unmarkReviewed,
 } from "./changeQueueModel";
 
 const file = (path: string, extra: Partial<ChangedFile> = {}): ChangedFile => ({
@@ -167,5 +169,30 @@ describe("fingerprint", () => {
   it("is stable and sensitive to content and boundaries", () => {
     expect(fingerprint(["a", "b"])).toBe(fingerprint(["a", "b"]));
     expect(fingerprint(["ab"])).not.toBe(fingerprint(["a", "b"]));
+  });
+});
+
+describe("isRowReviewed", () => {
+  it("is true for a reviewed file whose tier is shadowed by a waiting agent", () => {
+    const marks = markReviewed({}, "a", "x.ts", "h-x.ts");
+    const [group] = buildQueue({ agents: [agent("a", [file("x.ts")], { waiting: true })], marks, scope: null });
+    expect(group.rows[0].tier).toBe("waiting");
+    expect(isRowReviewed(marks, group.rows[0])).toBe(true);
+    expect(isRowReviewed({}, group.rows[0])).toBe(false);
+  });
+});
+
+describe("migrateReviewed", () => {
+  const live = (entries: Record<string, Record<string, string>>) => new Map(Object.entries(entries).map(([s, f]) => [s, new Map(Object.entries(f))]));
+  it("moves a mark with its file when the same path at the same hash is now listed under another session", () => {
+    const marks = markReviewed({}, "a", "x.ts", "h1");
+    const next = migrateReviewed(marks, live({ a: { "x.ts": "h1" }, b: {} }), live({ a: {}, b: { "x.ts": "h1" } }));
+    expect(isReviewed(next, "b", "x.ts", "h1")).toBe(true);
+    expect(isReviewed(next, "a", "x.ts", "h1")).toBe(false);
+  });
+  it("leaves a mark alone when the content changed or the file simply left", () => {
+    const marks = markReviewed({}, "a", "x.ts", "h1");
+    expect(migrateReviewed(marks, live({ a: { "x.ts": "h1" }, b: {} }), live({ a: {}, b: { "x.ts": "h2" } }))).toBe(marks);
+    expect(migrateReviewed(marks, live({ a: { "x.ts": "h1" } }), live({ a: {} }))).toBe(marks);
   });
 });

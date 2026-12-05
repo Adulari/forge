@@ -18,6 +18,8 @@ export interface ClaudeExportReply {
   /** What resumes the conversation in Claude Code, e.g. `claude --resume <id>`. */
   command: string;
   warning?: string;
+  /** Both sides had new turns: `cc_session_id` is a new Claude Code session; the old one is untouched. */
+  diverged?: boolean;
 }
 
 export interface ClaudeContinueReply {
@@ -26,6 +28,8 @@ export interface ClaudeContinueReply {
   mode: "imported" | "synced";
   appended: number;
   warning?: string;
+  /** Both sides had new turns: `session_id` is a new Forge session; the old one is untouched. */
+  diverged?: boolean;
 }
 
 /** The daemon terminal Claude Code runs in, so it never types into a shell already busy elsewhere. */
@@ -46,17 +50,32 @@ export function copyableCommand(reply: Pick<ClaudeExportReply, "cwd" | "command"
 
 // --- the command a terminal types once its shell is attached -------------------------------
 
-const pending = new Map<string, string>();
+interface Pending {
+  command: string;
+  at: number;
+}
+
+const pending = new Map<string, Pending>();
+/** Terminals that were already handed a command this run: they may now be a running Claude Code. */
+const handed = new Set<string>();
+
+/** A queued line nobody attached to take within this long is stale, not something to type later. */
+export const INITIAL_COMMAND_TTL_MS = 20_000;
 
 const waiting = new Set<(sessionId: string, terminalId: string) => void>();
 
 const pendingKey = (sessionId: string, terminalId: string) => `${sessionId}\u0000${terminalId}`;
 
 /** Remember a line for the terminal to type as soon as it attaches (once). A terminal that is
- * already attached hears about it through [`onInitialCommand`] and types it right away. */
-export function queueInitialCommand(sessionId: string, terminalId: string, command: string): void {
-  pending.set(pendingKey(sessionId, terminalId), command);
+ * already attached hears about it through [`onInitialCommand`] and types it right away. Returns
+ * false, queuing nothing, when this terminal already got a command: typing again would land in
+ * whatever is running there (a Claude Code prompt), not in a shell. */
+export function queueInitialCommand(sessionId: string, terminalId: string, command: string, now = Date.now()): boolean {
+  const key = pendingKey(sessionId, terminalId);
+  if (handed.has(key)) return false;
+  pending.set(key, { command, at: now });
   for (const listener of waiting) listener(sessionId, terminalId);
+  return true;
 }
 
 export function onInitialCommand(listener: (sessionId: string, terminalId: string) => void): () => void {
@@ -67,11 +86,18 @@ export function onInitialCommand(listener: (sessionId: string, terminalId: strin
 }
 
 /** The queued line for this terminal, removed so it is typed exactly once. */
-export function takeInitialCommand(sessionId: string, terminalId: string): string | null {
+export function takeInitialCommand(sessionId: string, terminalId: string, now = Date.now()): string | null {
   const key = pendingKey(sessionId, terminalId);
-  const command = pending.get(key) ?? null;
+  const entry = pending.get(key) ?? null;
   pending.delete(key);
-  return command;
+  if (!entry || now - entry.at > INITIAL_COMMAND_TTL_MS) return null;
+  handed.add(key);
+  return entry.command;
+}
+
+/** A command that was taken but never typed (no terminal to open) frees the terminal again. */
+export function releaseInitialCommand(sessionId: string, terminalId: string): void {
+  handed.delete(pendingKey(sessionId, terminalId));
 }
 
 // --- the picker ----------------------------------------------------------------------------
@@ -105,10 +131,18 @@ export function claudePickerRows(items: readonly ImportCandidate[], query: strin
     .sort((a, b) => b.modified - a.modified || a.id.localeCompare(b.id));
 }
 
-export function continueToast(reply: Pick<ClaudeContinueReply, "mode" | "appended">): string {
+export function continueToast(reply: Pick<ClaudeContinueReply, "mode" | "appended" | "diverged">): string {
+  if (reply.diverged) return "Both sides had new turns: opened a new session from Claude Code's version";
   if (reply.mode === "imported") return "Imported from Claude Code";
   if (reply.appended === 0) return "Already up to date";
   return `Synced ${reply.appended} new ${reply.appended === 1 ? "turn" : "turns"} from Claude Code`;
+}
+
+/** What the toast says after handing a session to Claude Code. */
+export function exportToast(reply: Pick<ClaudeExportReply, "diverged">): string {
+  return reply.diverged
+    ? "Both sides had new turns: opened a new Claude Code session from Forge's version"
+    : "Opening Claude Code in the terminal";
 }
 
 /** The scan row for a Claude Code conversation, by its Forge session. */

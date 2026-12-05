@@ -30,9 +30,12 @@ The line is printed once, then this process is replaced by `forge chat --resume 
 Interactive Claude Code sessions of this directory are found under
 `$CLAUDE_CONFIG_DIR/projects` (default `~/.claude/projects`), in the directory named after the
 working directory with every non-alphanumeric character replaced by `-`. A session counts as
-interactive when its first entry says `entrypoint` other than `sdk-*` and it never names an
-`mcp__forge__*` tool: Forge's own claude-cli bridge writes `sdk-cli` transcripts into that same
-directory and they are never taken for your session.
+interactive when its first entry says `entrypoint` other than `sdk-*` and it never calls one of the
+bridge's `mcp__forge__shell`, `read_file`, `write_file`, `edit_file`, `glob`, `search`, `web_fetch`
+or `web_search` tools: Forge's own claude-cli bridge writes `sdk-cli` transcripts into that same
+directory and they are never taken for your session. (A transcript Forge itself exports spells those
+tools Claude's way and may still name Forge-only ones, `mcp__forge__spawn_agents` for instance, so
+it stays a session you can switch back to.)
 
 * Only one tool has a session here: that one is the source.
 * Both, and unrelated: the more recently active is the source.
@@ -101,8 +104,16 @@ written last line is left for the next sync.
   interactive `claude` names its id on the command line, or its transcript was written in the last 5
   seconds while one runs in its directory (print-mode `claude -p` runs, which Forge's bridge starts
   for every turn, do not count).
-* If both sides gained turns, the hop still happens: the incoming turns follow the other side's
-  newest entry, a one-line warning says both sides changed, and nothing is dropped.
+* If both sides gained turns since the last switch, nothing is hopped in place. Going to Forge, Claude
+  Code's version is imported as a NEW Forge session (linked from now on) and your Forge turns stay in
+  the old one: "both sides had new turns; opened a new Forge session from Claude Code's version, your
+  Forge turns stay in <id>". Going to Claude Code, Forge's version is written to a NEW Claude Code
+  session (a fresh transcript with the whole Forge conversation, linked from now on) and the old
+  Claude Code session is left byte for byte as it was. Nothing is renumbered or dropped and both
+  versions stay reachable; the two never merge, so pick one to carry on in.
+* The daemon routes and `/continue-claude` refuse (409 / an error) while Claude Code looks open on
+  the session, the same check the command line makes, so a turn mid tool call is never copied half
+  way. The check uses the working directory the transcript itself records.
 * Nothing is written on `--dry-run` or when a hop fails part-way: new Claude Code files appear by
   rename, appends are one complete-lines write, and Forge writes happen in one transaction.
 
@@ -113,7 +124,9 @@ written last line is left for the next sync.
 * Claude Code's `preservedSegment` after a compaction is only followed when it falls in the range
   read; otherwise the session is re-imported as a new Forge session.
 * A project path longer than 200 characters needs Claude Code to have created its directory first
-  (its name carries a hash this tool does not reproduce).
+  (its name carries a hash this tool does not reproduce); the directory is only taken when a
+  transcript in it records exactly that working directory.
+* Entries appended to an existing transcript are never stamped earlier than its newest entry.
 
 ## From every surface
 
@@ -126,7 +139,9 @@ written last line is left for the next sync.
   while Claude Code has the transcript open.
   `POST /api/claude/sessions/{cc_id}/continue` brings a Claude Code session into Forge: a linked one
   gets only its new turns appended (`mode: "synced"`), an unknown one is imported
-  (`mode: "imported"`); it returns `{session_id, mode, appended}`. Over Forge Anywhere these are the
+  (`mode: "imported"`); it returns `{session_id, mode, appended, diverged}`. `diverged: true` (also on the POST above, next to
+  `cc_session_id`) means both sides had new turns and the id is a new session, see Safety; `warning`
+  carries the one-line message. The desktop and phone toasts say so. Over Forge Anywhere these are the
   bridge routes `session_claude`, `export_session_claude`, `continue_claude_session`.
 * **Desktop**: "Continue in Claude Code" (session header menu, IDE agent panel header, palette,
   sidebar context menu) calls the POST, opens the built-in terminal (the IDE bottom panel's Terminal

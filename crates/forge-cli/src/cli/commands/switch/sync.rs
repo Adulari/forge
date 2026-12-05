@@ -20,6 +20,8 @@ const TITLE_MAX_CHARS: usize = 80;
 pub(crate) struct ExportReport {
     pub(crate) cc_session_id: String,
     pub(crate) warning: Option<String>,
+    /// Both sides had turns the other lacked, so the conversation went to a new session.
+    pub(crate) diverged: bool,
 }
 
 fn title_for(meta: &forge_store::SessionMeta) -> Option<String> {
@@ -134,6 +136,7 @@ pub(crate) fn export_to_claude_in(
         .last()
         .map_or(link.forge_synced_seq, |r| r.seq.max(link.forge_synced_seq));
 
+    let floor_ms = cc_fs::last_timestamp_ms(&path).unwrap_or(0);
     let mut leaf = link.cc_last_uuid.clone();
     let mut cc_gained = false;
     if len < link.cc_synced_bytes as u64 {
@@ -152,6 +155,7 @@ pub(crate) fn export_to_claude_in(
         cwd: &meta.cwd,
         version,
         git_branch: branch.as_deref(),
+        floor_ms,
     };
     let exported = build_entries(
         &ctx,
@@ -168,11 +172,27 @@ pub(crate) fn export_to_claude_in(
         return Ok(ExportReport {
             cc_session_id: link.cc_session_id,
             warning: None,
+            diverged: false,
         });
     }
-    let warning = cc_gained.then(|| {
-        "both sides changed since the last switch: Claude Code's newer entries stay on its side; Forge's new turns follow them".to_string()
-    });
+    if cc_gained {
+        // Appending would bury Claude Code's newer turns under Forge's (or the reverse): keep
+        // both versions and give Forge's its own Claude Code session.
+        let mut report = export_new(
+            store,
+            &meta,
+            projects,
+            version,
+            branch.as_deref(),
+            summary.as_deref(),
+        )?;
+        report.warning = Some(format!(
+            "both sides had new turns; wrote a new Claude Code session {} from Forge's version, your Claude Code turns stay in {}",
+            report.cc_session_id, link.cc_session_id
+        ));
+        report.diverged = true;
+        return Ok(report);
+    }
     let new_len = append_lines(&path, &exported.bytes())?;
     store.write_cc_link(&CcLink {
         cc_synced_bytes: new_len as i64,
@@ -184,7 +204,8 @@ pub(crate) fn export_to_claude_in(
     })?;
     Ok(ExportReport {
         cc_session_id: link.cc_session_id,
-        warning,
+        warning: None,
+        diverged: false,
     })
 }
 
@@ -204,6 +225,7 @@ fn export_new(
         cwd: &meta.cwd,
         version,
         git_branch: branch,
+        floor_ms: 0,
     };
     let title = title_for(meta);
     let Exported { lines, last_uuid } = build_entries(&ctx, None, title.as_deref(), summary, &rows);
@@ -230,6 +252,7 @@ fn export_new(
     Ok(ExportReport {
         cc_session_id: cc_id,
         warning: None,
+        diverged: false,
     })
 }
 
@@ -242,6 +265,8 @@ pub(crate) enum Mirrored {
     Unchanged,
     /// The Claude Code side could not be followed incrementally; imported afresh.
     Reimported,
+    /// Both sides had new turns: Claude Code's version became a new Forge session.
+    Diverged,
 }
 
 #[derive(Debug)]
@@ -317,10 +342,21 @@ pub(crate) fn mirror_from_claude(store: &Store, path: &Path, mode: &str) -> Resu
     if tail.has_unresolved_preserved_segment() {
         return reimport("Claude Code compacted this session and kept earlier turns verbatim");
     }
+    if !tail.is_empty()
+        && store.mirrorable_rows_after(&link.forge_session_id, link.forge_synced_seq)? > 0
+    {
+        let report = import_transcript(store, path, &import_args(path), mode)?;
+        return Ok(MirrorReport {
+            forge_id: report.session_id,
+            kind: Mirrored::Diverged,
+            warning: Some(format!(
+                "both sides had new turns; opened a new Forge session from Claude Code's version, your Forge turns stay in {}",
+                link.forge_session_id
+            )),
+        });
+    }
     let compact = tail.has_boundary();
     let summary = if compact { tail.summary()? } else { None };
-    let forge_gained =
-        store.mirrorable_rows_after(&link.forge_session_id, link.forge_synced_seq)? > 0;
     let mut pushed = 0usize;
     let mut failure: Option<anyhow::Error> = None;
     let updated = store.mirror_into_session_with(&link, &advance, compact, |sink| {
@@ -350,9 +386,6 @@ pub(crate) fn mirror_from_claude(store: &Store, path: &Path, mode: &str) -> Resu
         Ok(l) => l,
         Err(e) => return Err(failure.take().unwrap_or_else(|| e.into())),
     };
-    let warning = (forge_gained && pushed > 0).then(|| {
-        "both sides changed since the last switch: Forge's newer turns stay on its side; Claude Code's new turns follow them".to_string()
-    });
     Ok(MirrorReport {
         forge_id: updated.forge_session_id,
         kind: if pushed == 0 {
@@ -360,6 +393,6 @@ pub(crate) fn mirror_from_claude(store: &Store, path: &Path, mode: &str) -> Resu
         } else {
             Mirrored::Appended(pushed)
         },
-        warning,
+        warning: None,
     })
 }

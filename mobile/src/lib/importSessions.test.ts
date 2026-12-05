@@ -14,6 +14,9 @@ import {
   conversationAge,
   filterCandidates,
   folderOptions,
+  hiddenSelectionCount,
+  selectionSubtitle,
+  importInBatches,
   importButtonLabel,
   importToast,
   itemKey,
@@ -178,5 +181,50 @@ describe("Claude Code settings rows", () => {
       ]).tone,
     ).toBe("warn");
     expect(configToast([{ id: "a", result: "present", error: null }]).message).toBe("Nothing new imported");
+  });
+});
+
+describe("importInBatches", () => {
+  const items = Array.from({ length: 120 }, (_, i) => ({ agent: "claude" as const, id: `c${i}` }));
+  const ok = (n: number) => ({ results: [], imported: n, skipped: 0, failed: 0 });
+  it("keeps what earlier batches imported when a later batch fails", async () => {
+    let calls = 0;
+    const reply = await importInBatches(items, async (batch) => {
+      calls += 1;
+      if (calls === 2) throw new Error("timeout");
+      return ok(batch.length);
+    });
+    expect(reply.imported).toBe(50);
+    expect(reply.failed).toBe(70);
+    expect(calls).toBe(2);
+  });
+  it("rethrows when nothing came over", async () => {
+    await expect(importInBatches(items, async () => { throw new Error("down"); })).rejects.toThrow("down");
+  });
+  it("passes every item through when all goes well", async () => {
+    const reply = await importInBatches(items, async (batch) => ok(batch.length));
+    expect(reply.imported).toBe(120);
+  });
+  it("hands the batch index over and still makes one call for a settings-only import", async () => {
+    const seen: number[] = [];
+    await importInBatches(items, async (batch, index) => { seen.push(index); return ok(batch.length); });
+    expect(seen).toEqual([0, 1, 2]);
+    let calls = 0;
+    await importInBatches([], async () => { calls += 1; return ok(0); }, true);
+    expect(calls).toBe(1);
+    await importInBatches([], async () => { calls += 1; return ok(0); });
+    expect(calls).toBe(1);
+  });
+});
+
+describe("selection vs filters", () => {
+  it("counts selected conversations the filters hide and says they are still imported", () => {
+    const a = row({ id: "a" });
+    const b = row({ id: "b", agent: "codex" });
+    const selected = new Set([itemKey(a), itemKey(b)]);
+    expect(hiddenSelectionCount([a], selected)).toBe(1);
+    expect(selectionSubtitle(2, 1, 5)).toBe("2 selected, 1 hidden by filters (still imported)");
+    expect(selectionSubtitle(2, 0, 5)).toBe("2 selected");
+    expect(selectionSubtitle(0, 0, 5)).toBe("5 not yet in Forge");
   });
 });

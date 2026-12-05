@@ -34,6 +34,8 @@ pub struct StripRow {
 pub struct SessionStrip {
     pub enabled: bool,
     rows: Vec<StripRow>,
+    /// Index of the first row on the strip; moves so the session this chat is stays on screen.
+    first: usize,
     /// The daemon could not be reached on the last refresh.
     pub offline: bool,
 }
@@ -63,13 +65,26 @@ impl SessionStrip {
             .collect();
     }
 
-    /// The row Alt+`n` (1-based) selects.
+    /// Slide the window of nine so the row for `own_id` is inside it.
+    pub fn follow(&mut self, own_id: &str) {
+        let max_first = self.rows.len().saturating_sub(MAX_SLOTS);
+        self.first = self.first.min(max_first);
+        if let Some(at) = self.rows.iter().position(|r| r.id == own_id) {
+            if at < self.first {
+                self.first = at;
+            } else if at >= self.first + MAX_SLOTS {
+                self.first = at + 1 - MAX_SLOTS;
+            }
+        }
+    }
+
+    /// The row Alt+`n` (1-based) selects, counted from the first row on the strip.
     pub fn slot(&self, n: u8) -> Option<&StripRow> {
         let index = usize::from(n).checked_sub(1)?;
         if index >= MAX_SLOTS {
             return None;
         }
-        self.rows.get(index)
+        self.rows.get(self.first + index)
     }
 
     /// How many sessions wait on the person.
@@ -133,7 +148,13 @@ pub fn render_strip(
     // Leave room for the overflow chip so the last entry never pushes it off the row.
     let reserve = 6usize;
     let mut shown = 0usize;
-    for (i, row) in strip.rows.iter().take(MAX_SLOTS).enumerate() {
+    for (i, row) in strip
+        .rows
+        .iter()
+        .skip(strip.first)
+        .take(MAX_SLOTS)
+        .enumerate()
+    {
         let (mark, mark_style) = if row.waiting {
             (glyphs.live_dot.to_string(), styles::warn())
         } else if row.busy {
@@ -185,6 +206,25 @@ pub fn render_strip(
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn the_strip_slides_to_keep_this_session_on_screen() {
+        let mut strip = SessionStrip {
+            enabled: true,
+            ..SessionStrip::default()
+        };
+        let fleet: Vec<FleetRow> = (0..12)
+            .map(|i| row(&format!("id{i}"), &format!("s{i}"), false, false))
+            .collect();
+        strip.set_fleet(&fleet);
+        strip.follow("id11");
+        assert_eq!(strip.slot(9).unwrap().id, "id11");
+        assert_eq!(strip.slot(1).unwrap().id, "id3");
+        let text = screen(&strip, "id11", 120);
+        assert!(text.contains("s11"), "{text}");
+        strip.follow("id0");
+        assert_eq!(strip.slot(1).unwrap().id, "id0");
+    }
     use ratatui::Terminal;
 
     fn row(id: &str, title: &str, busy: bool, waiting: bool) -> FleetRow {
@@ -278,5 +318,38 @@ mod tests {
         assert!(screen(&strip, "x", 60).contains("none other running"));
         strip.offline = true;
         assert!(screen(&strip, "x", 60).contains("not reachable"));
+    }
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    #[test]
+    fn drawing_never_panics_at_any_width() {
+        let mut strip = SessionStrip {
+            enabled: true,
+            ..SessionStrip::default()
+        };
+        let fleet: Vec<FleetRow> = (0..14)
+            .map(|i| FleetRow {
+                id: format!("id{i}"),
+                title: "漢字 long title that needs clipping ".repeat(2),
+                busy: i % 2 == 0,
+                waiting: i % 3 == 0,
+                ..FleetRow::default()
+            })
+            .collect();
+        strip.set_fleet(&fleet);
+        strip.follow("id13");
+        for w in 0..200u16 {
+            for h in 0..3u16 {
+                let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+                term.draw(|f| render_strip(f, f.area(), &strip, "id13", 5))
+                    .unwrap();
+            }
+        }
     }
 }

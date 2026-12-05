@@ -7,12 +7,13 @@ export function filterSessions(
   search: string,
   needsYouOnly = false,
 ): SessionRow[] {
-  const needle = search.trim().toLocaleLowerCase();
+  const fold = (value: string) => value.normalize("NFC").toLocaleLowerCase();
+  const needle = fold(search.trim());
   return sessions.filter((row) => {
     if (needsYouOnly && !row.waiting) return false;
     if (!needle) return true;
     const status = row.waiting ? "waiting" : row.busy ? "busy" : "idle";
-    return [row.title, row.cwd, status].some((value) => value.toLocaleLowerCase().includes(needle));
+    return [row.title, row.cwd, status].some((value) => fold(value).includes(needle));
   });
 }
 

@@ -113,10 +113,16 @@ fn take_all(st: &mut State) -> Vec<String> {
 fn render(exit: &JobExit) -> String {
     let command =
         forge_types::truncate_ellipsis(exit.command.lines().next().unwrap_or(""), COMMAND_CHARS);
-    let mut text = format!(
-        "[background job {} `{command}` exited {}]",
-        exit.pid, exit.code
-    );
+    let mut text = match &exit.matched {
+        Some(hit) => format!(
+            "[background job {} matched \"{}\"]\n{}",
+            exit.pid, hit.pattern, hit.line
+        ),
+        None => format!(
+            "[background job {} `{command}` exited {}]",
+            exit.pid, exit.code
+        ),
+    };
     let tail = exit.tail.trim();
     if !tail.is_empty() {
         let start = tail.len().saturating_sub(TAIL_CHARS);
@@ -161,7 +167,21 @@ mod tests {
             command: "npm run dev\nsecond".into(),
             code,
             tail: tail.into(),
+            matched: None,
         }
+    }
+
+    #[test]
+    fn a_watch_match_renders_the_pattern_the_line_and_a_tail() {
+        let mut e = exit(7, 0, "one\ntwo");
+        e.matched = Some(forge_tools::JobMatch {
+            pattern: "READY".into(),
+            line: "server READY".into(),
+        });
+        assert_eq!(
+            render(&e),
+            "[background job 7 matched \"READY\"]\nserver READY\nlast lines:\none\ntwo"
+        );
     }
 
     #[test]

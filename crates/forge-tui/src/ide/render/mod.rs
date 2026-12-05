@@ -196,7 +196,7 @@ pub fn draw(app: &mut IdeApp, frame: &mut Frame) {
         hits.push((area, Hit::Overlay));
     }
     if app.help_open {
-        help::draw(frame, area);
+        help::draw(frame, area, app.help_scroll);
         hits.push((area, Hit::Overlay));
     }
     app.hits = hits;

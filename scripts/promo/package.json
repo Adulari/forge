@@ -19,5 +19,8 @@
   "devDependencies": {
     "@types/react": "19.2.2",
     "typescript": "5.9.3"
+  },
+  "overrides": {
+    "ws": "8.23.0"
   }
 }

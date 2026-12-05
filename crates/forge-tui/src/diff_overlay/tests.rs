@@ -261,3 +261,17 @@ fn the_confirmation_replaces_the_key_hints() {
     o.key(KeyKind::Char('x'));
     assert!(draw(&o, 100, 12).contains("y/n"));
 }
+
+#[test]
+fn drawing_never_panics_at_any_small_size() {
+    let mut o = opened();
+    for _ in 0..3 {
+        for w in 0..60u16 {
+            for h in 0..14u16 {
+                draw(&o, w, h);
+            }
+        }
+        o.key(KeyKind::Down);
+        o.key(KeyKind::Enter);
+    }
+}

@@ -19,6 +19,7 @@ const TAB_BADGE_PREFIX = /^\(\d+\)\s+/;
 
 let tabBadgeEnabled = false;
 let tabBadgeHydrated = false;
+let tabBadgeTouched = false;
 const tabBadgeListeners = new Set<() => void>();
 /** Captured before the first badge is ever written, so a re-render can't badge a badged title. */
 let baseDocumentTitle: string | null = null;
@@ -32,8 +33,28 @@ function subscribeTabBadge(listener: () => void): () => void {
 
 /** Publish a new preference value to every mounted reader. Does not persist — see `setTabBadge`. */
 export function publishTabBadge(value: boolean) {
+  tabBadgeTouched = true;
+  setTabBadgeValue(value);
+}
+
+function setTabBadgeValue(value: boolean) {
   tabBadgeEnabled = value;
   for (const listener of tabBadgeListeners) listener();
+}
+
+/** What storage held. A toggle made while it was still being read is newer and wins. */
+export function applyStoredTabBadge(raw: string | null) {
+  if (!tabBadgeTouched) setTabBadgeValue(raw === "true");
+}
+
+export function resetTabBadgeForTests() {
+  tabBadgeEnabled = false;
+  tabBadgeTouched = false;
+  tabBadgeHydrated = false;
+}
+
+export function tabBadgeEnabledNow(): boolean {
+  return tabBadgeEnabled;
 }
 
 /** Persist the preference. The caller publishes optimistically and rolls back on failure. */
@@ -50,7 +71,7 @@ export function useTabBadgePreference(): boolean {
   useEffect(() => {
     if (tabBadgeHydrated) return;
     tabBadgeHydrated = true;
-    void AsyncStorage.getItem(TAB_BADGE_KEY).then((raw) => publishTabBadge(raw === "true"));
+    void AsyncStorage.getItem(TAB_BADGE_KEY).then(applyStoredTabBadge);
   }, []);
   return enabled;
 }

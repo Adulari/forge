@@ -115,6 +115,10 @@ system prompt's version-control paragraph (`commit_policy.rs`) and silences the 
 reminders for anything but `unit`. The never-push rule is kept by every policy. Setting any value
 explicitly overrides the `auto` choice. See `commit-discipline.md` for why `request` exists.
 
+## Claude Code plugins
+
+`forge plugin install <directory-or-git-url>` installs a Claude Code plugin (skills, commands, agents; hooks only with `--hooks`; MCP servers are listed with the `forge mcp add` command, not added). `forge import claude` lists the plugins found under `~/.claude/plugins` with the command to install each. See [claude-code-plugins.md](claude-code-plugins.md).
+
 ## Logged-in browser attach
 
 Built: `[browser] attach = "http://127.0.0.1:9222"` (alias `cdp_url`, env `FORGE_BROWSER_CDP`) makes

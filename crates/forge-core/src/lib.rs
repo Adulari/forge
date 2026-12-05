@@ -224,6 +224,7 @@ mod user_shell;
 pub use user_shell::UserShellRun;
 pub mod wakeup;
 pub(crate) use tool_output::tool_detail;
+pub mod git_guard;
 pub mod project_ops;
 pub mod project_registry;
 pub mod remote_url;

@@ -54,6 +54,12 @@ pub(crate) fn parse_rfc3339(text: &str) -> Option<i64> {
     Some(at.as_second() - i64::from(at.subsec_nanosecond() < 0))
 }
 
+/// Epoch milliseconds of an RFC 3339 timestamp.
+pub(crate) fn parse_rfc3339_millis(text: &str) -> Option<i64> {
+    let at: Timestamp = text.parse().ok()?;
+    Some(at.as_millisecond())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -184,7 +184,9 @@ fn pending_paths(root: &Path) -> Result<Vec<Pending>, String> {
             continue;
         }
         let (x, y) = (entry.as_bytes()[0], entry.as_bytes()[1]);
-        let path = &entry[3..];
+        let Some(path) = entry.get(3..) else {
+            return Err(format!("unreadable git status record {entry:?}"));
+        };
         if matches!(x, b'R' | b'C') {
             fields.next();
         }
@@ -654,7 +656,7 @@ pub(crate) async fn ship_session(
         let commit_root = root.clone();
         let commit_message = message.clone();
         let committed = tokio::task::spawn_blocking(move || {
-            git_raw(
+            git_raw_hooked(
                 &commit_root,
                 &["commit", "-m", commit_message.as_str(), "--"],
             )?;

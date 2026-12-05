@@ -70,5 +70,7 @@ fn report_json(r: &ChannelReport) -> serde_json::Value {
 async fn list_notices(Query(q): Query<HashMap<String, String>>) -> Response {
     let after = q.get("after").and_then(|v| v.parse().ok()).unwrap_or(0);
     let (items, latest) = notices::since(after);
-    json_response(&serde_json::json!({ "notices": items, "latest": latest }))
+    json_response(
+        &serde_json::json!({ "notices": items, "latest": latest, "boot": notices::boot() }),
+    )
 }

@@ -203,8 +203,15 @@ fn goal_control(arg: &str) -> Option<GoalControl> {
     }
 }
 
-/// `/loop <task> [--gate "<cmd>"]... [--max-tokens N] [--max-minutes N]`
+/// `/loop <task> [--gate "<cmd>"]... [--max-tokens N] [--max-minutes N]`, or Claude Code's
+/// `/loop <N>[smhd] <prompt>`, which is `/heartbeat every <N>[smhd] <prompt>`.
 pub(crate) fn loop_action(arg: &str) -> CommandAction {
+    if let Some((interval, prompt)) = leading_interval(arg) {
+        return CommandAction::Heartbeat(crate::heartbeat_args::HeartbeatAction::Every {
+            interval: interval.to_string(),
+            prompt: prompt.to_string(),
+        });
+    }
     let Ok((prompt, gates, max_tokens, max_minutes)) = parse_autonomy_options(arg) else {
         return bad_budget("/loop", arg);
     };
@@ -214,6 +221,16 @@ pub(crate) fn loop_action(arg: &str) -> CommandAction {
         max_tokens,
         max_minutes,
     }
+}
+
+fn leading_interval(arg: &str) -> Option<(&str, &str)> {
+    let (first, rest) = arg.trim_start().split_once(char::is_whitespace)?;
+    let (digits, unit) = first.split_at(first.len().checked_sub(1)?);
+    let valid = !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && matches!(unit, "s" | "m" | "h" | "d");
+    let rest = rest.trim();
+    (valid && !rest.is_empty()).then_some((first, rest))
 }
 
 /// Parse the `/loop`/`/goal`-shared autonomous-gate/budget options out of a raw arg string:

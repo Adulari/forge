@@ -435,13 +435,15 @@ pub(crate) fn repo_relative(raw: &str) -> Result<String, String> {
     if path.is_absolute() {
         return Err("path must be relative to the repository root".to_string());
     }
-    for component in path.components() {
+    // Backslashes become separators below, so a `..` hidden between two of them counts too.
+    let slashed = trimmed.replace('\\', "/");
+    for component in Path::new(&slashed).components() {
         match component {
             std::path::Component::Normal(_) | std::path::Component::CurDir => {}
             _ => return Err("path must stay inside the repository".to_string()),
         }
     }
-    Ok(trimmed.replace('\\', "/"))
+    Ok(slashed)
 }
 
 fn repo_relative_all(raw: &[String]) -> Result<Vec<String>, String> {
@@ -459,8 +461,27 @@ fn no_such_session() -> Response {
 /// Run `git -C <root> <args>` and return raw (untrimmed) stdout — the diff routes need the exact
 /// bytes, which [`git_stdout`]'s trim would corrupt.
 fn git_raw(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let mut full = vec!["--literal-pathspecs", "-C", root.to_str().unwrap_or(".")];
-    full.extend_from_slice(args);
+    git_raw_with(root, args, false)
+}
+
+/// [`git_raw`] for the operations whose hooks the user relies on (commit, switch).
+fn git_raw_hooked(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    git_raw_with(root, args, true)
+}
+
+/// The repository's own config can name a program for `core.fsmonitor`, hooks, or a diff driver;
+/// reads never run them (see [`forge_core::git_guard`]).
+fn git_raw_with(root: &Path, args: &[&str], hooks: bool) -> Result<Vec<u8>, String> {
+    let mut full: Vec<String> = forge_core::git_guard::config_args(hooks)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    full.extend([
+        "--literal-pathspecs".into(),
+        "-C".into(),
+        root.to_str().unwrap_or(".").into(),
+    ]);
+    full.extend(forge_core::git_guard::with_diff_flags(args));
     let out = std::process::Command::new("git")
         .args(&full)
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -639,10 +660,13 @@ fn untracked_as_new_file_diffs(dir: &Path) -> String {
         }
         let Ok(output) = std::process::Command::new("git")
             .current_dir(dir)
+            .args(forge_core::git_guard::config_args(false))
             .args([
                 "-c",
                 "core.quotePath=false",
                 "diff",
+                "--no-ext-diff",
+                "--no-textconv",
                 "--no-index",
                 "--",
                 "/dev/null",
@@ -832,6 +856,8 @@ mod tests {
         assert!(repo_relative("--output=x").is_err());
         assert!(repo_relative("  ").is_err());
         assert!(repo_relative("a/../../b").is_err());
+        assert!(repo_relative("a\\..\\..\\b").is_err());
+        assert!(repo_relative("..\\b").is_err());
     }
 
     #[test]

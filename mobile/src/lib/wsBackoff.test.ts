@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { BACKOFF_MS, backoffDelay, shouldRediscover } from "./wsBackoff";
+import { BACKOFF_MS, backoffDelay, shouldRediscover, stateOnBackground } from "./wsBackoff";
 
 describe("backoffDelay", () => {
   it("stays within 25% of the schedule", () => {
@@ -27,5 +27,13 @@ describe("backoffDelay", () => {
 describe("shouldRediscover", () => {
   it("fires on every third consecutive failure", () => {
     expect([0, 1, 2, 3, 4, 5, 6].filter(shouldRediscover)).toEqual([3, 6]);
+  });
+});
+
+describe("stateOnBackground", () => {
+  it("pauses a live session but leaves a closed one closed", () => {
+    expect(stateOnBackground("open", "closed", "paused")).toBe("paused");
+    expect(stateOnBackground("reconnecting", "closed", "paused")).toBe("paused");
+    expect(stateOnBackground("closed", "closed", "paused")).toBe("closed");
   });
 });

@@ -459,7 +459,25 @@ pub(crate) async fn plugin_cmd(cmd: PluginCmd) -> Result<()> {
         PluginCmd::Install {
             plugin,
             marketplace: mkt,
-        } => return marketplace::install_plugin(&plugin, mkt).await,
+            hooks,
+            dry_run,
+            force,
+        } => {
+            if mkt.is_none() {
+                let opts = crate::cli::commands::cc_plugin::Options {
+                    hooks,
+                    dry_run,
+                    force,
+                };
+                if crate::cli::commands::cc_plugin::install_cmd(&plugin, &opts).await? {
+                    return Ok(());
+                }
+            }
+            if dry_run {
+                anyhow::bail!("--dry-run only applies to Claude Code plugins");
+            }
+            return marketplace::install_plugin(&plugin, mkt).await;
+        }
         PluginCmd::Update { plugin } => {
             return marketplace::update_installed(plugin.as_deref()).await
         }
@@ -474,7 +492,11 @@ pub(crate) async fn plugin_cmd(cmd: PluginCmd) -> Result<()> {
             }
         }
         PluginCmd::Remove { plugin } => {
-            if marketplace::remove_plugin(&plugin)? {
+            let cc_removed = match forge_config::config_dir() {
+                Some(dir) => crate::cli::commands::cc_plugin::remove(&dir, &plugin)?,
+                None => false,
+            };
+            if cc_removed || marketplace::remove_plugin(&plugin)? {
                 println!("✓ removed plugin '{plugin}'");
             } else {
                 anyhow::bail!(

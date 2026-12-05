@@ -117,7 +117,8 @@ pub(crate) fn parse_every(spec: &str) -> Result<std::time::Duration> {
     if trimmed.len() < 2 {
         return Err(bad());
     }
-    let (num, unit) = trimmed.split_at(trimmed.len() - 1);
+    let unit_at = trimmed.char_indices().next_back().map_or(0, |(at, _)| at);
+    let (num, unit) = trimmed.split_at(unit_at);
     let n: u64 = num.parse().map_err(|_| bad())?;
     let secs = match unit {
         "s" => Some(n),
@@ -374,6 +375,8 @@ mod tests {
         assert!(parse_every("abc").is_err());
         assert!(parse_every("0m").is_err());
         assert!(parse_every("10x").is_err());
+        assert!(parse_every("30\u{e9}").is_err());
+        assert!(parse_every("\u{1f600}\u{1f600}").is_err());
         assert!(parse_every("18446744073709551615d").is_err());
     }
 

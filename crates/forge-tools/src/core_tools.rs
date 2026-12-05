@@ -365,6 +365,13 @@ impl Tool for ReadFileTool {
         confine_read(path)?;
         check_readable_size(path).await?;
         let (start_line, end_line) = read_range(args);
+        if pdf_read::is_pdf(path) {
+            let text = pdf_read::extract("pdftotext", path).await?;
+            return Ok(match (start_line, end_line) {
+                (None, None) => text,
+                (s, e) => slice_lines(&text, s.unwrap_or(1), e.unwrap_or(usize::MAX)),
+            });
+        }
         if shaped {
             if selector == read_shaping::Selector::Bare
                 && (start_line.is_some() || end_line.is_some())
@@ -630,6 +637,13 @@ async fn read_many(paths: &[Value]) -> String {
                 "[batch total cap reached — {left} file(s) not read; request them in a follow-up]\n"
             ));
             break;
+        }
+        if pdf_read::is_pdf(path) {
+            let text = pdf_read::extract("pdftotext", path).await;
+            let text = text.unwrap_or_else(|e| format!("[error: {e}]"));
+            out.push_str(&cap_bytes(text, BATCH_READ_PER_FILE_BYTES));
+            out.push('\n');
+            continue;
         }
         match tokio::fs::read_to_string(path).await {
             Ok(content) => {
@@ -991,6 +1005,7 @@ impl Tool for EditFileTool {
 mod edit_diagnostics;
 mod edits;
 pub(crate) mod hashline;
+mod pdf_read;
 mod read_shaping;
 use edits::{apply_edit_mode, edit_snippet};
 

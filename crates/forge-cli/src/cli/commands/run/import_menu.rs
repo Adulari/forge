@@ -7,7 +7,7 @@ use forge_tui::import_menu::{ImportAction, ImportRow};
 use forge_tui::{App, KeyKind};
 use tokio::sync::mpsc;
 
-use crate::cli::commands::continue_claude::continue_claude_session;
+use crate::cli::commands::continue_claude::{continue_claude_session, Continued};
 use crate::cli::commands::import::cc_migrate::{self, Ctx, Status};
 use crate::cli::commands::import_sessions::{self, Agent, Selection};
 
@@ -70,6 +70,25 @@ fn config_rows(store: &forge_store::Store) -> Vec<ImportRow> {
             state: Some(item.status.label().to_string()),
         })
         .collect()
+}
+
+/// What the chat says once `/continue-claude` has made a session ready: what was done, and the
+/// warning `forge switch` would have printed when the hop was not a clean one.
+fn continue_note(c: &Continued) -> String {
+    if let (true, Some(warning)) = (c.diverged, &c.warning) {
+        return warning.clone();
+    }
+    let note = if c.imported {
+        "imported from Claude Code".to_string()
+    } else if c.appended == 0 {
+        "already up to date with Claude Code".to_string()
+    } else {
+        format!("synced {} new turns from Claude Code", c.appended)
+    };
+    match &c.warning {
+        Some(w) => format!("{note} (warning: {w})"),
+        None => note,
+    }
 }
 
 /// The folder a conversation with no folder of its own opens in: where this chat was started.
@@ -145,13 +164,7 @@ impl ImportMenuDriver {
                     .map_err(|e| format!("{e:#}"))
                 })
                 .map(|c| ContinueDone {
-                    note: if c.imported {
-                        "imported from Claude Code".to_string()
-                    } else if c.appended == 0 {
-                        "already up to date with Claude Code".to_string()
-                    } else {
-                        format!("synced {} new turns from Claude Code", c.appended)
-                    },
+                    note: continue_note(&c),
                     session_id: c.session_id,
                 });
             let _ = tx.send(Msg::Continued(done));
@@ -277,5 +290,46 @@ pub(crate) async fn switch_in_place(
     {
         Ok(_) => app.note(&format!("● {}", done.note)),
         Err(error) => app.note(&format!("⚠ {error:#}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn continued(
+        imported: bool,
+        appended: usize,
+        warning: Option<&str>,
+        diverged: bool,
+    ) -> Continued {
+        Continued {
+            session_id: "s".into(),
+            imported,
+            appended,
+            warning: warning.map(String::from),
+            diverged,
+        }
+    }
+
+    #[test]
+    fn the_continue_note_carries_the_hop_warning_through() {
+        assert_eq!(
+            continue_note(&continued(false, 2, None, false)),
+            "synced 2 new turns from Claude Code"
+        );
+        assert_eq!(
+            continue_note(&continued(true, 0, Some("Claude Code rewound this session; imported it as a new Forge session"), false)),
+            "imported from Claude Code (warning: Claude Code rewound this session; imported it as a new Forge session)"
+        );
+        assert_eq!(
+            continue_note(&continued(
+                true,
+                0,
+                Some("both sides had new turns; opened a new Forge session"),
+                true
+            )),
+            "both sides had new turns; opened a new Forge session"
+        );
     }
 }

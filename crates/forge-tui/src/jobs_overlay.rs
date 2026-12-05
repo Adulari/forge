@@ -40,6 +40,8 @@ pub struct JobsOverlay {
     selected: usize,
     /// The job whose log is on screen, and the lines.
     viewing: Option<(u32, Vec<String>)>,
+    /// The log last asked for: a read that lands after Esc stepped back must not reopen it.
+    wanted: Option<u32>,
     scroll: usize,
     /// The last thing a stop or a read said.
     pub notice: Option<String>,
@@ -75,8 +77,18 @@ impl JobsOverlay {
     }
 
     pub fn set_tail(&mut self, id: u32, text: &str) {
+        if self.wanted != Some(id) {
+            return;
+        }
         let lines: Vec<String> = text.lines().map(str::to_string).collect();
-        self.scroll = lines.len();
+        // A reload keeps the place of a reader who scrolled up; one at the bottom follows the log.
+        let reading_up = matches!(&self.viewing, Some((open, old))
+            if *open == id && self.scroll + 1 < old.len());
+        self.scroll = if reading_up {
+            self.scroll.min(lines.len().saturating_sub(1))
+        } else {
+            lines.len()
+        };
         self.viewing = Some((id, lines));
     }
 
@@ -89,7 +101,10 @@ impl JobsOverlay {
             let id = *id;
             let last = lines.len().saturating_sub(1);
             match key {
-                KeyKind::Esc | KeyKind::Char('q') | KeyKind::Left => self.viewing = None,
+                KeyKind::Esc | KeyKind::Char('q') | KeyKind::Left => {
+                    self.viewing = None;
+                    self.wanted = None;
+                }
                 KeyKind::Down | KeyKind::Char('j') => self.scroll = (self.scroll + 1).min(last),
                 KeyKind::Up | KeyKind::Char('k') => self.scroll = self.scroll.saturating_sub(1),
                 KeyKind::PageDown => self.scroll = (self.scroll + 10).min(last),
@@ -109,8 +124,9 @@ impl JobsOverlay {
             }
             KeyKind::Up | KeyKind::Char('k') => self.selected = self.selected.saturating_sub(1),
             KeyKind::Enter | KeyKind::Right => {
-                if let Some(row) = self.current() {
-                    return JobsAction::View(row.id);
+                if let Some(id) = self.current().map(|row| row.id) {
+                    self.wanted = Some(id);
+                    return JobsAction::View(id);
                 }
             }
             KeyKind::Char('x') => {
@@ -317,6 +333,7 @@ mod tests {
         let mut o = JobsOverlay::default();
         o.open();
         o.set_rows(vec![row(11, true)]);
+        o.key(KeyKind::Enter);
         o.set_tail(11, "one\ntwo\nthree");
         assert!(draw(&o, 80, 8).contains("three"));
         o.key(KeyKind::Char('k'));
@@ -346,5 +363,94 @@ mod tests {
         let mut o = JobsOverlay::default();
         o.open();
         assert!(draw(&o, 100, 6).contains("no background jobs"));
+    }
+}
+
+#[cfg(test)]
+mod late_read_tests {
+    use super::*;
+
+    #[test]
+    fn a_log_that_arrives_after_esc_does_not_reopen_the_viewer() {
+        let mut o = JobsOverlay::default();
+        o.open();
+        o.set_rows(vec![JobRow {
+            id: 7,
+            command: "sleep 9".into(),
+            running: true,
+            status: "running".into(),
+            age_secs: 1,
+        }]);
+        assert_eq!(o.key(KeyKind::Enter), JobsAction::View(7));
+        o.set_tail(7, "a\nb");
+        assert_eq!(o.key(KeyKind::Char('r')), JobsAction::View(7));
+        o.key(KeyKind::Esc);
+        o.set_tail(7, "a\nb\nc");
+        assert!(o.viewing().is_none(), "the late reload must be dropped");
+    }
+}
+
+#[cfg(test)]
+mod reload_tests {
+    use super::*;
+
+    #[test]
+    fn a_reload_keeps_the_place_of_a_reader_who_scrolled_up() {
+        let mut o = JobsOverlay::default();
+        o.open();
+        o.set_rows(vec![JobRow {
+            id: 7,
+            command: "x".into(),
+            running: true,
+            status: "running".into(),
+            age_secs: 1,
+        }]);
+        o.key(KeyKind::Enter);
+        o.set_tail(7, "1\n2\n3\n4\n5");
+        o.key(KeyKind::Char('k'));
+        o.key(KeyKind::Char('k'));
+        let before = o.scroll;
+        o.set_tail(7, "1\n2\n3\n4\n5\n6");
+        assert_eq!(o.scroll, before);
+        o.key(KeyKind::End);
+        o.set_tail(7, "1\n2\n3\n4\n5\n6\n7");
+        assert_eq!(o.scroll, 7, "a reader at the bottom follows");
+    }
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    #[test]
+    fn drawing_never_panics_at_any_small_size() {
+        let mut o = JobsOverlay::default();
+        o.open();
+        o.set_rows(
+            (0..30)
+                .map(|id| JobRow {
+                    id,
+                    command: "a very long command line ".repeat(8),
+                    running: id % 2 == 0,
+                    status: "running".into(),
+                    age_secs: 4000,
+                })
+                .collect(),
+        );
+        o.notice = Some("note ".repeat(30));
+        for view in [false, true] {
+            if view {
+                o.key(KeyKind::Enter);
+                o.set_tail(0, &"log line é wide 漢字 ".repeat(20));
+            }
+            for w in 0..60u16 {
+                for h in 0..12u16 {
+                    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+                    term.draw(|f| render_jobs_overlay(f, &o, 3)).unwrap();
+                }
+            }
+        }
     }
 }

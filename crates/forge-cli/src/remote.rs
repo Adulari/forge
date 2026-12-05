@@ -2999,6 +2999,30 @@ mod tests {
     }
 
     #[test]
+    fn hostile_remote_frames_are_rejected_not_panicked_on() {
+        let good = r#"{"kind":"dequeue","index":1,"text":"h\u00e9"}"#;
+        for (at, _) in good.char_indices() {
+            let _ = serde_json::from_str::<RemoteInput>(&good[..at]);
+        }
+        for text in [
+            "",
+            "null",
+            "[]",
+            r#"{"kind":"nope"}"#,
+            r#"{"kind":"dequeue","index":-1,"text":""}"#,
+            r#"{"kind":"dequeue","index":18446744073709551616,"text":""}"#,
+            r#"{"kind":"overlay_nav","delta":99999999999999999999}"#,
+            r#"{"kind":"overlay_nav","delta":-2147483649}"#,
+            r#"{"kind":"allow","yes":true,"seq":-1}"#,
+            r#"{"kind":"key","key":"\u0000"}"#,
+        ] {
+            let _ = serde_json::from_str::<RemoteInput>(text);
+        }
+        let log = EventLog::new(4);
+        assert!(log.replay_after(u64::MAX).is_none());
+    }
+
+    #[test]
     fn legacy_answers_without_seq_are_rejected() {
         // A v2 page's Allow/Answer carries no `seq`, so it can't prove which prompt it targets —
         // parsing must fail (the ws layer then drops the frame) rather than defaulting to some

@@ -756,7 +756,11 @@ pub(crate) async fn serve_cmd(
     // resurrected is never mistaken for one whose session ended.
     let supervised = state.clone();
     tokio::spawn(async move {
-        resurrect_fleet(supervised.clone()).await;
+        // Its own task: a panic while restoring one session must not also take the drain and
+        // dispatch supervisors down with it.
+        if let Err(error) = tokio::spawn(resurrect_fleet(supervised.clone())).await {
+            eprintln!("⚠ restoring the previous fleet stopped early: {error}");
+        }
         tokio::spawn(crate::serve_drain::run(supervised.clone()));
         crate::serve_dispatch::run_supervisor(supervised).await;
     });
@@ -2021,7 +2025,7 @@ pub(crate) async fn fork_session(
         worktree: adopted_worktree,
         title: child_title
             .clone()
-            .unwrap_or_else(|| format!("Fork of {}", &id[..id.len().min(8)])),
+            .unwrap_or_else(|| format!("Fork of {}", id.chars().take(8).collect::<String>())),
         mock: state.mock,
         model: requested_model.clone().or_else(|| {
             // A `--mock` daemon's sessions record `mock::mock`, which is not a real provider id.
@@ -2129,7 +2133,7 @@ pub(crate) async fn resurrect_fleet(state: Arc<DaemonState>) {
             let _ = state.store.set_session_daemon_live(&id, false);
             println!(
                 "  session {} is open in a terminal; leaving it there",
-                &id[..id.len().min(8)]
+                id.chars().take(8).collect::<String>()
             );
             continue;
         }
@@ -2513,16 +2517,12 @@ enum MergeOutcome {
 
 /// Run `git -C <root> <args>`, returning trimmed stdout on success.
 pub(crate) fn git_stdout(root: &std::path::Path, args: &[&str]) -> Result<String, String> {
-    let mut full = vec!["-C", root.to_str().unwrap_or(".")];
-    full.extend_from_slice(args);
-    let out = std::process::Command::new("git")
-        .args(&full)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    forge_core::git_guard::stdout(root, args, false)
+}
+
+/// [`git_stdout`] for a command whose hooks the user relies on (a commit).
+pub(crate) fn git_stdout_hooked(root: &std::path::Path, args: &[&str]) -> Result<String, String> {
+    forge_core::git_guard::stdout(root, args, true)
 }
 
 /// Parse the conflicted-file list `git apply --3way` prints to stderr, tolerating both the modern

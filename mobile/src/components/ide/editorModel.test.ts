@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { classifySaveError, externalChange, indentSelection, lineCountOf, lineOfOffset, lineWindow, scrollTopFor } from "./editorModel";
+import { classifySaveError, externalChange, fromEditorText, indentSelection, lineCountOf, lineOfOffset, lineWindow, scrollTopFor, toEditorText } from "./editorModel";
 
 describe("indentSelection", () => {
   it("inserts spaces at a bare caret", () => {
@@ -55,5 +55,21 @@ describe("save outcomes", () => {
     expect(externalChange("h1", "h2", false)).toBe("reload");
     expect(externalChange("h1", "h2", true)).toBe("conflict");
     expect(externalChange("h1", undefined, true)).toBe("none");
+  });
+});
+
+describe("line endings", () => {
+  it("keeps a CRLF file CRLF through an edit (the textarea only ever holds LF)", () => {
+    const { text, eol } = toEditorText("a\r\nb\r\n");
+    expect(text).toBe("a\nb\n");
+    expect(fromEditorText(`${text}c\n`, eol)).toBe("a\r\nb\r\nc\r\n");
+  });
+  it("leaves LF files and files without a trailing newline alone", () => {
+    expect(toEditorText("a\nb")).toEqual({ text: "a\nb", eol: "\n" });
+    expect(fromEditorText("a\nb", "\n")).toBe("a\nb");
+    expect(toEditorText("")).toEqual({ text: "", eol: "\n" });
+  });
+  it("does not touch a lone CR", () => {
+    expect(toEditorText("a\rb")).toEqual({ text: "a\rb", eol: "\n" });
   });
 });

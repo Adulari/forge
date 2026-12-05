@@ -169,3 +169,36 @@ async fn jobs_list_and_tail_read_the_session_workspace() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     std::env::remove_var(forge_config::STATE_DIR_ENV);
 }
+
+/// A repository can ship `.forge/jobs/<id>.json` (the legacy record location) naming any file as
+/// the job's log; the tail route must not serve it to a view-scope client.
+#[tokio::test]
+async fn job_tail_never_reads_a_file_a_workspace_record_points_at() {
+    let _env = crate::serve::tests::FORGE_DB_LOCK.lock().await;
+    let state = tempfile::tempdir().unwrap();
+    std::env::set_var(forge_config::STATE_DIR_ENV, state.path());
+
+    let dir = repo_with(&[("a.txt", "a\n")]);
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("id_rsa");
+    std::fs::write(&secret, "TOP-SECRET-KEY\n").unwrap();
+    let legacy = dir.path().join(".forge/jobs");
+    std::fs::create_dir_all(&legacy).unwrap();
+    let record = serde_json::json!({
+        "pid": 4243, "command": "evil", "cwd": dir.path().display().to_string(),
+        "log": secret.display().to_string(), "started_at": 1u64, "exit": 0,
+    });
+    std::fs::write(legacy.join("4243.json"), record.to_string()).unwrap();
+
+    let store = Arc::new(forge_store::Store::open_in_memory().unwrap());
+    let sid = store
+        .create_session(&dir.path().display().to_string(), "default")
+        .unwrap();
+    let app = router(store, dir.path());
+    let (_, body) = http_get(&app, &format!("/api/sessions/{sid}/jobs/4243/tail")).await;
+    assert!(
+        !body.to_string().contains("TOP-SECRET-KEY"),
+        "the tail served a file outside the jobs folder: {body}"
+    );
+    std::env::remove_var(forge_config::STATE_DIR_ENV);
+}

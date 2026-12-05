@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { ProjectChangesResponse, SessionRow } from "../../lib/api";
 import { buildQueue, isReviewed, markReviewed, pruneReviewed } from "./changeQueueModel";
-import { changesCwd, routeMissing, sessionChangesFromRoute } from "./changesFromRoute";
+import { changesCwd, routeMissing, sessionChangesFromRoute, usableRouteData } from "./changesFromRoute";
 
 const row = (id: string, extra: Partial<SessionRow> = {}) => ({ id, cwd: "/r", worktree: null, last_activity: 1, ...extra }) as unknown as SessionRow;
 const file = (path: string, hash: string) => ({ path, kind: "modified" as const, adds: 1, dels: 0, content_hash: hash });
@@ -58,5 +58,17 @@ describe("routeMissing / changesCwd", () => {
   it("prefers the shared checkout's directory", () => {
     expect(changesCwd([row("w", { cwd: "/w", worktree: "/w" }), row("a", { cwd: "/r" })])).toBe("/r");
     expect(changesCwd([])).toBeNull();
+  });
+});
+
+describe("usableRouteData", () => {
+  it("ignores the previous project's answer kept as a placeholder and reports it as loading", () => {
+    const stale: ProjectChangesResponse = { cwd: "/other", sessions: [group("unattributed", [file("y.rs", "h")])] };
+    expect(usableRouteData({ data: stale, isPending: false, isPlaceholderData: true })).toEqual({ data: undefined, loading: true });
+  });
+  it("passes a real answer through", () => {
+    const res: ProjectChangesResponse = { cwd: "/r", sessions: [] };
+    expect(usableRouteData({ data: res, isPending: false, isPlaceholderData: false })).toEqual({ data: res, loading: false });
+    expect(usableRouteData({ data: undefined, isPending: true, isPlaceholderData: false })).toEqual({ data: undefined, loading: true });
   });
 });

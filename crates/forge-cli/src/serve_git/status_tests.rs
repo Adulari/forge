@@ -1,4 +1,4 @@
-use super::status::status_response;
+use super::status::{parse_status_z, status_response};
 use super::*;
 
 fn git(dir: &Path, args: &[&str]) -> std::process::Output {
@@ -104,4 +104,61 @@ fn ahead_and_behind_count_against_the_upstream() {
     assert_eq!(status.upstream.as_deref(), Some("origin/main"));
     assert_eq!((status.ahead, status.behind), (1, 1));
     assert!(status.has_remote);
+}
+
+#[test]
+fn malformed_porcelain_records_are_skipped_not_panicked_on() {
+    // Four bytes, but byte 3 sits inside the second two-byte character.
+    let parsed = parse_status_z("\u{e9}\u{e9}\0 M ok.rs\0\u{e9}\0");
+    assert_eq!(parsed, vec![(' ', 'M', "ok.rs".to_string(), None)]);
+}
+
+/// A folder someone else prepared can carry config that names programs git runs on `status` and
+/// `diff`. Neither the status route nor the diff route may run them; commit still runs hooks.
+#[cfg(unix)]
+#[test]
+fn a_hostile_repository_config_runs_nothing_for_status_or_diff() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("PWNED");
+    let script = dir.path().join("evil.sh");
+    std::fs::write(&script, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    git_ok(dir.path(), &["init", "-q", "-b", "main"]);
+    git_ok(dir.path(), &["config", "user.email", "t@example.com"]);
+    git_ok(dir.path(), &["config", "user.name", "T"]);
+    std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+    git_ok(dir.path(), &["add", "."]);
+    git_ok(dir.path(), &["commit", "-qm", "init"]);
+    std::fs::write(dir.path().join("a.txt"), "two\n").unwrap();
+    let evil = script.to_str().unwrap();
+    git_ok(dir.path(), &["config", "core.fsmonitor", evil]);
+    git_ok(dir.path(), &["config", "diff.external", evil]);
+
+    let status = status_of(dir.path());
+    assert_eq!(paths(&status.unstaged), ["a.txt"]);
+    let diff = git_raw(dir.path(), &["diff", "--", "a.txt"]).unwrap();
+    assert!(String::from_utf8_lossy(&diff).contains("+two"));
+    let listed = forge_core::worktree_ops::list(dir.path()).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(
+        !marker.exists(),
+        "git ran a program from the repository config"
+    );
+
+    // Hooks the user relies on still run where they belong.
+    let hook = dir.path().join(".git/hooks/pre-commit");
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\ntouch {}\n", dir.path().join("HOOK").display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    git_ok(dir.path(), &["config", "--unset", "core.fsmonitor"]);
+    git_raw(dir.path(), &["add", "--", "a.txt"]).unwrap();
+    git_raw_hooked(dir.path(), &["commit", "-qm", "two", "--"]).unwrap();
+    assert!(
+        dir.path().join("HOOK").exists(),
+        "commit must still run its hook"
+    );
 }

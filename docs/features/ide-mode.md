@@ -21,7 +21,7 @@ that shows one pane at a time with a tab bar. The mouse selects rows and tabs. `
 ### Reviewing
 
 `j/k` move between changed files, `n/p` between hunks. `a` accepts (stages) a hunk, `x` reverts it
-(asks first), `u` undoes the last revert, `r` marks the file reviewed and moves on. A reviewed mark
+(asks first; `X` on an untracked file deletes it, asking first), `u` undoes the last revert, `r` marks the file reviewed and moves on. A reviewed mark
 belongs to the file's content hash: when an agent edits the file again the mark clears. `Y`/`N`
 answer the agent's pending permission from anywhere; `m` messages the agent.
 
@@ -83,7 +83,7 @@ agent, as a `/btw` side question that does not interrupt its turn, why the hunk 
 - **Shells.** The agent's background shells (`shell{background:true}`); `Enter` follows a log live.
 - **Terminal.** A real shell on the daemon over `WS /ws/terminal`, so it works against a remote
   daemon too, and it survives leaving IDE mode. Keys go straight to the shell (`t` included);
-  `Esc Esc` leaves, `Alt+Left/Right` switch tab.
+  `Esc Esc` leaves (a lone Esc is sent on to the shell after a short wait, so vim works), `Alt+Left/Right` switch tab.
 
 ### Files and Git
 
@@ -100,7 +100,7 @@ the terminal tab runs `claude --resume` in the session's folder.
 
 A one-line, three-step hint along the bottom explains the queue, the diff keys and sending a
 review. It moves on as you do each step, `H` hides it, and it is remembered in
-`tui-ide-state.json` in the Forge data directory. Reviewed marks live in `tui-ide-reviewed.json`.
+`tui-ide-state.json` in the Forge data directory. Reviewed marks live in `tui-ide-reviewed-<project>.json`, one file per project.
 
 ### Performance
 

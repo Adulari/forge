@@ -46,6 +46,7 @@ impl IdeApp {
         vec![IdeAction::FetchBlame {
             session_id: key.0,
             path: key.1,
+            hash,
         }]
     }
 
@@ -57,16 +58,11 @@ impl IdeApp {
         &mut self,
         session_id: String,
         path: String,
+        hash: String,
         result: Result<Vec<BlameLine>, String>,
     ) {
         let key = (session_id, path);
         self.tools.blame_pending.remove(&key);
-        let hash = self
-            .open
-            .as_ref()
-            .and_then(|o| self.file_hash(&o.session_id, &o.path))
-            .unwrap_or("")
-            .to_string();
         match result {
             Ok(lines) => {
                 let lines = lines.into_iter().map(|l| (l.line, l)).collect();
@@ -197,8 +193,19 @@ impl IdeApp {
         self.review_agent(session_id)
     }
 
+    /// The agent whose draft `S`, `d` and the draft count act on: the one the open file's
+    /// comments are filed under when it has any, else the agent in the panel.
+    pub fn draft_session(&self) -> Option<String> {
+        let filed = self
+            .open
+            .as_ref()
+            .and_then(|o| self.review_agent(&o.session_id))
+            .filter(|id| self.tools.drafts.count(id) > 0);
+        filed.or_else(|| self.panel_session())
+    }
+
     pub fn draft_count(&self) -> usize {
-        self.panel_session()
+        self.draft_session()
             .map_or(0, |id| self.tools.drafts.count(&id))
     }
 
@@ -311,7 +318,7 @@ impl IdeApp {
 
     /// `S`: send every comment of the panel agent as one prompt.
     pub fn send_review(&mut self) -> Vec<IdeAction> {
-        let Some(id) = self.panel_session() else {
+        let Some(id) = self.draft_session() else {
             return Vec::new();
         };
         if self.tools.drafts.count(&id) == 0 {
@@ -342,7 +349,7 @@ impl IdeApp {
     }
 
     pub fn drop_last_comment(&mut self) {
-        let Some(id) = self.panel_session() else {
+        let Some(id) = self.draft_session() else {
             return;
         };
         match self.tools.drafts.pop(&id) {

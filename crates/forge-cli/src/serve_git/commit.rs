@@ -88,7 +88,7 @@ pub(crate) async fn git_commit(
         }
         // `--` terminates options so a message beginning with `-` is never read as one; `-F -`
         // is avoided because it would need stdin plumbing for no gain.
-        git_raw(&root, &["commit", "-m", message.as_str(), "--"])?;
+        git_raw_hooked(&root, &["commit", "-m", message.as_str(), "--"])?;
         let sha = git_stdout(&root, &["rev-parse", "HEAD"]).unwrap_or_default();
         let summary = git_stdout(&root, &["show", "-s", "--format=%s", "HEAD"]).unwrap_or_default();
         Ok(GitCommitResponse {

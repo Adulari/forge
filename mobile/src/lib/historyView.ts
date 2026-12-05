@@ -8,7 +8,7 @@ import { useCallback, useMemo, useState } from "react";
 
 import { getHistory, type HistoryRow } from "./api";
 import { historyPageSize } from "./historyPaging";
-import { windowHolds } from "./historyWindow";
+import { detachedFor, windowHolds } from "./historyWindow";
 
 interface Detached {
   sessionId: string;
@@ -36,7 +36,9 @@ export function useHistoryView(
 ): HistoryView {
   const [detached, setDetached] = useState<Detached | null>(null);
   const [fetching, setFetching] = useState(false);
-  const live = detached != null && detached.sessionId === sessionId ? detached : null;
+  const live = detachedFor(detached, sessionId);
+  // Another session's window must not come back when this one is shown again later.
+  if (detached != null && live == null) setDetached(null);
   const limit = historyPageSize(true);
 
   const detachedRows = useMemo(() => (live ? live.pages.flat() : null), [live]);

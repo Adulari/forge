@@ -4,6 +4,7 @@ import {
   claudePickerRows,
   continueToast,
   copyableCommand,
+  exportToast,
   linkedClaudeId,
   queueInitialCommand,
   shellQuote,
@@ -81,10 +82,35 @@ describe("handoff helpers", () => {
     expect(continueToast({ mode: "synced", appended: 4 })).toBe("Synced 4 new turns from Claude Code");
   });
 
+  it("says plainly when both sides had new turns", () => {
+    expect(continueToast({ mode: "imported", appended: 0, diverged: true })).toBe(
+      "Both sides had new turns: opened a new session from Claude Code's version",
+    );
+    expect(exportToast({ diverged: true })).toBe(
+      "Both sides had new turns: opened a new Claude Code session from Forge's version",
+    );
+    expect(exportToast({})).toBe("Opening Claude Code in the terminal");
+  });
+
   it("finds the Claude Code conversation of a Forge session", () => {
     const items = [row({ id: "c1", linked_session_id: "s1" }), row({ id: "c2", imported_session_id: "s2" })];
     expect(linkedClaudeId(items, "s1")).toBe("c1");
     expect(linkedClaudeId(items, "s2")).toBe("c2");
     expect(linkedClaudeId(items, "s3")).toBeNull();
+  });
+});
+
+describe("queued initial command safety", () => {
+  it("expires a command whose terminal never attached", () => {
+    queueInitialCommand("exp", "claude", "claude --resume x", 1_000);
+    expect(takeInitialCommand("exp", "claude", 1_000 + 60_000)).toBeNull();
+    queueInitialCommand("exp", "claude", "claude --resume y", 2_000_000);
+    expect(takeInitialCommand("exp", "claude", 2_000_000 + 1_000)).toBe("claude --resume y");
+  });
+  it("does not queue a second command for a terminal that already got one (it may be a running Claude TUI)", () => {
+    expect(queueInitialCommand("twice", "claude", "claude --resume x", 1_000)).toBe(true);
+    expect(takeInitialCommand("twice", "claude", 1_500)).toBe("claude --resume x");
+    expect(queueInitialCommand("twice", "claude", "claude --resume x", 5_000)).toBe(false);
+    expect(takeInitialCommand("twice", "claude", 5_100)).toBeNull();
   });
 });
