@@ -29,7 +29,15 @@ pub struct ImportRow {
     /// A Claude Code conversation mirrored by a Forge session: Enter syncs its new turns instead
     /// of refusing it.
     pub linked: bool,
+    /// `Some` on a Claude Code settings row (hook, memory, permission rules, …): what it maps to
+    /// or why it is skipped.
+    pub note: Option<String>,
+    /// The state column of a settings row (`new`, `present`, `native`, `skipped`, `differs`).
+    pub state: Option<String>,
 }
+
+/// The `agent` of a settings row; it is not a conversation source, so it has its own filter.
+pub const CONFIG_AGENT: &str = "config";
 
 impl ImportRow {
     fn key(&self) -> String {
@@ -43,6 +51,7 @@ pub enum AgentFilter {
     All,
     Claude,
     Codex,
+    Settings,
 }
 
 impl AgentFilter {
@@ -50,7 +59,8 @@ impl AgentFilter {
         match self {
             Self::All => Self::Claude,
             Self::Claude => Self::Codex,
-            Self::Codex => Self::All,
+            Self::Codex => Self::Settings,
+            Self::Settings => Self::All,
         }
     }
 
@@ -59,14 +69,16 @@ impl AgentFilter {
             Self::All => true,
             Self::Claude => agent == "claude",
             Self::Codex => agent == "codex",
+            Self::Settings => agent == CONFIG_AGENT,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::All => "All agents",
+            Self::All => "All",
             Self::Claude => "Claude",
             Self::Codex => "Codex",
+            Self::Settings => "Claude settings",
         }
     }
 }
@@ -176,6 +188,28 @@ impl ImportMenu {
             }
             Err(error) => self.load = Load::Failed(error),
         }
+    }
+
+    /// Settings rows were imported: appended to the session summary when both were picked.
+    pub fn finish_config(&mut self, imported: usize, failed: usize) {
+        self.importing = false;
+        self.selected.clear();
+        let mut text = if imported == 1 {
+            "Imported 1 settings item".to_string()
+        } else {
+            format!("Imported {imported} settings items")
+        };
+        if failed > 0 {
+            text.push_str(&format!(", {failed} failed"));
+        }
+        let tone = if failed > 0 { Tone::Warn } else { Tone::Ok };
+        match self.notice.take() {
+            Some(prior) if prior.tone != Tone::Err && !prior.text.is_empty() => {
+                self.notify(tone, format!("{}; {text}", prior.text));
+            }
+            _ => self.notify(tone, text),
+        }
+        self.rescan = true;
     }
 
     pub fn finish_import(&mut self, imported: usize, skipped: usize, failed: usize) {

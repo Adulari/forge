@@ -6,6 +6,10 @@ All notable changes to Forge are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `forge import claude` now brings over the rest of a Claude Code setup and shows a plan first (`--dry-run` writes nothing). Hooks from `~/.claude/settings.json` and the project's `.claude/settings.json` are merged into Forge's hooks without replacing the ones you have, and events or handler types Forge cannot run are listed as skipped with the reason instead of being dropped. Claude Code's auto-memory (`~/.claude/projects/<project>/memory/*.md`) becomes typed Forge memories of that project (`user` and `feedback` are preferences, `project` is a fact, `reference` stays), `permissions.defaultMode` sets the default temper (`bypassPermissions` is deliberately never imported), and `model`, `env` and other keys with no Forge counterpart are reported by name, never by value. Running it again adds nothing twice, and a Forge entry that differs is only replaced with `--force`. The same rows appear under the Claude settings filter of the terminal `/import`, in `GET /api/import/scan` and `POST /api/import`, and in a new Claude Code settings section of the Import screen on desktop, web and phone.
+
 ## [2.31.0] - 2026-12-02
 
 ### Added
