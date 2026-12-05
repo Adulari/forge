@@ -15,6 +15,10 @@ concurrency:
   group: tui-e2e
   cancel-in-progress: false
 
+env:
+  # Parsing the clap command tree in a debug build overflows a 2 MiB test-thread stack.
+  RUST_MIN_STACK: "16777216"
+
 jobs:
   ignored-e2e:
     name: ignored CLI and TUI E2E

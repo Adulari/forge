@@ -35,7 +35,7 @@ fn glyph_for(theme: Theme) -> &'static [u8] {
 /// Re-skins the tray glyph when the system theme flips. Cheap and idempotent, so the window's
 /// `ThemeChanged` event can call it unconditionally.
 pub fn apply_theme<R: Runtime>(app: &AppHandle<R>, theme: Theme) {
-    if cfg!(target_os = "macos") {
+    if cfg!(target_os = "macos") || crate::lifecycle::is_exiting() {
         return;
     }
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
@@ -53,6 +53,12 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 
 pub fn is_installed() -> bool {
     INSTALLED.load(Ordering::Relaxed)
+}
+
+/// Drops the tray icon (and its hidden message window) while the event loop is still alive.
+pub fn remove<R: Runtime>(app: &AppHandle<R>) {
+    INSTALLED.store(false, Ordering::Relaxed);
+    let _ = app.remove_tray_by_id(TRAY_ID);
 }
 
 pub const TRAY_OPEN: &str = "tray:open";
@@ -243,6 +249,9 @@ fn header_text(summary: &TraySummary) -> String {
 }
 
 fn apply<R: Runtime>(app: &AppHandle<R>, summary: &TraySummary) -> tauri::Result<()> {
+    if crate::lifecycle::is_exiting() {
+        return Ok(());
+    }
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return Ok(());
     };

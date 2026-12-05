@@ -185,6 +185,8 @@ pub enum CommandAction {
     Ship,
     /// Open the control-tools menu: which tools agents may use to drive the app, and what they did.
     Control,
+    /// Open the access menu (`/access`): provider/model on-off and per-key removal.
+    Access,
     /// Open the turn endings overlay (`/turns`).
     Turns,
     /// Open the goal contract table (`/contract`).
@@ -577,6 +579,7 @@ pub fn parse_command(line: &str) -> CommandAction {
         "ship" => CommandAction::Ship,
         "host" | "hosts" => CommandAction::Host(arg.trim().to_string()),
         "control" => CommandAction::Control,
+        "access" => CommandAction::Access,
         "clis" | "agent-clis" => CommandAction::AgentClis,
         "strip" => CommandAction::Strip(arg),
         "sidebar" => CommandAction::Sidebar(arg),

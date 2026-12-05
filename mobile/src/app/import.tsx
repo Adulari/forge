@@ -26,8 +26,14 @@ import { openSession } from "../lib/nav";
 import {
   type ImportAgentFilter,
   type ImportCandidate,
+  type ImportConfigItem,
   agentLabel,
   allSelected,
+  configImportLabel,
+  configSelectable,
+  configSubtitle,
+  configToast,
+  pruneConfigSelection,
   conversationAge,
   filterCandidates,
   folderOptions,
@@ -122,6 +128,32 @@ function ConversationRow({
   );
 }
 
+function ConfigRow({
+  item,
+  selected,
+  onToggle,
+  last,
+}: {
+  item: ImportConfigItem;
+  selected: boolean;
+  onToggle: () => void;
+  last: boolean;
+}) {
+  const tickable = item.status === "new";
+  return (
+    <ListRow
+      title={item.title}
+      subtitle={configSubtitle(item)}
+      leading={<CheckBox on={selected} disabled={!tickable} />}
+      onPress={tickable ? onToggle : undefined}
+      disabled={!tickable}
+      showSeparator={!last}
+      accessibilityRole={tickable ? "checkbox" : "text"}
+      accessibilityLabel={`${item.title}. ${configSubtitle(item)}${selected ? ", selected" : ""}`}
+    />
+  );
+}
+
 export default function ImportScreen() {
   const tokens = useTokens();
   const toast = useToast();
@@ -135,11 +167,13 @@ export default function ImportScreen() {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [folderSheet, setFolderSheet] = useState(false);
   const [fallback, setFallback] = useState("");
+  const [configSel, setConfigSel] = useState<Set<string>>(new Set());
   const [nowMs] = useState(() => Date.now());
 
   const items = useMemo(() => scan.data?.items ?? [], [scan.data]);
   const visible = useMemo(() => filterCandidates(items, { agent, folder, query }), [items, agent, folder, query]);
   const folders = useMemo(() => folderOptions(items), [items]);
+  const config = useMemo(() => scan.data?.config ?? [], [scan.data]);
   const importable = selectable(items).length;
   const everySelected = allSelected(visible, selected);
   const needsFallback = items.some((c) => selected.has(itemKey(c)) && !c.cwd_exists);
@@ -150,6 +184,24 @@ export default function ImportScreen() {
   useEffect(() => {
     setSelected((s) => pruneSelection(items, s));
   }, [items]);
+  useEffect(() => {
+    setConfigSel((s) => pruneConfigSelection(config, s));
+  }, [config]);
+
+  const importConfig = () => {
+    if (configSel.size === 0 || run.isPending) return;
+    run.mutate(
+      { items: [], config: [...configSel] },
+      {
+        onSuccess: (reply) => {
+          const t = configToast(reply.config_results ?? []);
+          toast.show(t.message, { tone: t.tone });
+          setConfigSel(new Set());
+        },
+        onError: (error) => toast.show(error.message || "Import failed", { tone: "danger" }),
+      },
+    );
+  };
 
   const doImport = () => {
     const chosen = items.filter((c) => selected.has(itemKey(c)));
@@ -300,6 +352,47 @@ export default function ImportScreen() {
           ) : null}
 
           {body}
+
+          {config.length > 0 ? (
+            <View testID="import-config">
+              <SectionHeader>Claude Code settings</SectionHeader>
+              <Text style={[type.sub, styles.hint, { color: tokens.ink3 }]}>
+                Hooks, memories, permission rules and settings. Skipped rows say why; nothing in Forge is overwritten.
+              </Text>
+              <View style={[styles.bar, { borderColor: tokens.hairline }]}>
+                <ListRow
+                  title={`${configSelectable(config).length} not yet in Forge`}
+                  subtitle={configSel.size > 0 ? `${configSel.size} selected` : "Tick the ones to bring over"}
+                  showSeparator={false}
+                  hasInteractiveTrailing
+                  trailing={
+                    <Button
+                      label={configImportLabel(configSel.size)}
+                      onPress={importConfig}
+                      disabled={configSel.size === 0}
+                      loading={run.isPending}
+                      testID="import-config-run"
+                    />
+                  }
+                />
+              </View>
+              {config.map((item, i) => (
+                <ConfigRow
+                  key={item.id}
+                  item={item}
+                  selected={configSel.has(item.id)}
+                  onToggle={() =>
+                    setConfigSel((s) => {
+                      const next = new Set(s);
+                      if (!next.delete(item.id)) next.add(item.id);
+                      return next;
+                    })
+                  }
+                  last={i === config.length - 1}
+                />
+              ))}
+            </View>
+          ) : null}
         </Screen>
 
         <Sheet visible={folderSheet} onClose={() => setFolderSheet(false)} accessibilityLabel="Filter by folder" snapPoints={[0.7]}>

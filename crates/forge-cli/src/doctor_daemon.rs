@@ -235,6 +235,18 @@ pub(crate) fn unit_drift_checks_at(
     out
 }
 
+/// The store-independent deadman marker (see `daemon_failing`) as a doctor line. Reported even when
+/// the service manager says the unit is fine, because that is exactly when a crash loop hides.
+pub(crate) fn failing_check(marker: Option<crate::daemon_failing::Marker>) -> Option<Check> {
+    let marker = marker?;
+    Some(check(
+        Status::Fail,
+        "daemon failing",
+        crate::daemon_failing::describe(&marker),
+        Some("`journalctl --user -u forge-serve.service -n 30` for the cause; a store newer than this build needs `forge update`; the marker clears when the daemon next starts"),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{unit_drift_checks_at, DaemonVersion, Status};
@@ -253,6 +265,22 @@ mod tests {
     /// nothing, because this unit has no `RestartPreventExitStatus`.
     const REAL_STALE_UNIT: &str = "[Unit]\nDescription=Forge serve\n\n[Service]\n\
         ExecStart=/home/floris/.local/bin/forge serve --tunnel --port 7420\nRestart=on-failure\n";
+
+    #[test]
+    fn a_failing_marker_becomes_a_failed_check_and_none_is_silent() {
+        assert!(super::failing_check(None).is_none());
+        let marker = crate::daemon_failing::Marker {
+            since: 1,
+            last: 2,
+            failures: 5,
+            exit_code: Some(78),
+            error: "schema too new".into(),
+            notified: true,
+        };
+        let c = super::failing_check(Some(marker)).unwrap();
+        assert_eq!(c.status, Status::Fail);
+        assert!(c.detail.contains("schema too new") && c.detail.contains("5 failed starts"));
+    }
 
     #[test]
     fn a_unit_without_the_permanent_failure_guard_is_flagged() {

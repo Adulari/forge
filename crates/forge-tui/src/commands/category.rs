@@ -11,7 +11,7 @@ pub fn command_category(name: &str) -> &'static str {
             "Session"
         }
         "model" | "models" | "mode" | "effort" | "subagents" | "delegation" | "crew" | "agents"
-        | "thinking" | "mesh" | "usage" => "Model & usage",
+        | "thinking" | "mesh" | "usage" | "access" => "Model & usage",
         "assay" | "lattice" | "pr" | "ci" | "ship" | "queue" | "commit" | "diff" => "Review & ship",
         "mcp" | "remote" | "anywhere" | "import" | "issues" | "clis" | "host" | "self-mcp"
         | "voice" | "image" | "claude" => "Integrations",

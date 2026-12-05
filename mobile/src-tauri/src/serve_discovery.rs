@@ -96,6 +96,37 @@ pub fn detect_forge_serve() -> Option<ServeState> {
     read_and_validate(&config_dir()?)
 }
 
+/// What `forge serve` records in `<data_dir>/daemon-failing.json` while it keeps failing to start
+/// (crates/forge-cli/src/daemon_failing.rs). A plain file on purpose: it must be readable exactly
+/// when the daemon, and the store behind it, are not.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+pub struct DaemonFailing {
+    last: u64,
+    failures: u32,
+    #[serde(default)]
+    exit_code: Option<i32>,
+    #[serde(default)]
+    error: String,
+}
+
+const DAEMON_FAILING_MAX_AGE_SECS: u64 = 24 * 3600;
+
+pub(crate) fn read_daemon_failing(path: &std::path::Path, now: u64) -> Option<DaemonFailing> {
+    let marker: DaemonFailing = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    (now.saturating_sub(marker.last) < DAEMON_FAILING_MAX_AGE_SECS).then_some(marker)
+}
+
+/// Reports a daemon that keeps failing to start, or `None` when it is fine or the marker is old.
+#[tauri::command(async)]
+pub fn daemon_failing() -> Option<DaemonFailing> {
+    let dir = directories::ProjectDirs::from("dev", "forge", "forge")?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    read_daemon_failing(&dir.data_dir().join("daemon-failing.json"), now)
+}
+
 /// Bare executable name to look for on `PATH` — `forge.exe` on Windows, `forge` elsewhere.
 pub(crate) fn forge_exe_name() -> &'static str {
     if cfg!(windows) {
@@ -741,6 +772,23 @@ mod tests {
 
         let path_var = std::env::join_paths([dir.clone()]).unwrap();
         assert_eq!(find_forge_binary_in(&path_var), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_daemon_failing_marker_is_read_while_fresh_and_ignored_once_old() {
+        let dir = std::env::temp_dir().join(format!("forge-daemon-failing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("daemon-failing.json");
+        std::fs::write(
+            &path,
+            r#"{"since":90,"last":100,"failures":4,"exit_code":78,"error":"schema too new","notified":true}"#,
+        )
+        .unwrap();
+        let fresh = read_daemon_failing(&path, 200).expect("fresh marker");
+        assert_eq!((fresh.failures, fresh.exit_code), (4, Some(78)));
+        assert_eq!(read_daemon_failing(&path, 100 + DAEMON_FAILING_MAX_AGE_SECS), None);
+        assert_eq!(read_daemon_failing(&dir.join("absent.json"), 200), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

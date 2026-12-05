@@ -11,6 +11,22 @@
 
 use super::*;
 
+/// The first-event deadline for a side call that sends `messages` (the whole transcript, for the
+/// final-answer and architect calls) on `model`: `idle`, raised to a long-prefill model's allowance
+/// for a prompt this size so a multi-million-token SubQ prompt is not cut before its first token.
+pub(crate) fn side_call_first_event(
+    model: &str,
+    idle: std::time::Duration,
+    messages: &[Message],
+) -> std::time::Duration {
+    first_event_deadline(
+        model,
+        idle,
+        idle.as_secs(),
+        forge_provider::rough_prompt_tokens(messages),
+    )
+}
+
 /// Prefix of every placeholder answer. The turn classifier treats text that starts with it as "no
 /// answer" so a turn that only got a placeholder is still reported as `NoOutput`, not a success.
 pub(crate) const NO_ANSWER_NOTICE: &str = "The turn ended before the model wrote an answer";
@@ -61,7 +77,8 @@ impl Session {
         let fut = self
             .provider
             .complete_with(model, &msgs, &[], &opts, &mut sink);
-        let mut resp = stream_with_idle_timeout(fut, &activity, None, idle)
+        let first_event = side_call_first_event(model, idle, &msgs);
+        let mut resp = stream_with_first_event_timeout(fut, &activity, None, idle, first_event)
             .await
             .ok()?;
         if resp.content.trim().is_empty() || !resp.tool_calls.is_empty() {
@@ -142,5 +159,35 @@ impl Session {
         }
 
         Ok((final_text, halted_by_loop_guard, hard_guard_abort))
+    }
+}
+
+#[cfg(test)]
+mod side_call_first_event_tests {
+    use super::*;
+
+    fn big(bytes: usize) -> Vec<Message> {
+        vec![Message::user("x".repeat(bytes))]
+    }
+
+    #[test]
+    fn a_huge_transcript_on_subq_gets_the_prefill_allowance() {
+        let idle = std::time::Duration::from_secs(180);
+        let got = side_call_first_event("subq::subq-savant-1.4", idle, &big(6_000_000));
+        // 6 MB ~ 2M tokens: 120 s + 500 s.
+        assert!(got.as_secs() >= 600, "got {got:?}");
+    }
+
+    #[test]
+    fn a_small_transcript_or_another_model_keeps_the_idle_window() {
+        let idle = std::time::Duration::from_secs(180);
+        assert_eq!(
+            side_call_first_event("subq::subq-savant-1.4", idle, &big(100)).as_secs(),
+            180
+        );
+        assert_eq!(
+            side_call_first_event("kimi::k3", idle, &big(6_000_000)),
+            idle
+        );
     }
 }

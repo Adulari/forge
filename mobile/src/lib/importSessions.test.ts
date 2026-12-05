@@ -2,6 +2,11 @@ import { describe, expect, it } from "vitest";
 
 import {
   type ImportCandidate,
+  type ImportConfigItem,
+  configSelectable,
+  configSubtitle,
+  configToast,
+  pruneConfigSelection,
   allSelected,
   IMPORT_BATCH,
   chunk,
@@ -129,5 +134,49 @@ describe("batching", () => {
       { results: [], imported: 49, skipped: 0, failed: 2 },
     ]);
     expect([merged.imported, merged.skipped, merged.failed]).toEqual([99, 1, 2]);
+  });
+});
+
+describe("Claude Code settings rows", () => {
+  const cfg = (over: Partial<ImportConfigItem>): ImportConfigItem => ({
+    id: "hook:user:settings.json:Stop:0.0",
+    kind: "hook",
+    scope: "user",
+    status: "new",
+    title: "Stop notify.sh",
+    detail: null,
+    ...over,
+  });
+  const rows = [
+    cfg({}),
+    cfg({ id: "m1", kind: "memory", status: "present" }),
+    cfg({ id: "h2", status: "skipped", detail: "Forge has no `TeammateIdle` event yet" }),
+  ];
+
+  it("only offers what would be written", () => {
+    expect(configSelectable(rows).map((r) => r.id)).toEqual(["hook:user:settings.json:Stop:0.0"]);
+    const kept = pruneConfigSelection(rows, new Set(["hook:user:settings.json:Stop:0.0", "m1", "gone"]));
+    expect([...kept]).toEqual(["hook:user:settings.json:Stop:0.0"]);
+  });
+
+  it("says why a row is skipped", () => {
+    expect(configSubtitle(rows[2])).toBe(
+      "Hook · your account · Skipped. Forge has no `TeammateIdle` event yet",
+    );
+    expect(configSubtitle(cfg({ scope: "project", kind: "memory" }))).toBe("Memory · this project · New");
+  });
+
+  it("summarises the result with the failures", () => {
+    expect(configToast([{ id: "a", result: "imported", error: null }])).toEqual({
+      message: "Imported 1 item",
+      tone: "success",
+    });
+    expect(
+      configToast([
+        { id: "a", result: "imported", error: null },
+        { id: "b", result: "failed", error: "x" },
+      ]).tone,
+    ).toBe("warn");
+    expect(configToast([{ id: "a", result: "present", error: null }]).message).toBe("Nothing new imported");
   });
 });

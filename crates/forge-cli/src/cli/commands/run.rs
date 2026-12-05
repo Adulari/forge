@@ -85,6 +85,7 @@ pub(crate) type PendingDuel = Option<(
 mod local_presence;
 use local_presence::LocalPresenceGuard;
 
+mod access_menu;
 mod atfiles;
 mod control_menu;
 mod turns_menu;
@@ -464,6 +465,9 @@ pub(crate) async fn run_chat_tui(
     crate::update_auto::on_launch(&tui_config).await;
     let (upd_tx, upd_rx) = std::sync::mpsc::channel::<update_check::UpdateEvent>();
     update_check::spawn_checker(&tui_config, upd_tx.clone());
+    if let Some(line) = crate::daemon_failing::current_line() {
+        let _ = upd_tx.send(update_check::UpdateEvent::Notice(line));
+    }
 
     // For Picker mode we start a fresh session; the picker fires on the first frame.
     let open_picker_on_start = matches!(resume_mode, ResumeMode::Picker);
@@ -2878,9 +2882,8 @@ pub(crate) async fn run_chat_tui(
                                 Err(e) => {
                                     voice_started_at = None;
                                     voice_model_path = None;
-                                    app.voice = Some(forge_tui::VoiceOverlay::error(e.to_string()));
                                     voice_error_until =
-                                        Some(Instant::now() + Duration::from_secs(2));
+                                        Some(show_voice_error(&mut app, &e.to_string()));
                                 }
                             }
                             dirty = true;
@@ -3021,6 +3024,13 @@ pub(crate) async fn run_chat_tui(
                                     }
                                 }
                             }
+                        }
+                    }
+                    KeyKind::DeleteForward
+                        if app.picker.kind == Some(forge_tui::PickerKind::Access) =>
+                    {
+                        if let Some(row) = app.picker.selected_row().cloned() {
+                            access_menu::delete(&mut app, &row);
                         }
                     }
                     KeyKind::DeleteForward
@@ -5577,8 +5587,7 @@ pub(crate) async fn run_chat_tui(
                     dirty = true;
                 }
                 Ok(Err(e)) => {
-                    app.voice = Some(forge_tui::VoiceOverlay::error(format!("voice: {e}")));
-                    voice_error_until = Some(Instant::now() + Duration::from_secs(2));
+                    voice_error_until = Some(show_voice_error(&mut app, &e.to_string()));
                     voice_model_path = None;
                     voice_download_progress_rx = None;
                     voice_download_done_rx = None;
@@ -5586,7 +5595,10 @@ pub(crate) async fn run_chat_tui(
                 }
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                    app.voice = None;
+                    voice_error_until = Some(show_voice_error(
+                        &mut app,
+                        "the model download stopped unexpectedly",
+                    ));
                     voice_download_progress_rx = None;
                     voice_download_done_rx = None;
                     dirty = true;
@@ -5614,14 +5626,16 @@ pub(crate) async fn run_chat_tui(
                 }
                 Ok(Err(e)) => {
                     voice_transcript_rx = None;
-                    app.voice = Some(forge_tui::VoiceOverlay::error(format!("voice: {e}")));
-                    voice_error_until = Some(Instant::now() + Duration::from_secs(2));
+                    voice_error_until = Some(show_voice_error(&mut app, &e.to_string()));
                     dirty = true;
                 }
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                     voice_transcript_rx = None;
-                    app.voice = None;
+                    voice_error_until = Some(show_voice_error(
+                        &mut app,
+                        "transcription stopped unexpectedly",
+                    ));
                     dirty = true;
                 }
             }

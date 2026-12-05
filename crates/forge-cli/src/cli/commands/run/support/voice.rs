@@ -1,5 +1,18 @@
 use super::*;
 
+/// How long the error card stays up. Two seconds was too short to read the actionable ones (for
+/// example the missing-recorder hint), and nothing recorded them anywhere else.
+pub(crate) const VOICE_ERROR_SHOWN: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// Show `message` on the voice card and keep it in the transcript, so a failure that scrolls
+/// past (or is dismissed with a key) can still be read afterwards. Returns when the card closes.
+pub(crate) fn show_voice_error(app: &mut forge_tui::App, message: &str) -> std::time::Instant {
+    let message = message.strip_prefix("voice: ").unwrap_or(message);
+    app.note(&format!("voice: {message}"));
+    app.voice = Some(forge_tui::VoiceOverlay::error(format!("voice: {message}")));
+    std::time::Instant::now() + VOICE_ERROR_SHOWN
+}
+
 pub(crate) fn voice_is_hold(held_ms: u128) -> bool {
     held_ms >= VOICE_PTT_HOLD_MS
 }
@@ -58,8 +71,7 @@ pub(crate) fn apply_voice_start(
         }
         VoiceStart::Error => {
             // `app.voice` is already the error card (set by `dispatch_command`).
-            *voice_error_until =
-                Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+            *voice_error_until = Some(std::time::Instant::now() + VOICE_ERROR_SHOWN);
         }
     }
 }
@@ -105,4 +117,41 @@ fn cached_transcriber(
     let transcriber = std::sync::Arc::new(forge_voice::Transcriber::load(model_path)?);
     *loaded = Some((model_path.to_path_buf(), transcriber.clone()));
     Ok(transcriber)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_voice_error_is_kept_in_the_transcript_and_shown_long_enough_to_read() {
+        let mut app = forge_tui::App::default();
+        let before = std::time::Instant::now();
+        let until = show_voice_error(&mut app, "no Linux microphone recorder found");
+        assert!(until >= before + std::time::Duration::from_secs(5));
+        assert!(matches!(
+            app.voice.as_ref().map(|v| &v.phase),
+            Some(forge_tui::VoicePhase::Error(m)) if m == "voice: no Linux microphone recorder found"
+        ));
+        let printed: String = app
+            .drain_flush()
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            printed.contains("voice: no Linux microphone recorder found"),
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn an_already_prefixed_error_is_not_double_prefixed() {
+        let mut app = forge_tui::App::default();
+        show_voice_error(&mut app, "voice: boom");
+        assert!(matches!(
+            app.voice.as_ref().map(|v| &v.phase),
+            Some(forge_tui::VoicePhase::Error(m)) if m == "voice: boom"
+        ));
+    }
 }

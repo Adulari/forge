@@ -73,9 +73,22 @@ fn row_line(m: &ImportMenu, r: &ImportRow, focused: bool, w: usize, now: i64) ->
         g().task_open
     };
     let agent = pad(&r.agent, 7);
-    let when = pad(&trunc(&age(now, r.modified), 8), 9);
+    let is_config = r.agent == super::CONFIG_AGENT;
+    let when = pad(
+        &trunc(
+            &if is_config {
+                String::new()
+            } else {
+                age(now, r.modified)
+            },
+            8,
+        ),
+        9,
+    );
     let state = pad(
-        if r.linked {
+        if let Some(state) = &r.state {
+            state.as_str()
+        } else if r.linked {
             "linked"
         } else if r.imported {
             "imported"
@@ -87,10 +100,11 @@ fn row_line(m: &ImportMenu, r: &ImportRow, focused: bool, w: usize, now: i64) ->
     let dir_w = (w / 3).clamp(10, 34);
     let fixed = 2 + 2 + 7 + 1 + dir_w + 1 + 9 + 8;
     let title_w = w.saturating_sub(fixed).max(8);
-    let dir = match (&r.cwd, r.cwd_exists) {
-        (Some(c), true) => short_dir(c, dir_w),
-        (Some(c), false) => format!("{} (missing)", short_dir(c, dir_w.saturating_sub(10))),
-        (None, _) => "(no folder)".to_string(),
+    let dir = match (&r.note, &r.cwd, r.cwd_exists) {
+        (Some(note), _, _) => trunc(note, dir_w),
+        (None, Some(c), true) => short_dir(c, dir_w),
+        (None, Some(c), false) => format!("{} (missing)", short_dir(c, dir_w.saturating_sub(10))),
+        (None, None, _) => "(no folder)".to_string(),
     };
     let dim = r.imported;
     let title_style = if dim { styles::faint() } else { styles::fg() };
@@ -132,7 +146,12 @@ fn filter_line(m: &ImportMenu) -> Line<'static> {
     spans.push(Span::styled(m.query.clone(), styles::fg()));
     spans.push(Span::styled("\u{258f}".to_string(), styles::brand()));
     spans.push(Span::raw("   "));
-    for f in [AgentFilter::All, AgentFilter::Claude, AgentFilter::Codex] {
+    for f in [
+        AgentFilter::All,
+        AgentFilter::Claude,
+        AgentFilter::Codex,
+        AgentFilter::Settings,
+    ] {
         let on = f == m.agent;
         spans.push(Span::styled(
             format!(" {} ", f.label()),
@@ -235,15 +254,14 @@ pub(crate) fn render_import_menu(f: &mut Frame, app: &App, region: Rect) {
         return;
     }
     f.render_widget(Paragraph::new(filter_line(m)), Rect { height: 1, ..inner });
-    let hint = visible
-        .get(m.cursor)
-        .filter(|r| !r.cwd_exists && !r.imported)
-        .map(|_| {
-            format!(
-                "Its folder is not on this machine: it opens in {}.",
-                m.fallback
-            )
-        });
+    let hint = visible.get(m.cursor).and_then(|r| match &r.note {
+        Some(note) => Some(note.clone()),
+        None if !r.cwd_exists && !r.imported => Some(format!(
+            "Its folder is not on this machine: it opens in {}.",
+            m.fallback
+        )),
+        None => None,
+    });
     let notice_rows = u16::from(m.notice.is_some() || hint.is_some());
     let body = Rect {
         y: inner.y + 2,

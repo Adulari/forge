@@ -17,6 +17,11 @@ on:
   schedule:
     - cron: "17 */3 * * *"
   workflow_dispatch:
+    inputs:
+      allow_shrink:
+        description: "Publish even if the feed holds under half the previously published models (use once after AA retires model variants)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -89,6 +94,7 @@ jobs:
         run: |
           args=(--export-mirror "out/$ASSET")
           if [ -f "previous/$ASSET" ]; then args+=(--previous "previous/$ASSET"); fi
+          if [ "${{ inputs.allow_shrink }}" = "true" ]; then args+=(--allow-shrink); fi
           target/debug/forge benchmarks "${args[@]}"
 
       - name: Publish to the rolling release

@@ -8,11 +8,13 @@ use forge_tui::{App, KeyKind};
 use tokio::sync::mpsc;
 
 use crate::cli::commands::continue_claude::continue_claude_session;
+use crate::cli::commands::import::cc_migrate::{self, Ctx, Status};
 use crate::cli::commands::import_sessions::{self, Agent, Selection};
 
 enum Msg {
     Scanned(Result<Vec<ImportRow>, String>),
     Imported(Result<(usize, usize, usize), String>),
+    ConfigImported(Result<(usize, usize), String>),
     Continued(Result<ContinueDone, String>),
 }
 
@@ -40,6 +42,32 @@ fn rows(found: Vec<import_sessions::Candidate>) -> Vec<ImportRow> {
             modified: c.modified,
             imported: c.imported_session_id.is_some(),
             linked: c.linked_session_id.is_some(),
+            note: None,
+            state: None,
+        })
+        .collect()
+}
+
+/// Hooks, memories, permission rules and settings Claude Code has on this machine, as picker rows;
+/// only the ones that would be written are selectable.
+fn config_rows(store: &forge_store::Store) -> Vec<ImportRow> {
+    let project = std::env::current_dir().ok();
+    let Some(ctx) = Ctx::live(Some(store), project, false) else {
+        return Vec::new();
+    };
+    cc_migrate::build_plan(&ctx)
+        .into_iter()
+        .map(|item| ImportRow {
+            agent: forge_tui::import_menu::CONFIG_AGENT.to_string(),
+            title: format!("{:?}: {}", item.kind, item.title).to_lowercase(),
+            id: item.id,
+            cwd: None,
+            cwd_exists: true,
+            modified: 0,
+            imported: item.status != Status::New,
+            linked: false,
+            note: item.detail,
+            state: Some(item.status.label().to_string()),
         })
         .collect()
 }
@@ -72,9 +100,32 @@ impl ImportMenuDriver {
         let tx = self.tx.clone();
         tokio::task::spawn_blocking(move || {
             let found = crate::open_store()
-                .map(|store| import_sessions::scan(Some(&store)))
+                .map(|store| {
+                    let mut all = rows(import_sessions::scan(Some(&store)));
+                    all.extend(config_rows(&store));
+                    all
+                })
                 .map_err(|e| format!("{e:#}"));
-            let _ = tx.send(Msg::Scanned(found.map(rows)));
+            let _ = tx.send(Msg::Scanned(found));
+        });
+    }
+
+    /// Apply the chosen settings rows off the render loop.
+    fn spawn_config_import(&self, ids: std::collections::HashSet<String>) {
+        let tx = self.tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let done = crate::open_store()
+                .map_err(|e| format!("{e:#}"))
+                .and_then(|store| {
+                    let ctx = Ctx::live(Some(&store), std::env::current_dir().ok(), false)
+                        .ok_or_else(|| "no home or config directory".to_string())?;
+                    let plan = cc_migrate::build_plan(&ctx);
+                    let out = cc_migrate::apply(&ctx, &plan, Some(&ids));
+                    let failed = out.iter().filter(|o| o.result == "failed").count();
+                    let imported = out.iter().filter(|o| o.result == "imported").count();
+                    Ok((imported, failed))
+                });
+            let _ = tx.send(Msg::ConfigImported(done));
         });
     }
 
@@ -126,6 +177,10 @@ impl ImportMenuDriver {
                     app.import_menu.finish_import(imported, skipped, failed)
                 }
                 Msg::Imported(Err(error)) => app.import_menu.fail_import(error),
+                Msg::ConfigImported(Ok((imported, failed))) => {
+                    app.import_menu.finish_config(imported, failed)
+                }
+                Msg::ConfigImported(Err(error)) => app.import_menu.fail_import(error),
                 Msg::Continued(Ok(done)) => {
                     app.import_menu.finish_continue();
                     self.switch = Some(done);
@@ -153,6 +208,16 @@ impl ImportMenuDriver {
             self.spawn_continue(cc_id.clone(), app.import_menu.fallback.clone());
         }
         if let ImportAction::Import(picks) = action {
+            let (config, picks): (Vec<_>, Vec<_>) = picks
+                .into_iter()
+                .partition(|(agent, _)| agent == forge_tui::import_menu::CONFIG_AGENT);
+            if !config.is_empty() {
+                let ids = config.into_iter().map(|(_, id)| id).collect();
+                self.spawn_config_import(ids);
+            }
+            if picks.is_empty() {
+                return;
+            }
             let picks: Vec<Selection> = picks
                 .into_iter()
                 .filter_map(|(agent, id)| {

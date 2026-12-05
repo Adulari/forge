@@ -407,6 +407,15 @@ fn print_session_list(sessions: &[SessionInfo]) {
 
 const RECONNECT_ATTEMPTS: u32 = 8;
 
+/// A refused connection says nothing about why; when the daemon has been recording failed starts,
+/// say that instead of leaving the user to guess.
+fn with_daemon_failure(e: anyhow::Error) -> anyhow::Error {
+    match crate::daemon_failing::current_line() {
+        Some(line) => e.context(line),
+        None => e,
+    }
+}
+
 /// Attach, and re-attach with backoff when the connection drops (network blip, daemon restart).
 /// A deliberate detach, a session closed by the daemon and stdin EOF all end the command; only a
 /// lost connection is retried, and giving up is an error rather than a silent exit 0.
@@ -417,13 +426,15 @@ async fn run_attach(base: &str, token: &str, id: &str) -> Result<()> {
         match attach_once(base, token, id, first).await {
             Ok(false) => return Ok(()),
             Ok(true) => failures = 0,
-            Err(e) if first => return Err(e),
+            Err(e) if first => return Err(with_daemon_failure(e)),
             Err(_) => {}
         }
         first = false;
         failures += 1;
         if failures > RECONNECT_ATTEMPTS {
-            bail!("lost the connection to session {id} and could not reconnect");
+            return Err(with_daemon_failure(anyhow::anyhow!(
+                "lost the connection to session {id} and could not reconnect"
+            )));
         }
         let wait = std::time::Duration::from_secs((1u64 << failures.min(4)).min(15));
         eprintln!(

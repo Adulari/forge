@@ -13,6 +13,10 @@ use forge_types::{
 use serde::{Deserialize, Serialize};
 
 mod adaptive_effort;
+mod disable_hint;
+pub use disable_hint::{disabled_refusal, unsendable_reason};
+mod key_removal;
+pub use key_removal::{remove_api_key_by_suffix, KeyRemoval};
 pub mod advisor;
 pub mod ci_parity;
 pub mod expert;
@@ -3636,7 +3640,7 @@ pub fn write_permission_mode(permission: PermissionMode) -> Result<PathBuf, Conf
 
 /// Set the top-level `permission_mode` key by editing the text, so comments, ordering and every
 /// other key survive (a parse-and-reserialize drops all comments).
-fn set_top_level_permission_mode(existing: &str, mode: &str) -> String {
+pub fn set_top_level_permission_mode(existing: &str, mode: &str) -> String {
     let line = format!("permission_mode = \"{mode}\"");
     let mut out: Vec<String> = Vec::new();
     let mut replaced = false;

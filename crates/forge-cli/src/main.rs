@@ -78,6 +78,7 @@ mod context_windows;
 mod control_http;
 mod control_settings;
 mod daemon_cwd;
+mod daemon_failing;
 mod doctor;
 mod doctor_agents;
 mod doctor_daemon;
@@ -370,6 +371,7 @@ async fn run_cli(login_path_added: Vec<String>) {
              / `FORGE_NO_REPORTS=1`."
         );
     }
+    let serving = matches!(&command, Command::Serve { cmd: None, .. });
     let result = cli::dispatch::dispatch(command).await;
     telemetry::finish(telemetry_run, result.is_ok());
     if let Err(e) = &result {
@@ -379,6 +381,9 @@ async fn run_cli(login_path_added: Vec<String>) {
     if let Err(e) = result {
         if is_broken_pipe(&e) {
             std::process::exit(141);
+        }
+        if serving {
+            daemon_failing::record_failure(&format!("{e:#}"), Some(exit_code_for(&e)));
         }
         print_top_level_error(&e);
         std::process::exit(exit_code_for(&e));

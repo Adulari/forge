@@ -400,6 +400,33 @@ pub fn diagnostics_line() -> Option<String> {
     RECORDED.get().cloned()
 }
 
+/// The message to show when a graphical session is missing, from the process environment alone.
+fn missing_display_message(has_x11: bool, has_wayland: bool) -> Option<&'static str> {
+    if has_x11 || has_wayland {
+        return None;
+    }
+    Some(
+        "no display found (neither DISPLAY nor WAYLAND_DISPLAY is set). Forge Desktop needs a \
+         graphical session; over SSH use `forge` (the terminal app) or `forge serve` instead.",
+    )
+}
+
+/// Fails with a readable message instead of tao's `Failed to initialize gtk backend!` panic when
+/// there is no usable display (#1855). `gtk::init` is idempotent, so tao's own call afterwards
+/// is unaffected.
+pub fn require_display() -> Result<(), String> {
+    let set = |key| std::env::var_os(key).is_some_and(|v| !v.is_empty());
+    if let Some(message) = missing_display_message(set("DISPLAY"), set("WAYLAND_DISPLAY")) {
+        return Err(message.to_string());
+    }
+    gtk::init().map_err(|error| {
+        format!(
+            "could not open the display ({error}). Check DISPLAY / WAYLAND_DISPLAY and that the \
+             graphical session is running."
+        )
+    })
+}
+
 /// Call first in `main`, before anything touches GTK or WebKit.
 pub fn init() {
     let env: BTreeMap<String, String> = std::env::vars().collect();
@@ -453,6 +480,13 @@ mod tests {
         ("DISPLAY", ":0"),
         ("HYPRLAND_INSTANCE_SIGNATURE", "x"),
     ];
+
+    #[test]
+    fn a_session_without_x11_or_wayland_has_no_display() {
+        assert!(missing_display_message(false, false).is_some());
+        assert!(missing_display_message(true, false).is_none());
+        assert!(missing_display_message(false, true).is_none());
+    }
 
     #[test]
     fn wayland_nvidia_webkit_254_falls_back_to_xwayland() {

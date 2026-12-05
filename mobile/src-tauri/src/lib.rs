@@ -20,6 +20,7 @@ mod about;
 mod appimage_launcher;
 mod auto_update;
 mod desktop_shell;
+mod lifecycle;
 #[cfg(target_os = "linux")]
 pub mod linux_render;
 mod menu;
@@ -191,6 +192,11 @@ fn perf_fixture_enabled() -> bool {
 pub fn run(process_start: Instant) {
     let _ = PERF_START.set(process_start);
     reporting::install_panic_hook();
+    #[cfg(target_os = "linux")]
+    if let Err(message) = linux_render::require_display() {
+        eprintln!("forge: {message}");
+        std::process::exit(1);
+    }
     perf_mark(|timeline| timeline.process_start_ms = Some(0.0));
     perf_mark(|timeline| timeline.builder_start_ms = Some(perf_elapsed_ms()));
     let mut builder = tauri::Builder::default();
@@ -234,6 +240,7 @@ pub fn run(process_start: Instant) {
             ota::ota_reset,
             auto_update::desktop_update_policy,
             serve_discovery::detect_forge_serve,
+            serve_discovery::daemon_failing,
             pinned::pinned_probe,
             pinned::pinned_proxy,
             nearby::nearby_hosts,
@@ -345,7 +352,7 @@ pub fn run(process_start: Instant) {
         // StatusNotifier host) hiding the sole window would leave Forge running with nothing
         // left to click, which is strictly worse than the close-quits behaviour it replaces.
         .on_window_event(|window, event| {
-            if window.label() != "main" || !tray::is_installed() {
+            if window.label() != "main" || !tray::is_installed() || lifecycle::is_exiting() {
                 return;
             }
             if let WindowEvent::ThemeChanged(theme) = event {
@@ -361,24 +368,31 @@ pub fn run(process_start: Instant) {
             perf_mark(|timeline| timeline.build_finished_ms = Some(perf_elapsed_ms()));
         })
         .expect("error while building tauri application")
-        .run(|_app, event| match event {
+        .run(|app, event| match event {
             // Tauri ends the event loop the moment the last window is destroyed, tray icon or
             // not, so hiding the window is only half the job. `code: None` is precisely that
             // path — tauri-runtime-wry only sets `Some` for `AppHandle::exit`, which is how
             // both Quit items (tray and the macOS Forge menu) leave, so this never makes the
             // app unquittable.
-            RunEvent::ExitRequested {
-                code: None, api, ..
-            } if tray::is_installed() => {
-                api.prevent_exit();
+            RunEvent::ExitRequested { code, api, .. } => {
+                if lifecycle::should_park_in_tray(
+                    code,
+                    tray::is_installed(),
+                    lifecycle::is_exiting(),
+                ) {
+                    api.prevent_exit();
+                } else {
+                    lifecycle::begin_exit(app);
+                }
             }
+            RunEvent::Exit => lifecycle::begin_exit(app),
             // With no visible window macOS has no Dock preview to click through; the Dock icon
             // reopen request is the OS's only "give me the window back" gesture.
             #[cfg(target_os = "macos")]
             RunEvent::Reopen {
                 has_visible_windows: false,
                 ..
-            } => menu::raise_main_window(_app),
+            } => menu::raise_main_window(app),
             _ => {}
         });
 }

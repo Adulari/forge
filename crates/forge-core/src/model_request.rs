@@ -1,6 +1,7 @@
 //! Provider request, stream handling, and failover policy for a model-loop step.
 
 use super::*;
+
 use crate::failure_verdict::{
     any_credentials_available, classify_attempt_failure, failure_verdict, in_set_advance_reason,
     pinned_failure_error, rejected_model_error,
@@ -131,14 +132,10 @@ pub(super) async fn request_provider_response(
             Err(forge_provider::ProviderError::Unavailable(format!(
                 "model '{active_model}' is serving another session"
             )))
-        } else if forge_config::is_model_disabled(active_model, &session.config.mesh.disabled)
-            || !forge_config::has_api_key(forge_config::provider_of(active_model))
+        } else if let Some(refusal) =
+            forge_config::unsendable_reason(active_model, &session.config.mesh.disabled)
         {
-            Err(forge_provider::ProviderError::Auth(format!(
-                "model '{}' is disabled or has no API key configured for provider '{}'",
-                active_model,
-                forge_config::provider_of(active_model)
-            )))
+            Err(forge_provider::ProviderError::Auth(refusal))
         } else {
             crate::error_report::note_request(active_model, session.temper().label());
             session.presenter.emit(PresenterEvent::ProviderRequest {

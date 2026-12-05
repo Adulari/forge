@@ -5375,6 +5375,9 @@ mod tests {
     #[path = "memory_capture_model.rs"]
     mod memory_capture_model_tests;
 
+    #[path = "disabled_pin.rs"]
+    mod disabled_pin_tests;
+
     #[path = "nudge_marker.rs"]
     mod nudge_marker_tests;
 

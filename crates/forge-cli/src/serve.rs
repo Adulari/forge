@@ -855,6 +855,7 @@ pub(crate) async fn serve_cmd(
     }
 
     println!("⚒ forge serve — multi-session daemon");
+    crate::daemon_failing::clear();
     println!("  listening on {addr} (stable port; sessions survive disconnects)");
     // The token is the credential: only a terminal gets it. Under `forge service` stdout is the
     // systemd journal, which other users and log shippers can read.
@@ -1113,10 +1114,7 @@ pub(crate) fn daemon_routes(state: Arc<DaemonState>) -> Router {
         // Provider/account management is deliberately Direct-only. These routes are absent from
         // forge-anywhere-protocol's typed allowlist, and responses never contain raw credentials.
         .route(&format!("{base}/api/providers"), get(providers_page))
-        .route(
-            &format!("{base}/api/providers/{{provider}}/keys"),
-            post(store_provider_key).delete(remove_provider_keys),
-        )
+        .merge(serve_providers::key_routes(&base))
         .route(
             &format!("{base}/api/providers/{{provider}}"),
             patch(set_provider_enabled),

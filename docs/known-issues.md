@@ -5,27 +5,28 @@ we know, and the planned fix.
 
 ## What is open right now
 
-Headings ending in `(fixed)` are kept as history. Currently open:
+Headings ending in `(fixed)` are kept as history. Nothing in the daemon-outage family is open: the
+store-poisoning outage ended (see below) and the two follow-ups it left are fixed.
 
-- **Store poisoning by dev builds — the outage is LIVE, the code fix is not** — anything built from
-  a working tree opened the real store and migrated it to that branch's schema; the installed
-  release binary then refuses it and `forge serve` cannot start. The store sits at **schema 26**
-  against an installed binary supporting **23**, with the daemon at **34,353 restarts** and
-  Anywhere dark (measured 2026-08-11 14:15). Every fix has now **merged** — per-route #985/#994,
-  the class fix #995, test isolation #965, permanent-failure exit #996 — but **none is released**,
-  so the machine still runs a binary that has none of them. Ending this needs a release, not more
-  code.
-- **No deadman alarm for the daemon** — those 34,353 restarts produced nothing but repeated journal
-  lines: no push, no notification, no statusline signal. The obvious sender reads its subscriber
-  list *from the store*, so it is silent in exactly the case it exists for.
-- **Version-notice labelling** — `OperationalNotice` renders the updater's *available* version
-  while `UpdateNotice` headings a bare `Forge <version>` for the *installed* one. #978 removed the
-  drift that made them diverge wildly (2.6.6 vs 2.12.1), so the numbers now agree, but the
-  installed-build heading still carries no qualifier saying which it is.
+- **Deadman alarm for the daemon (fixed)** — `forge service install` has written an
+  `OnFailure=forge-serve-alert.service` handler since #1134, which covers a permanent failure
+  (exit 78). A crash loop of any other kind never reached it, because the unit retries forever on
+  purpose (`StartLimitIntervalSec=0`, so a boot-time network outage cannot park Anywhere in
+  `failed`). `forge serve` now also writes a store-independent marker, `daemon-failing.json`, from
+  its own failure path; `forge doctor`, the TUI startup note, `forge attach` errors and the desktop
+  banner read it, and the third failed start in a row raises one desktop notification. See
+  [host-durability.md](features/host-durability.md#the-failing-daemon-marker).
+- **Version-notice labelling (fixed)** — update copy now says which build a version belongs to:
+  `Forge Desktop <v>` for the app, `Forge (CLI) <v>` for the daemon. The installed-build sheet was
+  already headed "What's new in v<v>".
 
 Everything else below is either resolved or a recorded measurement finding.
 
-## Store poisoning by dev builds
+## Store poisoning by dev builds (fixed)
+
+**Status (re-measured 2026-12-05): resolved.** The installed binary is 2.31.0 and carries every fix
+below; the store reads schema 58, `forge-serve` has `NRestarts=0` and has been active since the
+previous day. The measurements in the rest of this section are the August outage, kept as history.
 
 **Symptom (four occurrences):** `forge serve` refuses to start with `database schema version <n> is
 newer than this build supports (<m>)`, Anywhere goes down, and local Forge may keep answering on a
@@ -43,7 +44,7 @@ directly at `target/debug/forge` (#994).
 drop-in sets `StartLimitIntervalSec=0` so transient network failures retry forever, and nothing
 distinguished a permanent failure from a transient one.
 
-**This is not past tense.** Measured 2026-08-11 14:15: the store is at schema **26** while the
+**August 2026 measurement (history).** Measured 2026-08-11 14:15: the store is at schema **26** while the
 installed binary (2.12.2) supports **23**, and `forge-serve` is at **NRestarts=34353** — days of
 continuous failure with Anywhere dark throughout. The 2026-08-07 recovery (a hand-written
 `PRAGMA user_version = 23`) did not hold. Prefer re-measuring over trusting the number above; it
@@ -288,22 +289,23 @@ the deprecated `"v1Compatible"` layout, alongside the existing desktop version g
 confirmed only by a real `app-desktop.yml` run producing `.sig` files; that run is a re-dispatch
 against the existing `v2.13.0` tag, which is not moved.
 
-## No way to remove / disable a provider key or model
+## No way to remove / disable a provider key or model (fixed)
 
-**Symptom:** Once a provider key is set (env or keyring) there is no command to remove
-it or to disable a specific provider/model. Workaround used in practice: set the key
-to a junk value so auth fails and the mesh benches/avoids it.
+**Was:** there was no command to remove one of several stored keys, no way to switch a provider off
+without deleting its key from the terminal, and the TUI had no menu for any of it.
 
-**Shipped:**
-- `forge auth --remove <provider>` deletes the keyring entry (idempotent — reports if nothing
-  was stored).
-- `[mesh] disabled = ["openai", "gemini::antigravity-preview-05-2026"]` excludes a provider
-  or exact model id from discovery and routing.
-- `forge models --disable <model-or-provider>` / `--enable` edits that list without hand-editing
-  config. It takes the same two forms the config key does — a full model id or a bare provider —
-  and leaves the credential alone, which is the remedy when a stale key is causing failover noise
-  but you do not want to delete it.
-- `forge models --clear` wipes stale model benches.
+**Already shipped before the fix:** `forge auth --remove <provider>` (all stored keys),
+`[mesh] disabled` (provider or exact model id, honoured by discovery, ranking, failover, side calls
+and subagents), `forge models --disable/--enable`, `forge models --clear`, and the daemon's provider
+enable switch and key removal on the desktop and phone Providers page.
+
+**Fixed (PR #1919):** `forge auth <provider> --remove --key <suffix>` deletes one stored key chosen
+by its masked suffix (`forge_config::remove_api_key_by_suffix`); `forge auth <provider>
+--disable/--enable` and `forge models --disabled` cover provider switching and listing; the `/access`
+TUI menu does all of it interactively; pinning a disabled model is refused up front, and the
+request-time error names the exact `--enable` command. Docs: docs/features/provider-integrations.md.
+
+**Also fixed (follow-up PR):** the desktop and phone Providers page removes one stored key through `DELETE /api/providers/{provider}/keys/{suffix}` (Direct-only, not in the Anywhere bridge allowlist).
 
 **Status:** shipped + tested.
 

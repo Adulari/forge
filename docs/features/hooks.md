@@ -95,8 +95,7 @@ Hooks loaded from a Claude-Code-shaped `settings.json` (Forge's own `<config dir
 [project-trust.md](project-trust.md)) run in `cc_compat` mode: they get the CC stdin payload (`session_id`,
 `cwd`, `hook_event_name`, `tool_name`, `tool_input`, ...), start in the project directory with
 `CLAUDE_PROJECT_DIR` set, and their output is read with CC rules (exit 2 blocks, stderr is the
-reason). Bring your existing hooks over with `forge import claude --hooks` (opt-in; replaces only
-the `hooks` key of the destination file, so it is safe to re-run). Matchers use CC tool names, and a matcher with regex syntax (`.*`, `^Read$`, `mcp__.*`) is treated as a case-insensitive regex tested against the Forge name and its CC alias (plain `A|B` stays an exact-name list):
+reason). Bring your existing hooks over with `forge import claude --hooks` (opt-in; merges into the destination's `hooks`, never adds the same hook twice and keeps the ones already there, so it is safe to re-run; `--dry-run` shows what would come over and which events are skipped, `--force` replaces the `hooks` key; see [import-conversations.md](import-conversations.md)). Matchers use CC tool names, and a matcher with regex syntax (`.*`, `^Read$`, `mcp__.*`) is treated as a case-insensitive regex tested against the Forge name and its CC alias (plain `A|B` stays an exact-name list):
 `Bash` matches `shell`, `Edit` matches `edit_file`, and so on.
 
 | Event | CC behaviour implemented |

@@ -8,6 +8,7 @@
 // Types mirror the serde struct field names VERBATIM (snake_case) — do not camelCase the
 // wire (UI_RULES.md #4).
 
+import { providerKeyPath } from "./providerKeys";
 import { parseNoticesResponse, type NoticesResponse } from "./notices/core";
 import type { Crew, CrewBody } from "./crews";
 import { noteHostResponse } from "./hostStatus";
@@ -1066,6 +1067,10 @@ export function storeProviderKey(baseUrl: string, body: StoreProviderKeyRequest)
 
 export function removeProviderKeys(baseUrl: string, provider: string): Promise<ProvidersResponse> {
   return request(baseUrl, `/api/providers/${encodeURIComponent(provider)}/keys`, { method: "DELETE" });
+}
+
+export function removeProviderKey(baseUrl: string, provider: string, suffix: string): Promise<ProvidersResponse> {
+  return request(baseUrl, providerKeyPath(provider, suffix), { method: "DELETE" });
 }
 
 export function setProviderEnabled(baseUrl: string, body: SetProviderEnabledRequest): Promise<ProvidersResponse> {

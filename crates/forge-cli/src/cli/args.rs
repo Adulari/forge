@@ -750,6 +750,10 @@ pub(crate) enum Command {
         /// Remove an entry added by `--disable`, letting the mesh route to it again, then exit.
         #[arg(long, value_name = "MODEL_OR_PROVIDER")]
         enable: Option<String>,
+        /// List every entry currently in `[mesh] disabled` (the models and providers switched off
+        /// with `--disable` / `forge auth <provider> --disable`), then exit.
+        #[arg(long, conflicts_with_all = ["disable", "enable"])]
+        disabled: bool,
         /// Print a report card per model: how each one did FOR YOU over the last `--days` days
         /// (calls, share that completed, failed, failed over, median latency and cost, tool-error
         /// rate) beside its benchmark score. Reads only counts from the local store, then exits.
@@ -801,6 +805,10 @@ pub(crate) enum Command {
         /// With `--export-mirror`: the previously published document, to reject a truncated feed.
         #[arg(long, hide = true, value_name = "PATH", requires = "export_mirror")]
         previous: Option<std::path::PathBuf>,
+        /// With `--previous`: publish even when the feed holds under half the previous
+        /// document's models (the feed legitimately shrank, e.g. AA retired model variants).
+        #[arg(long, hide = true, requires = "previous")]
+        allow_shrink: bool,
     },
     /// Manage local LLMs (Ollama): detect specs, install/run a Gemma model that fits, list/start.
     Local {
@@ -845,7 +853,8 @@ pub(crate) enum Command {
     /// Store a provider API key securely in the OS keyring (reads the key from stdin). Runs ADD by
     /// default — repeat to stack multiple keys that Forge rotates across (multiplies free rate
     /// limits). `--replace` overwrites with a single key, `--list` shows how many are stored,
-    /// `--remove` deletes them all.
+    /// `--remove` deletes them all (`--remove --key …abcd` deletes just one), `--disable` /
+    /// `--enable` switch the provider off/on in the mesh and keep the key.
     Auth {
         /// Provider: anthropic, openai, gemini, groq, nvidia, sambanova, mistral, openrouter,
         /// together, fireworks, perplexity, bedrock, vertex, …, or `xai-oauth` / `codex-oauth`
@@ -854,8 +863,18 @@ pub(crate) enum Command {
         /// Delete all stored keys for this provider instead of setting one. For `xai-oauth` /
         /// `codex-oauth`: bare `--remove` signs out every account; pair with `--account <id>` to
         /// remove one.
-        #[arg(long, conflicts_with_all = ["list", "replace"])]
+        #[arg(long, conflicts_with_all = ["list", "replace", "disable", "enable"])]
         remove: bool,
+        /// With `--remove`: delete only the stored key ending in this masked suffix (the `…abcd`
+        /// from `--list`; at least 4 characters) and keep the others in rotation.
+        #[arg(long, value_name = "SUFFIX", requires = "remove")]
+        key: Option<String>,
+        /// Stop the mesh routing to this provider without deleting its key (undo: `--enable`).
+        #[arg(long, conflicts_with_all = ["list", "replace", "enable"])]
+        disable: bool,
+        /// Let the mesh route to this provider again after `--disable`.
+        #[arg(long, conflicts_with_all = ["list", "replace"])]
+        enable: bool,
         /// Show how many keys are stored for this provider (masked), don't read a new one. For
         /// `xai-oauth` / `codex-oauth`, lists every signed-in account and which one is active.
         #[arg(long, conflicts_with = "replace")]
