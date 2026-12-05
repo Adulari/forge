@@ -136,7 +136,7 @@ export function chooseUpdateBanner(facts: BannerFacts): UpdateBanner | null {
 export function bannerMessage(banner: UpdateBanner, appVersion: string): string {
   switch (banner.kind) {
     case "app-restart":
-      return `Updated to Forge ${banner.version} - restart to apply.`;
+      return `Updated to Forge Desktop ${banner.version} - restart to apply.`;
     case "app-install":
       return `Forge Desktop ${banner.version} is available (you have ${appVersion}).`;
     case "app-download":
@@ -146,7 +146,7 @@ export function bannerMessage(banner: UpdateBanner, appVersion: string): string 
         ? `Forge (CLI) ${banner.version} is available on this computer.`
         : `Forge (CLI) ${banner.version} is available. Update with: ${banner.command ?? "forge update"}`;
     case "daemon-notice":
-      return `Forge ${banner.version} is available on the host. Update it with \`forge update\` there.`;
+      return `Forge (CLI) ${banner.version} is available on the host. Update it with \`forge update\` there.`;
     case "daemon-self-updating":
       return `Forge (CLI) ${banner.version} is available. It updates itself when no session is busy.`;
     case "daemon-auto":

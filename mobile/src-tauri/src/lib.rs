@@ -240,6 +240,7 @@ pub fn run(process_start: Instant) {
             ota::ota_reset,
             auto_update::desktop_update_policy,
             serve_discovery::detect_forge_serve,
+            serve_discovery::daemon_failing,
             pinned::pinned_probe,
             pinned::pinned_proxy,
             nearby::nearby_hosts,

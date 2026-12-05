@@ -73,6 +73,14 @@ describe("chooseUpdateBanner", () => {
     expect(b).toMatchObject({ kind: "daemon-notice", version: "2.5.0" });
   });
 
+  it("labels every version as the Desktop app or the CLI, never a bare Forge version", () => {
+    const notice = chooseUpdateBanner({ ...base, isDesktop: false, identityLatest: "2.5.0" })!;
+    expect(bannerMessage(notice, "1")).toMatch(/^Forge \(CLI\) 2\.5\.0 is available on the host/);
+    expect(bannerMessage({ kind: "app-restart", version: "2.5.0" } as never, "1")).toBe(
+      "Updated to Forge Desktop 2.5.0 - restart to apply.",
+    );
+  });
+
   it("tolerates corrupt stored prefs", () => {
     expect(parsePrefs("{nope")).toEqual(EMPTY_PREFS);
     expect(parsePrefs('{"skipped":["a",1],"snoozedUntil":{"a":5,"b":"x"}}')).toEqual({

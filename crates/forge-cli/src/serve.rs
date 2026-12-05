@@ -855,6 +855,7 @@ pub(crate) async fn serve_cmd(
     }
 
     println!("⚒ forge serve — multi-session daemon");
+    crate::daemon_failing::clear();
     println!("  listening on {addr} (stable port; sessions survive disconnects)");
     // The token is the credential: only a terminal gets it. Under `forge service` stdout is the
     // systemd journal, which other users and log shippers can read.

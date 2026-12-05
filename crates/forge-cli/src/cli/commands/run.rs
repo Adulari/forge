@@ -464,6 +464,9 @@ pub(crate) async fn run_chat_tui(
     crate::update_auto::on_launch(&tui_config).await;
     let (upd_tx, upd_rx) = std::sync::mpsc::channel::<update_check::UpdateEvent>();
     update_check::spawn_checker(&tui_config, upd_tx.clone());
+    if let Some(line) = crate::daemon_failing::current_line() {
+        let _ = upd_tx.send(update_check::UpdateEvent::Notice(line));
+    }
 
     // For Picker mode we start a fresh session; the picker fires on the first frame.
     let open_picker_on_start = matches!(resume_mode, ResumeMode::Picker);

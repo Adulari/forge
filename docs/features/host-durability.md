@@ -90,6 +90,26 @@ still stops it. A permanent failure (exit 78) is exempt from restarts, lands in 
 rewritten only on install, so run `forge service install` once after upgrading (`forge doctor`
 flags the old unit).
 
+## The failing-daemon marker
+
+The unit retries forever, so `OnFailure=` only fires for a permanent failure. For everything else
+there is a plain file that depends on neither the daemon nor the store: `daemon-failing.json` in the
+daemon state directory (next to `pr-watch.json`; beside `FORGE_DB` when that is set). `forge serve`
+writes it when it exits with an error, `forge service alert` writes it when systemd gives up, and a
+successful bind removes it. It holds the failure count, the exit code and the last error line.
+
+- `forge doctor` reports it as a failed `daemon failing` check, even while the service manager says
+  the unit is fine.
+- The TUI prints it as a note when a session starts, and `forge attach` adds it to a connection
+  error ("daemon is failing: 5 failed starts, exit 78, last error: ...").
+- The desktop app shows a danger banner while the marker is under a day old.
+- The third consecutive failed start raises one desktop notification (`notify-send` on Linux,
+  `osascript` on macOS; Windows has no dependency-free toast, so it relies on the marker). A gap of
+  an hour starts a new episode and re-arms the notification.
+
+The marker is written by the `forge serve` process, so it works the same under systemd, launchd or
+a hand-run daemon. Only the systemd unit additionally gets `OnFailure=`.
+
 ## Rolling an update back
 
 `forge update` keeps the build it replaced beside the binary as `forge.prev` (one extra binary of

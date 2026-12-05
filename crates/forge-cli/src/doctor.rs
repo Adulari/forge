@@ -522,6 +522,15 @@ pub(crate) fn short(s: &str) -> String {
 /// What matters is an installed daemon that is NOT serving, and the state word distinguishes the
 /// cases that need different fixes (`failed` vs a restart loop vs simply stopped).
 pub(crate) async fn daemon_checks() -> Vec<Check> {
+    let mut out = daemon_service_checks().await;
+    out.splice(
+        0..0,
+        crate::doctor_daemon::failing_check(crate::daemon_failing::read()),
+    );
+    out
+}
+
+async fn daemon_service_checks() -> Vec<Check> {
     let status = match crate::cli::commands::service::query_service_status() {
         Ok(s) => s,
         // A missing/unavailable service manager is not a Forge fault — report and move on.
