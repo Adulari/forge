@@ -29,6 +29,7 @@ import { BUILTIN_COMMANDS, isKnownCommand, useSkillCommands } from "../../lib/co
 import { useAppShortcut } from "../../lib/shortcuts";
 import { mergeCommandSources } from "../../lib/commandSources";
 import { EMPTY_EDITS, type EditStack, recordEdit, redoEdit, undoEdit } from "../../lib/composerUndo";
+import { createDraftSaver } from "../../lib/draftSaver";
 import { clearDraft, clearDraftAttachments, getDraft, getDraftAttachments, setDraft, setDraftAttachments } from "../../lib/drafts";
 import { effectiveMode, type FollowUpMode, FOLLOW_UP_KEY } from "../../lib/followUp";
 import { useFollowUpSetting } from "../../lib/useFollowUpSetting";
@@ -279,17 +280,26 @@ function ComposerImpl({ sessionId, busy, online, suggestedPrompt, model, modelPi
     };
   }, [sessionId, setText, setAttachments]);
 
+  const draftSaver = useRef(
+    createDraftSaver(300, (id, value) => {
+      if (value.trim().length === 0) void clearDraft(id);
+      else void setDraft(id, value);
+    }),
+  );
   useEffect(() => {
     if (draftLoadedSession !== sessionId) return;
-    const timer = setTimeout(() => {
-      if (text.trim().length === 0) {
-        void clearDraft(sessionId);
-      } else {
-        void setDraft(sessionId, text);
-      }
-    }, 300);
-    return () => clearTimeout(timer);
+    draftSaver.current.schedule(sessionId, text);
   }, [draftLoadedSession, sessionId, text]);
+  // Leaving the session, unmounting or hiding the page writes what is pending instead of dropping it.
+  useEffect(() => {
+    const saver = draftSaver.current;
+    const onHide = () => saver.flush();
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") window.addEventListener("pagehide", onHide);
+    return () => {
+      if (typeof window !== "undefined" && typeof window.removeEventListener === "function") window.removeEventListener("pagehide", onHide);
+      saver.flush();
+    };
+  }, [sessionId]);
 
   useEffect(() => {
     if (draftLoadedSession !== sessionId) return;

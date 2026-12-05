@@ -278,3 +278,16 @@ export async function importInBatches(
   }
   return mergeReplies(replies);
 }
+
+/** Selected conversations the current filters hide: they are still imported, so the screen says so. */
+export function hiddenSelectionCount(visible: readonly ImportCandidate[], selected: ReadonlySet<string>): number {
+  const shown = new Set(visible.map(itemKey));
+  let hidden = 0;
+  for (const key of selected) if (!shown.has(key)) hidden += 1;
+  return hidden;
+}
+
+export function selectionSubtitle(selectedCount: number, hidden: number, importable: number): string {
+  if (selectedCount === 0) return `${importable} not yet in Forge`;
+  return hidden > 0 ? `${selectedCount} selected, ${hidden} hidden by filters (still imported)` : `${selectedCount} selected`;
+}

@@ -14,6 +14,8 @@ import {
   conversationAge,
   filterCandidates,
   folderOptions,
+  hiddenSelectionCount,
+  selectionSubtitle,
   importInBatches,
   importButtonLabel,
   importToast,
@@ -212,5 +214,17 @@ describe("importInBatches", () => {
     expect(calls).toBe(1);
     await importInBatches([], async () => { calls += 1; return ok(0); });
     expect(calls).toBe(1);
+  });
+});
+
+describe("selection vs filters", () => {
+  it("counts selected conversations the filters hide and says they are still imported", () => {
+    const a = row({ id: "a" });
+    const b = row({ id: "b", agent: "codex" });
+    const selected = new Set([itemKey(a), itemKey(b)]);
+    expect(hiddenSelectionCount([a], selected)).toBe(1);
+    expect(selectionSubtitle(2, 1, 5)).toBe("2 selected, 1 hidden by filters (still imported)");
+    expect(selectionSubtitle(2, 0, 5)).toBe("2 selected");
+    expect(selectionSubtitle(0, 0, 5)).toBe("5 not yet in Forge");
   });
 });

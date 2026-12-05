@@ -36,6 +36,7 @@ export function fleetStatuses(
 ): ServerFleetStatus[] {
   return servers.map((server, index) => {
     const fleet = fleets[index];
+    if (!fleet) return { id: server.id, name: server.name, reachability: "pending", waiting: 0, waitingIds: [] };
     // One failed poll is a blip, not an outage: it takes a stretch without a good answer.
     // (`failureCount` cannot say: polls do not retry, so it never passes 1.)
     const staleFor = nowMs - (fleet.dataUpdatedAt ?? nowMs);

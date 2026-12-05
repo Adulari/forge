@@ -36,3 +36,12 @@ describe("fleetStatuses", () => {
     expect(status.reachability).toBe("pending");
   });
 });
+
+describe("fleetStatuses with fewer fleets than servers", () => {
+  it("treats a server whose poll has not been created yet as pending instead of throwing", () => {
+    const two = [{ id: "s1", name: "a" }, { id: "s2", name: "b" }];
+    const out = fleetStatuses(two, [{ data: rows, isPending: false, isSuccess: true, failureCount: 0 }], 1_000_000);
+    expect(out.map((s) => s.reachability)).toEqual(["reachable", "pending"]);
+    expect(out[1].waiting).toBe(0);
+  });
+});
