@@ -268,12 +268,27 @@ fn main() {
     unsafe {
         libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
     }
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("build the tokio runtime")
-        .block_on(run_cli(login_path_added));
+    // Parsing the clap command tree needs a ~1.7 MiB frame in a debug build (measured on
+    // `Command::augment_subcommands`), and Windows gives the main thread 1 MiB, so the real work
+    // runs on a thread whose stack is explicit instead of the platform's default.
+    let worker = std::thread::Builder::new()
+        .name("forge-main".into())
+        .stack_size(MAIN_STACK_BYTES)
+        .spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("build the tokio runtime")
+                .block_on(run_cli(login_path_added));
+        })
+        .expect("spawn the main worker thread");
+    // Re-raising keeps a panic's exit status (101) and the panic hook output the same as before.
+    if let Err(panic) = worker.join() {
+        std::panic::resume_unwind(panic);
+    }
 }
+
+pub(crate) const MAIN_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 /// How a failed write to stdout/stderr ends the process, from the text of the panic `print!` raises.
 #[derive(Debug, PartialEq, Eq)]
@@ -405,10 +420,23 @@ async fn run_cli(login_path_added: Vec<String>) {
 /// untouched.
 fn exit_code_for(e: &anyhow::Error) -> i32 {
     const EX_CONFIG: i32 = 78;
-    if e.chain().any(|c| {
-        c.downcast_ref::<forge_store::StoreError>()
-            .is_some_and(|s| matches!(s, forge_store::StoreError::SchemaTooNew { .. }))
-    }) {
+    // A config file that does not parse (or fails validation) stays that way until someone edits
+    // it, so a restart loop only hides the one-line cause in the journal.
+    let bad_config = e.chain().any(|c| {
+        c.downcast_ref::<forge_config::ConfigError>()
+            .is_some_and(|c| {
+                matches!(
+                    c,
+                    forge_config::ConfigError::Load(_) | forge_config::ConfigError::Invalid(_)
+                )
+            })
+    });
+    if bad_config
+        || e.chain().any(|c| {
+            c.downcast_ref::<forge_store::StoreError>()
+                .is_some_and(|s| matches!(s, forge_store::StoreError::SchemaTooNew { .. }))
+        })
+    {
         EX_CONFIG
     } else {
         1
@@ -535,6 +563,34 @@ mod error_hint_tests {
     }
 
     /// The pre-existing branches must be untouched by the early return.
+    /// A corrupt config.toml reaches the top level as `loading Forge configuration` over a
+    /// figment error; it must be a permanent failure so `RestartPreventExitStatus=78` stops the loop.
+    #[test]
+    fn a_config_that_does_not_parse_is_a_permanent_failure() {
+        let dir = std::env::temp_dir().join(format!("forge-badcfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[mesh]\nfast = = 1\n").unwrap();
+        let err = forge_config::ConfigError::from(
+            figment::Figment::new()
+                .merge(<figment::providers::Toml as figment::providers::Format>::file_exact(&path))
+                .extract::<toml::Value>()
+                .unwrap_err(),
+        );
+        let wrapped = anyhow::Error::new(err).context("loading Forge configuration");
+        assert_eq!(exit_code_for(&wrapped), 78);
+        let one_line = format!("{wrapped:#}");
+        assert!(one_line.contains("config.toml"), "{one_line}");
+        let invalid = anyhow::Error::new(forge_config::ConfigError::Invalid("x".into()));
+        assert_eq!(exit_code_for(&invalid), 78);
+        let missing_key = anyhow::Error::new(forge_config::ConfigError::MissingKey(
+            "a".into(),
+            "B".into(),
+        ));
+        assert_eq!(exit_code_for(&missing_key), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn other_errors_keep_their_existing_hints() {
         let provider = anyhow::anyhow!("no usable model for this request");

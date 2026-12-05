@@ -115,15 +115,7 @@ fn selected(selectors: &[String], key: &str, name: &str) -> bool {
 
 /// `*` matches anything, including `::` and spaces.
 fn glob_star(pattern: &str, text: &str) -> bool {
-    let (p, t) = (pattern.replace("**", "*"), text);
-    fn go(p: &[u8], t: &[u8]) -> bool {
-        match p.first() {
-            None => t.is_empty(),
-            Some(b'*') => (0..=t.len()).any(|i| go(&p[1..], &t[i..])),
-            Some(c) => t.first() == Some(c) && go(&p[1..], &t[1..]),
-        }
-    }
-    go(p.as_bytes(), t.as_bytes())
+    super::glob::matches(pattern, text, super::glob::Style::Flat)
 }
 
 /// Apply `include` / `exclude`: excluded steps become skips, included skips become steps.

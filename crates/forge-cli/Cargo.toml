@@ -120,3 +120,4 @@ tokio = { workspace = true, features = ["test-util"] }
 rusqlite = { workspace = true }
 # In-memory secret_store for tests (resolver=2: does not leak into production builds).
 forge-config = { workspace = true, features = ["test-secrets"] }
+figment = { version = "0.10", features = ["toml"] }
