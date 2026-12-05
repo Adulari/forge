@@ -2516,8 +2516,21 @@ enum MergeOutcome {
 
 /// Run `git -C <root> <args>`, returning trimmed stdout on success.
 pub(crate) fn git_stdout(root: &std::path::Path, args: &[&str]) -> Result<String, String> {
-    let mut full = vec!["-C", root.to_str().unwrap_or(".")];
-    full.extend_from_slice(args);
+    git_stdout_with(root, args, false)
+}
+
+/// [`git_stdout`] for a command whose hooks the user relies on (a commit).
+pub(crate) fn git_stdout_hooked(root: &std::path::Path, args: &[&str]) -> Result<String, String> {
+    git_stdout_with(root, args, true)
+}
+
+fn git_stdout_with(root: &std::path::Path, args: &[&str], hooks: bool) -> Result<String, String> {
+    let mut full: Vec<String> = forge_core::git_guard::config_args(hooks)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    full.extend(["-C".into(), root.to_str().unwrap_or(".").into()]);
+    full.extend(forge_core::git_guard::with_diff_flags(args));
     let out = std::process::Command::new("git")
         .args(&full)
         .output()

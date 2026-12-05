@@ -75,6 +75,7 @@ fn tail(text: &str) -> String {
 async fn run_network_git(root: &Path, args: &[String]) -> Result<String, String> {
     let mut command = tokio::process::Command::new("git");
     command
+        .args(forge_core::git_guard::network_config_args())
         .arg("-C")
         .arg(root)
         .args([

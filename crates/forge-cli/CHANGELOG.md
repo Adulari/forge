@@ -27,6 +27,8 @@ All notable changes to Forge are documented here. The format follows
 - `merge` and `discard` on a session, `projects/clone`, `projects/init` and `worktrees/pull` now need the `workspace-write` scope, like `ship` and the git routes. A paired device with only `prompt` could previously merge or delete a session's branch, clone into or `git init` any folder, and stash-and-pull a checkout.
 - A project's skill paths that are dangling symlinks (for example a committed `.forge/installed-skills.toml` pointing at a file that does not exist yet) are now refused like links that leave the repository; the lockfile write used to follow them and create the file outside the project.
 - Git route paths written with backslashes (`a\..\..\b`) no longer slip past the `..` check; the separators are normalised before the path is checked.
+- Forge no longer signals a process chosen by a repository. A background-job record in the workspace's legacy `.forge/jobs/` is shown but never trusted: stopping it is refused while its process is alive, and a tunnel it names is ignored, so a crafted record cannot make Forge kill an unrelated process group.
+- Git commands the daemon runs in a client-named or untrusted folder (`status`, `diff`, `worktrees`, `worktrees/pull`, project clone and init, the git routes) no longer run programs from the repository's own config: `core.fsmonitor`, `core.hooksPath` (outside commit and switch, which keep their hooks), `diff.external`, textconv drivers and a repository `credential.helper` are neutralised.
 
 ## [2.31.0] - 2026-12-02
 

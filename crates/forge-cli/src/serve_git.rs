@@ -461,8 +461,27 @@ fn no_such_session() -> Response {
 /// Run `git -C <root> <args>` and return raw (untrimmed) stdout — the diff routes need the exact
 /// bytes, which [`git_stdout`]'s trim would corrupt.
 fn git_raw(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let mut full = vec!["--literal-pathspecs", "-C", root.to_str().unwrap_or(".")];
-    full.extend_from_slice(args);
+    git_raw_with(root, args, false)
+}
+
+/// [`git_raw`] for the operations whose hooks the user relies on (commit, switch).
+fn git_raw_hooked(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    git_raw_with(root, args, true)
+}
+
+/// The repository's own config can name a program for `core.fsmonitor`, hooks, or a diff driver;
+/// reads never run them (see [`forge_core::git_guard`]).
+fn git_raw_with(root: &Path, args: &[&str], hooks: bool) -> Result<Vec<u8>, String> {
+    let mut full: Vec<String> = forge_core::git_guard::config_args(hooks)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    full.extend([
+        "--literal-pathspecs".into(),
+        "-C".into(),
+        root.to_str().unwrap_or(".").into(),
+    ]);
+    full.extend(forge_core::git_guard::with_diff_flags(args));
     let out = std::process::Command::new("git")
         .args(&full)
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -641,10 +660,13 @@ fn untracked_as_new_file_diffs(dir: &Path) -> String {
         }
         let Ok(output) = std::process::Command::new("git")
             .current_dir(dir)
+            .args(forge_core::git_guard::config_args(false))
             .args([
                 "-c",
                 "core.quotePath=false",
                 "diff",
+                "--no-ext-diff",
+                "--no-textconv",
                 "--no-index",
                 "--",
                 "/dev/null",

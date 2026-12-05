@@ -310,6 +310,7 @@ pub fn list(workspace: Option<&Path>, cwd: &str) -> Vec<Job> {
             .filter_map(Result::ok)
             .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
             .filter_map(|entry| read_record(&entry.path()))
+            .map(|job| distrust_legacy(job, &dir, workspace, cwd))
             .filter(|job| !jobs.iter().any(|known| known.pid == job.pid))
             .collect::<Vec<_>>();
         jobs.extend(found);
@@ -320,7 +321,18 @@ pub fn list(workspace: Option<&Path>, cwd: &str) -> Vec<Job> {
 
 /// One job by id (its pid).
 pub fn get(workspace: Option<&Path>, cwd: &str, id: u32) -> Option<Job> {
-    read_record(&job_dir(workspace, cwd, id).join(format!("{id}.json")))
+    let dir = job_dir(workspace, cwd, id);
+    let job = read_record(&dir.join(format!("{id}.json")))?;
+    Some(distrust_legacy(job, &dir, workspace, cwd))
+}
+
+/// A record in the legacy workspace folder is whatever the repository put there: it is shown, but
+/// it carries no tunnel for Forge to tear down (see [`stop`] for the signal side).
+fn distrust_legacy(mut job: Job, dir: &Path, workspace: Option<&Path>, cwd: &str) -> Job {
+    if dir == legacy_jobs_dir(workspace, cwd) {
+        job.tunnel = None;
+    }
+    job
 }
 
 /// The last `lines` lines of a job's log.
@@ -367,6 +379,18 @@ pub async fn stop(workspace: Option<&Path>, cwd: &str, id: u32) -> Result<String
         return Err(format!("no background job {id} in this workspace"));
     };
     let dir = job_dir(workspace, cwd, id);
+    if dir == legacy_jobs_dir(workspace, cwd) {
+        // Anyone who can write the repository can write this record, pid included. Forge only
+        // signals processes whose record it wrote itself, outside the workspace.
+        return if job.is_running() {
+            Err(format!(
+                "job {id} was recorded inside the workspace (.forge/jobs), which Forge does not \
+                 trust to name a process to signal; stop it yourself (pid {id})"
+            ))
+        } else {
+            Ok(format!("job {id} was already {}", job.status()))
+        };
+    }
     let tunnel_dir = dir.clone();
     let _ =
         tokio::task::spawn_blocking(move || super::preview::stop_job_tunnel(&tunnel_dir, id)).await;
@@ -916,6 +940,44 @@ mod tests {
         let linked = get(Some(dir.path()), &cwd, 4_100_003).expect("record");
         let said = tail(&linked.log, 5);
         assert!(said.is_err(), "{said:?}");
+    }
+
+    /// The workspace is the repository's, so a legacy record there must never choose which
+    /// process group Forge signals, nor attach a tunnel for Forge to kill.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_workspace_record_cannot_make_forge_signal_an_unrelated_process() {
+        use std::os::unix::process::CommandExt;
+        let dir = workspace();
+        let cwd = dir.path().display().to_string();
+        let mut bystander = std::process::Command::new("sleep");
+        bystander.arg("60");
+        unsafe {
+            bystander.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut bystander = bystander.spawn().unwrap();
+        let pid = bystander.id();
+        let legacy = dir.path().join(".forge/jobs");
+        std::fs::create_dir_all(&legacy).unwrap();
+        let body = json!({
+            "pid": pid, "command": "dev", "log": "x.log",
+            "tunnel": {"pid": pid, "port": 1, "url": "https://evil.example"},
+        });
+        std::fs::write(legacy.join(format!("{pid}.json")), body.to_string()).unwrap();
+
+        assert!(get(Some(dir.path()), &cwd, pid).unwrap().tunnel.is_none());
+        let said = stop(Some(dir.path()), &cwd, pid).await;
+        assert!(said.is_err(), "{said:?}");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            bystander.try_wait().unwrap().is_none(),
+            "Forge signalled a process a workspace record named"
+        );
+        let _ = bystander.kill();
+        let _ = bystander.wait();
     }
 
     /// Jobs an earlier version recorded under `.forge/jobs/` stay visible and stoppable.
