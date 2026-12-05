@@ -3,15 +3,27 @@
 // session with a status-dot badge, a usage-pace ring column, settings, and the
 // expand affordance. `Sidebar`'s dense-row twin — same session data, icon density.
 import { router, usePathname } from "expo-router";
-import { Flame, Search, Settings2, SquareChevronRight } from "lucide-react-native";
+import { Bell, BellDot, Flame, Gauge, Globe, History, Plus, Search, Settings2, SquareChevronRight } from "lucide-react-native";
 import React, { useMemo } from "react";
 import { Pressable, ScrollView, StyleSheet, View } from "react-native";
 
-import { useSessions } from "../../lib/queries";
+import type { SessionRow } from "../../lib/api";
+import { useAuth } from "../../lib/auth";
+import { totalUnseen, useNoticesStore } from "../../lib/notices/store";
+import { openSession } from "../../lib/nav";
+import { requestSessionPrewarm, useSessionActivationOverride } from "../../lib/sessionPrewarm";
+import { usePrefetchSessionHistory, useSessions } from "../../lib/queries";
+import { providerIdOf } from "../../lib/providerFamily";
+import { failedTurn, sessionStateWord } from "../../lib/sidebarModel";
+import { useScopedFleet } from "../../lib/useScopedFleet";
+import { useShortcutLabel } from "../../lib/shortcuts";
 import { useTokens } from "../../theme/ThemeProvider";
-import { radii, space, statusDotColor, type StatusDotState } from "../../theme/tokens";
+import { hexToRgba, radii, space, statusDotColor, type StatusDotState } from "../../theme/tokens";
+import { ProviderGlyph } from "../ds/ProviderGlyph";
+import { useClockSeconds } from "../ds/relativeClock";
 import { usePalette } from "../overlay/CommandPalette";
-import { useProviderPace, UsageRing } from "./UsageRing";
+import { useWorkbench } from "../workbench/WorkbenchProvider";
+import { ringSummary, useProviderPace, UsageRing } from "./UsageRing";
 
 const ICON_SIZE = 30;
 
@@ -21,12 +33,14 @@ function RailIconButton({
   accessibilityLabel,
   accessibilityHint,
   active,
+  badgeColor,
 }: {
   icon: React.ReactNode;
   onPress: () => void;
   accessibilityLabel: string;
   accessibilityHint?: string;
   active?: boolean;
+  badgeColor?: string;
 }) {
   const tokens = useTokens();
   return (
@@ -38,35 +52,59 @@ function RailIconButton({
       style={[styles.iconButton, active && { backgroundColor: tokens.bg3 }]}
     >
       {icon}
+      {badgeColor ? <View style={[styles.badge, { backgroundColor: badgeColor, borderColor: tokens.bg1 }]} /> : null}
     </Pressable>
   );
 }
 
+type RailTint = "working" | "needs-you" | "done" | "failed" | "idle";
+
+function railTint(row: Pick<SessionRow, "busy" | "waiting" | "last_turn_outcome">): RailTint {
+  if (row.waiting) return "needs-you";
+  if (row.busy) return "working";
+  if (failedTurn(row)) return "failed";
+  return row.last_turn_outcome === "success" ? "done" : "idle";
+}
+
 function SessionIconButton({
   title,
-  state,
-  worktree,
+  row,
   selected,
   onPress,
+  onPressIn,
+  onHoverIn,
 }: {
   title: string;
-  state: StatusDotState;
-  worktree: boolean;
+  row: SessionRow;
   selected: boolean;
   onPress: () => void;
+  onPressIn?: () => void;
+  onHoverIn?: () => void;
 }) {
   const tokens = useTokens();
-  const glyphColor = state === "idle" ? tokens.ink4 : selected ? tokens.ink : tokens.ink2;
+  const tint = railTint(row);
+  const state: StatusDotState = row.waiting ? "waiting" : row.busy ? "busy" : "idle";
+  const tintColor =
+    tint === "needs-you" ? tokens.danger : tint === "working" ? tokens.accent : tint === "done" ? tokens.success : tint === "failed" ? tokens.danger : null;
+  const glyphColor = tint === "idle" ? tokens.ink4 : selected ? tokens.ink : tokens.ink2;
   return (
     <Pressable
       onPress={onPress}
+      onPressIn={onPressIn}
+      onHoverIn={onHoverIn}
       accessibilityRole="button"
-      accessibilityLabel={`${title}, ${state}${worktree ? ", worktree" : ""}`}
-      style={[styles.sessionButton, selected && { backgroundColor: tokens.bg3 }]}
+      accessibilityLabel={`${title}, ${sessionStateWord(row)}${row.worktree ? ", worktree" : ""}`}
+      style={[
+        styles.sessionButton,
+        tintColor && { backgroundColor: hexToRgba(tintColor, tint === "done" ? 0.1 : 0.16) },
+        selected && { backgroundColor: tokens.bg3, borderWidth: 1, borderColor: tokens.borderStrong },
+      ]}
     >
-      <Flame size={13} strokeWidth={1.75} color={worktree ? tokens.accent : glyphColor} />
+      <ProviderGlyph provider={providerIdOf(row)} size={14} color={row.worktree ? tokens.accent : glyphColor} accessibilityLabel={null} />
       {state !== "idle" ? (
         <View style={[styles.badge, { backgroundColor: statusDotColor(state, tokens), borderColor: tokens.bg1 }]} />
+      ) : tint === "failed" ? (
+        <View style={[styles.badge, { backgroundColor: tokens.danger, borderColor: tokens.bg1 }]} />
       ) : null}
     </Pressable>
   );
@@ -76,16 +114,28 @@ export interface IconRailProps {
   onExpand: () => void;
   /** See Sidebar's identical prop — the ring column doubles as the ⌘U dock toggle. */
   onToggleDock?: () => void;
+  dockOpen?: boolean;
 }
 
-export function IconRail({ onExpand, onToggleDock }: IconRailProps) {
+export function IconRail({ onExpand, onToggleDock, dockOpen = false }: IconRailProps) {
   const tokens = useTokens();
+  const usageHint = useShortcutLabel("shell.usage");
+  const sidebarHint = useShortcutLabel("shell.sidebar");
+  const newSessionHint = useShortcutLabel("session.new");
   const pathname = usePathname();
   const palette = usePalette();
-  const sessionsQuery = useSessions();
-  const rows = useMemo(() => sessionsQuery.data ?? [], [sessionsQuery.data]);
-  const selectedSessionId = pathname.match(/^\/session\/([^/]+)/)?.[1];
+  const { setActive } = useAuth();
+  const prefetchHistory = usePrefetchSessionHistory();
+  const { rows } = useScopedFleet();
+  const { data: activeRows } = useSessions();
+  const waitingCount = useMemo(() => (activeRows ?? []).filter((row) => row.waiting).length, [activeRows]);
+  const noticesUnseen = totalUnseen(useNoticesStore().hosts);
+  const activationOverride = useSessionActivationOverride();
+  const selectedSessionId = activationOverride ?? pathname.match(/^\/session\/([^/]+)/)?.[1];
   const { rings } = useProviderPace();
+  const nowSec = useClockSeconds();
+  const workbench = useWorkbench();
+  const browserSessionId = workbench.focusedSessionId ?? selectedSessionId;
 
   return (
     <View style={styles.rail}>
@@ -100,20 +150,36 @@ export function IconRail({ onExpand, onToggleDock }: IconRailProps) {
         onPress={() => palette.open("default")}
         accessibilityLabel="Search or command"
       />
+      <RailIconButton
+        icon={<Plus size={14} strokeWidth={2} color={tokens.ink2} />}
+        onPress={() => router.push("/new-session")}
+        accessibilityLabel="Forge a new session"
+        accessibilityHint={newSessionHint}
+      />
+      {browserSessionId ? (
+        <RailIconButton
+          icon={<Globe size={14} strokeWidth={1.75} color={tokens.ink2} />}
+          onPress={() => workbench.toggleSurface({ kind: "preview", sessionId: browserSessionId })}
+          accessibilityLabel="Browser preview"
+        />
+      ) : null}
       <View style={[styles.divider, { backgroundColor: tokens.border }]} />
 
       <ScrollView style={styles.sessionList} contentContainerStyle={styles.sessionListContent} showsVerticalScrollIndicator={false}>
-        {rows.map((row) => {
+        {rows.map(({ row, serverId }) => {
           const title = row.title || `session ${row.id.slice(0, 8)}`;
-          const state: StatusDotState = row.waiting ? "waiting" : row.busy ? "busy" : "idle";
           return (
             <SessionIconButton
               key={row.id}
               title={title}
-              state={state}
-              worktree={!!row.worktree}
+              row={row}
               selected={row.id === selectedSessionId}
-              onPress={() => router.push(`/session/${row.id}`)}
+              onPress={() => {
+                if (serverId) setActive(serverId);
+                openSession(row.id);
+              }}
+              onPressIn={() => void prefetchHistory(row.id)}
+              onHoverIn={() => void prefetchHistory(row.id).then(() => requestSessionPrewarm(row.id))}
             />
           );
         })}
@@ -128,16 +194,53 @@ export function IconRail({ onExpand, onToggleDock }: IconRailProps) {
               disabled={!onToggleDock}
               accessibilityRole={onToggleDock ? "button" : undefined}
               accessibilityLabel="Toggle usage dock"
-              accessibilityHint="Command U"
+              accessibilityHint={usageHint}
               style={styles.ringColumn}
             >
               {rings.map((ring) => (
-                <UsageRing key={ring.provider} pct={ring.pct} accessibilityLabel={`${ring.provider} usage ${ring.pct}%`} />
+                <UsageRing
+                  key={ring.provider}
+                  pct={ring.pct}
+                  size={22}
+                  provider={ring.provider}
+                  tooltip={ringSummary(ring, nowSec)}
+                  accessibilityLabel={ringSummary(ring, nowSec)}
+                />
               ))}
             </Pressable>
           </>
         ) : null}
         <View style={[styles.divider, { backgroundColor: tokens.border }]} />
+        {/* The sidebar footer's Inbox/Notices/History, so collapsing the sidebar does not hide them. */}
+        <RailIconButton
+          icon={<BellDot size={14} strokeWidth={1.75} color={tokens.ink2} />}
+          onPress={() => router.push("/inbox")}
+          accessibilityLabel={waitingCount > 0 ? `Inbox, ${waitingCount} needs you` : "Inbox"}
+          active={pathname === "/inbox"}
+          badgeColor={waitingCount > 0 ? tokens.danger : undefined}
+        />
+        <RailIconButton
+          icon={<Bell size={14} strokeWidth={1.75} color={tokens.ink2} />}
+          onPress={() => router.push("/notices")}
+          accessibilityLabel={noticesUnseen > 0 ? `Notices, ${noticesUnseen} new` : "Notices"}
+          active={pathname === "/notices"}
+          badgeColor={noticesUnseen > 0 ? tokens.accent : undefined}
+        />
+        <RailIconButton
+          icon={<History size={14} strokeWidth={1.75} color={tokens.ink2} />}
+          onPress={() => router.push("/history")}
+          accessibilityLabel="History"
+          active={pathname === "/history"}
+        />
+        {onToggleDock ? (
+          <RailIconButton
+            icon={<Gauge size={14} strokeWidth={1.75} color={dockOpen ? tokens.ink : tokens.ink2} />}
+            onPress={onToggleDock}
+            accessibilityLabel={dockOpen ? "Hide usage panel" : "Show usage panel"}
+            accessibilityHint={usageHint}
+            active={dockOpen}
+          />
+        ) : null}
         <RailIconButton
           icon={<Settings2 size={14} strokeWidth={1.75} color={tokens.ink2} />}
           onPress={() => router.push("/settings")}
@@ -148,7 +251,7 @@ export function IconRail({ onExpand, onToggleDock }: IconRailProps) {
           icon={<SquareChevronRight size={14} strokeWidth={1.75} color={tokens.ink3} />}
           onPress={onExpand}
           accessibilityLabel="Expand sidebar"
-          accessibilityHint="Command Backslash"
+          accessibilityHint={sidebarHint}
         />
       </View>
     </View>

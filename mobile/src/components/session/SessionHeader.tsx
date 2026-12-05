@@ -9,6 +9,7 @@ import {
   Files,
   GitFork,
   GitPullRequest,
+  Plug,
   History,
   GitCompareArrows,
   Map,
@@ -21,6 +22,7 @@ import {
   Send,
   Settings2,
   Share2,
+  ListTree,
   SquareTerminal,
   Swords,
   Workflow,
@@ -28,6 +30,9 @@ import {
 import React, { useCallback, useState } from "react";
 import { ScrollView, StyleSheet, Text, View } from "react-native";
 
+import { useShortcutLabel } from "../../lib/shortcuts";
+import { findController } from "../../lib/find/findController";
+import type { SocketChipModel } from "../../lib/socketChip";
 import { useTokens } from "../../theme/ThemeProvider";
 import { space, type StatusDotState } from "../../theme/tokens";
 import { tabularNums, type as typeScale } from "../../theme/typography";
@@ -36,6 +41,7 @@ import { IconButton } from "../ds/IconButton";
 import { ListRow } from "../ds/ListRow";
 import { Sheet } from "../ds/Sheet";
 import { StatusDot } from "../ds/StatusDot";
+import { SocketChip } from "./SocketChip";
 
 export interface SessionHeaderProps {
   title: string;
@@ -46,6 +52,8 @@ export interface SessionHeaderProps {
    * mono meta line StatusStrip renders directly under this header (Hearth core rule 8:
    * "session titles are task titles ... repo · branch · model live in the mono meta line"). */
   exposure: string;
+  /** What the socket is doing; null before the first connect. */
+  socketChip?: SocketChipModel | null;
   onBack: () => void;
   showBack?: boolean;
   onNewHere: () => void;
@@ -60,9 +68,16 @@ export interface SessionHeaderProps {
   onSelfMcp: () => void;
   onCheckpoint: () => void;
   onPullRequest: () => void;
+  onPorts: () => void;
+  /** The branch's pull request chip; renders nothing when there is none. */
+  prChip?: React.ReactNode;
   onMemory: () => void;
   onLattice: () => void;
+  onJobs: () => void;
+  onHistorySearch: () => void;
   onManageLifecycle: () => void;
+  /** Hands the conversation to Claude Code in a terminal (daemon: POST /api/sessions/{id}/claude). */
+  onContinueClaude?: () => void;
   /** Expanded workbench controls. Compact layouts use their native navigation instead. */
   onToggleGitReview?: () => void;
   onToggleFiles?: () => void;
@@ -85,6 +100,8 @@ export interface SessionHeaderProps {
 
 function SessionHeaderImpl(props: SessionHeaderProps) {
   const tokens = useTokens();
+  const gitReviewHint = useShortcutLabel("workbench.gitReview");
+  const terminalHint = useShortcutLabel("workbench.terminal");
   const { isExpanded } = useBreakpoint();
   const [actionsVisible, setActionsVisible] = useState(false);
   const isPublic = props.exposure.startsWith("public");
@@ -103,6 +120,8 @@ function SessionHeaderImpl(props: SessionHeaderProps) {
         {props.showBack !== false ? <IconButton icon={<ArrowLeft size={20} strokeWidth={1.75} color={tokens.ink} />} onPress={props.onBack} accessibilityLabel="Back" style={styles.leadingBleed} /> : null}
         <StatusDot state={props.state} />
         <Text style={[typeScale.headingBold, styles.title, { color: tokens.ink }]} numberOfLines={1}>{props.title}</Text>
+        {props.socketChip ? <SocketChip model={props.socketChip} compact={!isExpanded} /> : null}
+        {props.prChip}
         {isPublic ? <Text style={[typeScale.meta, { color: tokens.danger }]}>public</Text> : null}
         {isExpanded && props.onToggleFiles ? (
           <IconButton
@@ -143,7 +162,7 @@ function SessionHeaderImpl(props: SessionHeaderProps) {
             }
             onPress={props.onToggleGitReview}
             accessibilityLabel={`${props.gitReviewActive ? "Hide" : "Show"} git review`}
-            accessibilityHint="Command G"
+            accessibilityHint={gitReviewHint}
             style={props.gitReviewActive ? { backgroundColor: tokens.selection } : undefined}
           />
         ) : null}
@@ -158,7 +177,7 @@ function SessionHeaderImpl(props: SessionHeaderProps) {
             }
             onPress={props.onToggleTerminal}
             accessibilityLabel={`${props.terminalActive ? "Hide" : "Show"} terminal`}
-            accessibilityHint="Command J"
+            accessibilityHint={terminalHint}
             style={props.terminalActive ? { backgroundColor: tokens.selection } : undefined}
           />
         ) : null}
@@ -168,10 +187,27 @@ function SessionHeaderImpl(props: SessionHeaderProps) {
       <Sheet visible={actionsVisible} onClose={closeActions} accessibilityLabel="Session actions" snapPoints={[0.8]}>
         <ScrollView contentContainerStyle={styles.actions} keyboardShouldPersistTaps="handled">
           <Text style={[typeScale.heading, { color: tokens.ink }]}>Session actions</Text>
+          <ListRow
+            title={props.terminalActive ? "Find in terminal" : "Find in conversation"}
+            leading={<Search size={20} color={tokens.ink2} />}
+            onPress={() =>
+              run(() => {
+                if (props.terminalActive) findController.markFocus("terminal");
+                findController.request();
+              })
+            }
+          />
           <ListRow title="Start another session here" leading={<Plus size={20} color={tokens.ink2} />} onPress={() => run(props.onNewHere)} />
           <ListRow title="Start model duel" leading={<Swords size={20} color={tokens.ink2} />} onPress={() => run(props.onDuel)} />
           <ListRow title="Open session replay" leading={<History size={20} color={tokens.ink2} />} onPress={() => run(props.onReplay)} />
           <ListRow title="Rename or archive session" leading={<Settings2 size={20} color={tokens.ink2} />} onPress={() => run(props.onManageLifecycle)} />
+          {props.onContinueClaude ? (
+            <ListRow
+              title="Continue in Claude Code"
+              leading={<SquareTerminal size={20} color={tokens.ink2} />}
+              onPress={() => run(props.onContinueClaude!)}
+            />
+          ) : null}
           <ListRow title="Open workflows" leading={<Workflow size={20} color={tokens.ink2} />} onPress={() => run(props.onWorkflows)} />
           <ListRow title="Create implementation plan" leading={<Map size={20} color={tokens.ink2} />} onPress={() => run(props.onPlan)} />
           <ListRow title="Fork session" leading={<GitFork size={20} color={tokens.ink2} />} onPress={() => run(props.onFork)} />
@@ -220,8 +256,11 @@ function SessionHeaderImpl(props: SessionHeaderProps) {
             />
           ) : null}
           <ListRow title="Create pull request" leading={<GitPullRequest size={20} color={tokens.ink2} />} onPress={() => run(props.onPullRequest)} />
+          <ListRow title="Ports and project actions" leading={<Plug size={20} color={tokens.ink2} />} onPress={() => run(props.onPorts)} />
           <ListRow title="Manage project memory" leading={<Brain size={20} color={tokens.ink2} />} onPress={() => run(props.onMemory)} />
-          <ListRow title="Inspect code symbol" leading={<Network size={20} color={tokens.ink2} />} onPress={() => run(props.onLattice)} showSeparator={false} />
+          <ListRow title="Inspect code symbol" leading={<Network size={20} color={tokens.ink2} />} onPress={() => run(props.onLattice)} />
+          <ListRow title="Background jobs" leading={<ListTree size={20} color={tokens.ink2} />} onPress={() => run(props.onJobs)} />
+          <ListRow title="Search history" leading={<Search size={20} color={tokens.ink2} />} onPress={() => run(props.onHistorySearch)} showSeparator={false} />
         </ScrollView>
       </Sheet>
     </View>

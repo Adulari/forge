@@ -38,6 +38,15 @@ impl ClaudeStreamState {
         due
     }
 
+    /// Count a model message once. Messages a sub-agent produced (they carry the id of the tool
+    /// call that started them) are that sub-agent's calls, not the CLI's own loop.
+    fn note_message(&mut self, event: &Value, id: Option<&Value>) {
+        let own_loop = event.get("parent_tool_use_id").is_none_or(Value::is_null);
+        if let (true, Some(id)) = (own_loop, id.and_then(Value::as_str)) {
+            self.message_ids.insert(id.to_string());
+        }
+    }
+
     fn parse_line_inner(&mut self, line: &str) -> Vec<Parsed> {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             return Vec::new();
@@ -50,6 +59,7 @@ impl ClaudeStreamState {
                 };
                 match event.get("type").and_then(Value::as_str) {
                     Some("message_start") => {
+                        self.note_message(&v, event.pointer("/message/id"));
                         self.text.clear();
                         self.reasoning.clear();
                         self.tool_ids.clear();
@@ -121,6 +131,17 @@ impl ClaudeStreamState {
                     _ => {}
                 }
             }
+            // Claude retries a rejected login up to ten times with growing backoff, announcing
+            // each attempt as a `system` line. Those lines count as liveness, so a logged-out
+            // bridge held its turn open for minutes; the first one is already the verdict.
+            Some("system")
+                if v.get("subtype").and_then(Value::as_str) == Some("api_retry")
+                    && claude_retry_is_auth(&v) =>
+            {
+                out.push(Parsed::Error(
+                    "authentication_failed: 401 Not logged in".to_string(),
+                ));
+            }
             // Hidden thinking (Opus 5.x streams no text): `estimated_tokens` is cumulative here and
             // the per-delta `estimated_tokens` on empty `thinking_delta`s is deliberately ignored,
             // so the two are never added together.
@@ -138,6 +159,7 @@ impl ClaudeStreamState {
             }
             // Consolidated assistant message: emit only bytes that were not already streamed.
             Some("assistant") => {
+                self.note_message(&v, v.pointer("/message/id"));
                 let belongs_to_stream_message = self.stream_message_active;
                 if let Some(blocks) = v
                     .get("message")
@@ -241,6 +263,13 @@ impl ClaudeStreamState {
                 if let Some(usage) = v.get("usage").map(claude_usage_from) {
                     out.push(Parsed::Usage(usage));
                 }
+                let calls = match self.message_ids.drain().count() as u64 {
+                    0 => v.get("num_turns").and_then(Value::as_u64).unwrap_or(0),
+                    seen => seen,
+                };
+                if calls > 0 {
+                    out.push(Parsed::ModelCalls(calls));
+                }
                 let result_text = v.get("result").and_then(Value::as_str).map(str::to_string);
                 if let Some(final_text) = &result_text {
                     out.push(Parsed::Final(final_text.clone()));
@@ -267,11 +296,14 @@ impl ClaudeStreamState {
                     // Current live shape (2026-09): per-window utilisation lives under
                     // `unifiedWindows` and the top level carries only the window that fired.
                     // One Quota per known window; the top-level fallback below covers the older
-                    // flat shape. `seven_day_overage_included` is deliberately NOT folded into
-                    // `weekly` — it is a different meter and would overwrite the real weekly.
+                    // flat shape. `seven_day_overage_included` is the per-model (Fable) weekly
+                    // meter: it gets its own window and never overwrites the all-models weekly.
                     if let Some(windows) = info.get("unifiedWindows").and_then(Value::as_object) {
-                        for key in ["five_hour", "seven_day"] {
+                        for key in ["five_hour", "seven_day", "seven_day_overage_included"] {
                             let Some(w) = windows.get(key) else { continue };
+                            // Each window carries its own status when present; the top-level one
+                            // describes only the window that fired the event.
+                            let status = w.get("status").and_then(Value::as_str).unwrap_or(status);
                             let fraction = w.get("utilization").and_then(Value::as_f64);
                             let resets_at = w.get("resetsAt").and_then(Value::as_i64).map(|t| {
                                 if t > 100_000_000_000 {
@@ -319,6 +351,19 @@ impl ClaudeStreamState {
         }
         out
     }
+}
+
+/// Whether an `api_retry` line is a retry of a rejected credential rather than of an overload.
+fn claude_retry_is_auth(v: &Value) -> bool {
+    let status_is_auth = v
+        .get("error_status")
+        .and_then(Value::as_u64)
+        .is_some_and(|s| s == 401 || s == 403);
+    let named = v
+        .get("error")
+        .and_then(Value::as_str)
+        .is_some_and(|e| e.contains("authentication") || e.contains("unauthorized"));
+    status_is_auth || named
 }
 
 fn unseen_consolidated_suffix<'a>(
@@ -446,6 +491,52 @@ fn codex_command_started(item: Option<&Value>) -> Parsed {
             .unwrap_or_default()
             .to_string(),
     }
+}
+
+/// What a bridged CLI's tool event stands for once Forge's lean-surface meta-tools are peeled off
+/// (docs/features/deferred-tools.md).
+pub(super) enum BridgeCall {
+    /// A tool the CLI ran: the tool inside a `tool_call`, or the call itself.
+    Run { name: String, args: String },
+    /// `tool_search`: a catalog lookup. It runs nothing and changes nothing, so it is not a tool
+    /// call for the transcript, the prompt or any ledger; the stream is still alive.
+    Lookup,
+}
+
+/// The CLI reports a deferred tool under the wrapper (`tool_call` / `tool_search`) with the real
+/// tool and its arguments nested in the wrapper's. Every surface below this keys on the real tool:
+/// the permission prompt finds the command through the card of the tool it asks about, the trust
+/// hint and the verification and mutation ledgers read its name and arguments. A wrapper left in
+/// place showed `tool_call shell` and no command, and an edit made through it counted as nothing.
+pub(super) fn bridge_call(name: String, args: String) -> BridgeCall {
+    use forge_types::deferred_call::{inner_call, TOOL_CALL, TOOL_SEARCH};
+    // claude names Forge's tools `mcp__forge__<tool>`; codex names them bare.
+    match name.strip_prefix("mcp__forge__").unwrap_or(&name) {
+        TOOL_SEARCH => BridgeCall::Lookup,
+        TOOL_CALL => {
+            let nested = serde_json::from_str::<Value>(&args)
+                .ok()
+                .and_then(|wrapped| inner_call(&wrapped).ok());
+            match nested {
+                Some((inner, inner_args)) => BridgeCall::Run {
+                    name: inner,
+                    args: inner_args.to_string(),
+                },
+                // Names nothing runnable: the CLI gets the refusal, the transcript shows the call.
+                None => BridgeCall::Run { name, args },
+            }
+        }
+        _ => BridgeCall::Run { name, args },
+    }
+}
+
+/// Whether a bridged tool call succeeded. A CLI reports the MCP call as completed whatever the
+/// command did: Forge's `shell` answers `shell: exit 101 ...` as an ordinary result, so codex
+/// marks it `completed` and claude `is_error: false`. Every ledger behind the bridge (checks that
+/// failed, checks that passed after the last edit) read that as a pass, and a failing `cargo
+/// test` counted as proof the work was verified. The result's first line says what happened.
+pub(super) fn tool_call_succeeded(name: &str, reported_ok: bool, summary: &str) -> bool {
+    reported_ok && !(name.ends_with("shell") && forge_types::shell_result_failed(summary))
 }
 
 /// Parse one Codex `exec --json` (JSONL) line into zero or more items. Handles agent text,
@@ -586,9 +677,19 @@ pub(super) fn parse_antigravity_line(line: &str) -> Vec<Parsed> {
     }
     if line.trim().is_empty() {
         Vec::new()
+    } else if agy_sign_in_line(line) {
+        vec![Parsed::Error(line.trim().to_string())]
     } else {
         vec![Parsed::Text(format!("{line}\n"))]
     }
+}
+
+/// `agy` prints its logged-out state as a plain stdout line ("Please sign in to view available
+/// models..."). Only a line that STARTS that way counts: an answer that merely mentions signing in
+/// is the model talking.
+fn agy_sign_in_line(line: &str) -> bool {
+    let lower = line.trim().to_ascii_lowercase();
+    lower.starts_with("please sign in") || lower.starts_with("error: not logged in")
 }
 
 fn parse_antigravity_json(v: &Value) -> Vec<Parsed> {

@@ -78,6 +78,11 @@ impl Session {
                 format!("llm ({m}) — actual tier may differ from this heuristic preview")
             }
         };
+        exp.rationale = with_family_note(
+            std::mem::take(&mut exp.rationale),
+            &exp.pick,
+            self.config.harness.family_profiles,
+        );
         Some(exp)
     }
 
@@ -98,6 +103,7 @@ impl Session {
             tier_override: self.pinned_tier,
             effort: self.pinned_effort(),
             project: self.project.clone(),
+            family_profiles: self.config.harness.family_profiles,
             routing_context: RoutingContext::from_messages(&self.transcript)
                 .with_session_affinity(
                     self.route_affinity.clone(),
@@ -234,6 +240,15 @@ impl Session {
         out
     }
 
+    /// The configured replacement for the base prompt on `model`: its provider's entry, else the
+    /// `"*"` entry that applies to every provider (`forge run --system-prompt` sets only that one).
+    pub(crate) fn system_prompt_override(&self, model: &str) -> Option<&String> {
+        let overrides = &self.config.system_prompt_overrides;
+        overrides
+            .get(forge_config::provider_of(model))
+            .or_else(|| overrides.get("*"))
+    }
+
     /// The base harness preamble prepended (fresh, never persisted) to every main-loop request:
     /// the Forge coding-agent system prompt + a small live environment block (cwd / OS). Placed
     /// first so the provider's cache breakpoint anchors on this stable prefix — which is why the git
@@ -243,8 +258,18 @@ impl Session {
         let cwd = self.workspace.display();
         let os = std::env::consts::OS;
         let env = format!("<env>\nworking_directory: {cwd}\nplatform: {os}\n</env>");
-        let base = crate::commit_policy::apply(FORGE_SYSTEM, self.config.git.commit_policy);
-        let mut msgs = vec![Message::system(base.as_ref()), Message::system(env)];
+        let base = crate::commit_policy::apply(FORGE_SYSTEM, self.commit_policy());
+        let mut base = base.into_owned();
+        if !self.task_tool_on() {
+            base = crate::strip_task_bullet(&base);
+        }
+        if self.harness_flags.completion_contract {
+            base.push_str(crate::stop_guards::COMPLETION_CONTRACT);
+        }
+        if let Some(delta) = self.config.harness.family_prompt_delta(&self.harness_model) {
+            base.push_str(delta);
+        }
+        let mut msgs = vec![Message::system(base), Message::system(env)];
         // Headless code-change turns (bench swe) get the minimal-diff bias — per-request system
         // context, so it reaches direct AND bridge providers without touching the bridge preamble.
         if self.expect_code_change {
@@ -273,17 +298,37 @@ impl Session {
         // Per-provider system-prompt override: when the user configured a custom prompt for this
         // model's namespace, swap it in for the base coding-agent prompt (always the first preamble
         // message). The live env block and any minimal-diff bias are kept.
-        if let Some(override_prompt) = self
-            .config
-            .system_prompt_overrides
-            .get(forge_config::provider_of(model))
-        {
+        if let Some(override_prompt) = self.system_prompt_override(model) {
             preamble[0].content.clone_from(override_prompt);
+            if self.harness_flags.completion_contract {
+                preamble[0]
+                    .content
+                    .push_str(crate::stop_guards::COMPLETION_CONTRACT);
+            }
+            if let Some(delta) = self.config.harness.family_prompt_delta(&self.harness_model) {
+                preamble[0].content.push_str(delta);
+            }
+        }
+        // A bridged model's tools come from `forge mcp-serve`, which stays in replace mode, so it
+        // must not be told to edit by line anchor.
+        if !forge_provider::is_cli_bridge(model) {
+            preamble[0].content.push_str(self.edit_mode_note());
+            if specs.iter().any(|s| s.name == crate::recall::RECALL_TOOL) {
+                preamble[0].content.push_str(crate::recall::SYSTEM_LINE);
+            }
         }
         // Codemode guidance rides with the tool itself: present exactly when `run_code` is
-        // advertised (never on a bridge), static text so the cached prefix stays stable.
-        if crate::codemode::guidance_advertised(specs) {
+        // advertised, static text so the cached prefix stays stable. A bridge is handed the
+        // direct catalog here only to size the request, never the tool: the guidance told a
+        // bridged codex to `return` from a script (a syntax error there) and a bridged claude to
+        // call a tool neither can see.
+        if crate::codemode::guidance_advertised(specs) && !forge_provider::is_cli_bridge(model) {
             preamble.insert(1, Message::system(crate::codemode::GUIDANCE));
+        }
+        if specs.iter().any(|s| s.name == forge_tools::PYTHON_TOOL)
+            && !forge_provider::is_cli_bridge(model)
+        {
+            preamble.insert(1, Message::system(crate::eval_kernel::GUIDANCE));
         }
         // The pinned session context follows the stable prefix, so the provider can cache that
         // prefix on its own and only the block behind it moves when its content does.
@@ -400,11 +445,20 @@ Rules:\n\
 
     /// The model for a cheap side call (recap, suggestion, memory, shell diagnosis, compaction's
     /// routed hop). A pinned session — the router's `--model` pin or the in-session `/model` pin,
-    /// which the router does not see — prefers the first usable trivial model that is not a
-    /// subscription, then its own pin; a routed session uses what routing chose. A subscription
-    /// model the session is not itself running on is never picked here: side calls are optional
-    /// and must not spend a plan the user did not point this session at.
+    /// which the router does not see — keeps it on its own pin
+    /// ([`crate::btw_policy::strict_pin_side_call_model`]); a routed session uses what routing
+    /// chose. With `mesh.pin_failover` on, a pinned session prefers the first usable trivial model
+    /// that is not a subscription, then its own pin. A subscription model the session is not
+    /// itself running on is never picked here: side calls are optional and must not spend a plan
+    /// the user did not point this session at.
     pub(crate) fn auxiliary_model(&self, routed: &forge_mesh::RoutingDecision) -> String {
+        if let Some(own) = crate::btw_policy::strict_pin_side_call_model(
+            &self.config,
+            self.pinned_model.as_ref(),
+            routed,
+        ) {
+            return own;
+        }
         crate::btw_policy::side_call_model(
             &self.config,
             &self.provider_readiness().health,
@@ -418,10 +472,19 @@ Rules:\n\
     /// appropriate for the primary coding turn, but not for best-effort recap/suggestion/error
     /// side calls: three extra bridge launches made a completed `forge run` linger until its outer
     /// timeout. Prefer a lightweight routed model when available; otherwise omit the optional call.
+    /// A pinned session whose pin is a subscription (a bridge, a ChatGPT plan) skips these calls
+    /// too: they may neither leave the pin nor spend a plan on optional work.
     pub(crate) fn post_turn_auxiliary_model(
         &self,
         routed: &forge_mesh::RoutingDecision,
     ) -> Option<String> {
+        if let Some(own) = crate::btw_policy::strict_pin_side_call_model(
+            &self.config,
+            self.pinned_model.as_ref(),
+            routed,
+        ) {
+            return (!forge_mesh::catalog::is_subscription(&own)).then_some(own);
+        }
         let model = self.auxiliary_model(routed);
         (!forge_provider::is_cli_bridge(&model)).then_some(model)
     }
@@ -439,6 +502,7 @@ Rules:\n\
             "auto-classify" => Some(64),
             "memory" | "shell-diagnose" => Some(256),
             "btw" | crate::goal_evaluator::GOAL_EVALUATOR_PURPOSE => Some(2_048),
+            crate::goal_contract::GOAL_CONTRACT_PURPOSE => Some(4_096),
             "vision-describe" => Some(1_500),
             _ => None,
         };
@@ -512,6 +576,7 @@ Rules:\n\
             response_chain_prefix_tokens: 0,
             response_format: None,
             require_tool_call: false,
+            echo_reasoning: false,
             deny_data_collection: false,
         };
 
@@ -600,4 +665,13 @@ Rules:\n\
 
         Ok(Some(resp.content))
     }
+}
+
+/// `rationale` with the harness family profile of the picked model appended, so `/mesh` and
+/// `forge mesh` show which tuning is active.
+pub(crate) fn with_family_note(rationale: String, pick: &str, family_profiles: bool) -> String {
+    format!(
+        "{rationale} — harness: {}",
+        forge_config::model_family::describe(pick, family_profiles)
+    )
 }

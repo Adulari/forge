@@ -8,9 +8,10 @@
 // until history has actual rows. The two sources remain mutually exclusive, so there is nothing
 // to de-duplicate by content. Turn-completion history invalidation (busy true->false) is already wired by the
 // T3.1 session shell's `useTurnCompleted(snapshot)` call in `_layout.tsx` — not repeated here.
+import { DeadPinBanner } from "../../../components/session/DeadPinBanner";
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import { router, useIsFocused, useNavigation } from "expo-router";
-import { ChevronDown, ChevronUp, Clock, Hammer, MessageSquare, SearchX, WifiOff } from "lucide-react-native";
+import { useIsFocused, useNavigation } from "expo-router";
+import { ChevronDown, ChevronUp, MessageSquare, SearchX, WifiOff } from "lucide-react-native";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -23,46 +24,67 @@ import {
   Text,
   View,
 } from "react-native";
-import Animated, {
-  useAnimatedStyle,
-  useReducedMotion,
-  useSharedValue,
-  withRepeat,
-  withSequence,
-  withTiming,
-} from "react-native-reanimated";
 
 import type { SentAttachment } from "../../../components/chat/attach";
 import CardSlot from "../../../components/chat/CardSlot";
+import { ComposerDocks } from "../../../components/chat/ComposerDocks";
 import { Composer } from "../../../components/chat/Composer";
 import { MessageActionsMenu } from "../../../components/chat/MessageActionsMenu";
 import { MessageActionsSheet } from "../../../components/chat/MessageActionsSheet";
-import { Markdown } from "../../../components/chat/Markdown";
-import { MessageRow, SpeakerTag } from "../../../components/chat/MessageRow";
+import { StreamingRow } from "../../../components/chat/StreamingRow";
+import { useHasStreamText } from "../../../lib/useStreamText";
+import { displayMessageText, MessageRow } from "../../../components/chat/MessageRow";
 import { ToolCallRow } from "../../../components/chat/ToolCallRow";
-import { ReasoningDisclosure } from "../../../components/chat/ReasoningDisclosure";
-import { buildTranscript, summarizeToolLine, type ToolInvocation } from "../../../lib/toolRows";
+import { ToolGroupRow } from "../../../components/chat/ToolGroupRow";
+import { TurnFooter } from "../../../components/chat/TurnFooter";
+import { useHistoryAutofill } from "../../../components/chat/useHistoryAutofill";
+import { useMessageJump } from "../../../components/chat/useMessageJump";
+import { useChatFind } from "../../../components/chat/useChatFind";
+import { usePromptRail } from "../../../components/chat/usePromptRail";
+import { useTopRow } from "../../../components/chat/useTopRow";
+import { PromptRail } from "../../../components/chat/PromptRail";
+import { StickyPromptBar } from "../../../components/chat/StickyPromptBar";
+import { FindBar } from "../../../components/find/FindBar";
+import { IntegrityDocks } from "../../../components/session/IntegrityDocks";
+import { useWorkbench } from "../../../components/workbench/WorkbenchProvider";
+import { findFocusProps } from "../../../lib/find/findController";
+import { useHistoryView } from "../../../lib/historyView";
+import { requestMessageJump } from "../../../lib/messageJump";
+import { railVisible } from "../../../lib/promptRail";
+import { stickyPromptFor, type PromptEntry } from "../../../lib/stickyPrompt";
+import { useFinePointer } from "../../../lib/useFinePointer";
+import { buildTranscript, type ToolInvocation } from "../../../lib/toolRows";
+import { foldToolGroups, GroupMemo, type FoldedEntry, type ToolGroupEntry } from "../../../lib/toolGroups";
+import { withTurnFooters } from "../../../lib/turnFooter";
+import { useAppearancePreferences } from "../../../lib/appearancePreferences";
 import { fillerHistoryRows } from "../../../lib/transcriptFiller";
+import { QueueStrip } from "../../../components/chat/QueueStrip";
 import { SubagentStrip } from "../../../components/session/SubagentStrip";
-import { BellowsSpinner } from "../../../components/ds/BellowsSpinner";
 import { BoundedList } from "../../../components/ds/BoundedList";
-import { Chip } from "../../../components/ds/Chip";
 import { EmptyState } from "../../../components/ds/EmptyState";
 import { Screen } from "../../../components/ds/Screen";
 import { useToast } from "../../../components/ds/ToastHost";
 import { type HistoryRow } from "../../../lib/api";
-import { historyHasRealContentSince, shouldRetryEmptyHistory } from "../../../lib/historyMerge";
+import { answerAlreadyShown, historyHasRealContentSince, shouldRetryEmptyHistory } from "../../../lib/historyMerge";
 import { shouldMountTranscript } from "../../../lib/transcriptMountGate";
-import { reconcilePendingMessages } from "../../../lib/sessionReconciler";
-import { OFFLINE_QUEUE_CAP, offlineQueueKey, parseOfflineQueue, queuedPromptInputs, type QueuedPrompt } from "../../../lib/offlineQueue";
+import { reconcilePendingMessages, unqueuedPendingMessages } from "../../../lib/sessionReconciler";
+import { readOfflineQueue } from "../../../lib/serverStorageKeys";
+import { OFFLINE_QUEUE_CAP, newClientMsgId, offlineQueueKey, flushQueuedPrompts, parseOfflineQueue, type QueuedPrompt } from "../../../lib/offlineQueue";
+import { collapsePrompts } from "../../../lib/promptRecall";
+import { type FollowUpMode } from "../../../lib/followUp";
+import { useFollowUpSetting } from "../../../lib/useFollowUpSetting";
 import { haptics } from "../../../lib/haptics";
-import { useHistory, useLiveHistoryRefresh, useSessions } from "../../../lib/queries";
-import { parseReasoning } from "../../../lib/reasoning";
+import { useHistory, useLiveHistoryRefresh, useSessionAgents, useSessions } from "../../../lib/queries";
+import { rewindDisabledReason, sessionsSharingDirectory, sharedWorktreeWarning } from "../../../lib/forkRequest";
+import { useConnectionAccess } from "../../../lib/queriesAccess";
+import { AgentIndexProvider } from "../../../lib/agentLinks";
+import { usePaneNav } from "../../../components/shell/paneNav";
 import { useSessionCtx } from "../../../lib/sessionContext";
-import { easings, useEmberdot, useForgeline } from "../../../theme/motion";
 import { useTokens } from "../../../theme/ThemeProvider";
-import { radii, space } from "../../../theme/tokens";
-import { tabularNums, type as typeScale } from "../../../theme/typography";
+import { space } from "../../../theme/tokens";
+import { type as typeScale } from "../../../theme/typography";
+import { useBreakpoint } from "../../../theme/useBreakpoint";
+import { useSegmentsHosted } from "../../../components/session/SegmentKeepAlive";
 
 // T3.3's CardSlot.tsx landed during this task (was a HANDOFF stub) — wired in directly above.
 
@@ -74,14 +96,17 @@ const HISTORY_RECOVERY_POLL_MS = 5_000;
 const TRANSCRIPT_MOUNT_FALLBACK_MS = 1_200;
 
 type TimelineItem =
-  | { kind: "streaming"; id: string; text: string; streaming: boolean }
+  | { kind: "streaming"; id: string; fallbackText: string; streaming: boolean }
   | { kind: "history"; id: string; row: HistoryRow }
   | { kind: "tool"; id: string; invocation: ToolInvocation }
+  | { kind: "toolGroup"; id: string; group: ToolGroupEntry }
+  | { kind: "turnFooter"; id: string; text: string }
   | { kind: "filler"; id: string; text: string }
   | { kind: "note"; id: string; text: string }
   | { kind: "pendingSent"; id: string; text: string; attachments: SentAttachment[] };
 
 const EMPTY_TIMELINE: TimelineItem[] = [];
+const NO_AGENTS: never[] = [];
 
 // How long an optimistic "pendingSent" bubble is allowed to linger without a real history row
 // ever landing for it (session closed mid-turn, WS never came back, etc.) — a safety net, not
@@ -98,127 +123,11 @@ interface PendingSent {
   attachments: SentAttachment[];
 }
 
-// Kindle streaming (DESIGN_SYSTEM.md §5.2), rendered through Markdown instead of a plain <Text>
-// so finalize (swap to MessageRow, which also goes through Markdown) is a visual no-op instead
-// of a "pop" from raw markdown to formatted. A local equivalent of StreamingText.tsx's
-// coalescing+caret shell rather than an edit to that shared component. Markdown.tsx's block/
-// inline parsers already degrade safely on partial input (verified by inspection): an unclosed
-// ``` fence collects lines to EOF and still renders as an in-progress code block, an unmatched
-// ** or _ just falls through to literal text — nothing here needs extra guarding against a
-// mid-token markdown string.
-const CARET_SIZE = 7;
-const CARET_PULSE_MS = 1000;
-const CARET_MIN_OPACITY = 0.4;
-
-function formatElapsed(elapsedMs: number): string {
-  const totalSeconds = Math.max(0, Math.floor(elapsedMs / 1000));
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds % 60;
-  return minutes > 0 ? `${minutes}m ${seconds.toString().padStart(2, "0")}s` : `${seconds}s`;
-}
-
-function LiveToolActivity({ entries, startedAt }: { entries: string[]; startedAt: number }) {
+export function SessionChat() {
   const tokens = useTokens();
-  const { dotStyle } = useEmberdot("busy");
-  const entrance = useForgeline(0);
-  const [elapsedMs, setElapsedMs] = useState(() => Date.now() - startedAt);
-
-  useEffect(() => {
-    setElapsedMs(Date.now() - startedAt);
-    const timer = setInterval(() => setElapsedMs(Date.now() - startedAt), 1000);
-    return () => clearInterval(timer);
-  }, [startedAt]);
-
-  return (
-    <Animated.View style={[styles.activityLedger, entrance]}>
-      <View style={[styles.activityRow, { backgroundColor: tokens.bg2, borderColor: tokens.border }]}>
-        <Animated.View style={[styles.activityDot, { backgroundColor: tokens.accent }, dotStyle]} />
-        <Hammer size={14} strokeWidth={1.75} color={tokens.accent} />
-        <Text style={[typeScale.monoMeta, tabularNums, styles.activityLine, { color: tokens.ink2 }]} numberOfLines={1}>
-          {summarizeToolLine(entries[entries.length - 1] ?? "")}
-        </Text>
-        <Text style={[typeScale.meta, { color: tokens.ink3 }]}>{formatElapsed(elapsedMs)}</Text>
-      </View>
-      {entries.slice(0, -1).map((line, index) => (
-        <Text key={`${index}:${line}`} style={[typeScale.monoMeta, tabularNums, styles.activitySettled, { color: tokens.ink3 }]} numberOfLines={1}>
-          {summarizeToolLine(line)}
-        </Text>
-      ))}
-    </Animated.View>
-  );
-}
-
-function StreamingAnswer({ text, streaming }: { text: string; streaming: boolean }) {
-  const tokens = useTokens();
-  const { dotStyle: railStyle } = useEmberdot(streaming ? "busy" : "idle");
-  const reduced = useReducedMotion();
-
-  // Same rAF coalescing as StreamingText.tsx: at most one committed render per frame while
-  // streaming; reduce-motion commits every update instantly instead.
-  const [displayText, setDisplayText] = useState(text);
-  const latestRef = useRef(text);
-  const rafRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    latestRef.current = text;
-    if (reduced) {
-      setDisplayText(text);
-      return;
-    }
-    if (rafRef.current == null) {
-      rafRef.current = requestAnimationFrame(() => {
-        rafRef.current = null;
-        setDisplayText(latestRef.current);
-      });
-    }
-  }, [text, reduced]);
-
-  useEffect(
-    () => () => {
-      if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
-    },
-    [],
-  );
-
-  // Caret pulse while streaming — same timing as StreamingText.tsx's Kindle caret.
-  const caretOpacity = useSharedValue(1);
-  useEffect(() => {
-    if (reduced || !streaming) {
-      caretOpacity.value = 1;
-      return;
-    }
-    caretOpacity.value = withRepeat(
-      withSequence(
-        withTiming(CARET_MIN_OPACITY, { duration: CARET_PULSE_MS / 2, easing: easings.standard }),
-        withTiming(1, { duration: CARET_PULSE_MS / 2, easing: easings.standard }),
-      ),
-      -1,
-    );
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [streaming, reduced]);
-  const caretStyle = useAnimatedStyle(() => ({ opacity: caretOpacity.value }));
-
-  return (
-    <View style={styles.streamingAnswerRow}>
-      {streaming ? <Animated.View style={[styles.streamingRail, { backgroundColor: tokens.accent }, railStyle]} /> : null}
-      <View style={styles.streamingAnswerText}>
-        <Markdown content={displayText} />
-      </View>
-      {streaming ? (
-        <Animated.View
-          accessibilityElementsHidden
-          importantForAccessibility="no-hide-descendants"
-          style={[styles.caret, { backgroundColor: tokens.accent }, caretStyle]}
-        />
-      ) : null}
-    </View>
-  );
-}
-
-export default function SessionChat() {
-  const tokens = useTokens();
+  const paneNav = usePaneNav();
   const toast = useToast();
-  const { sessionId, baseUrl, snapshot, snapshotTimedOut, connectionState, send, headerHeight, pendingAnswer, clearPendingAnswer, draftText, setDraftText, focusComposer } = useSessionCtx();
+  const { sessionId, baseUrl, snapshot, streamStore, snapshotTimedOut, connectionState, send, headerHeight, pendingAnswer, clearPendingAnswer, getDraftText, setDraftText, focusComposer } = useSessionCtx();
 
   // The chat opts into tool rows so a turn's tool activity renders inline (ToolCallRow),
   // instead of the tool-less stream the fork picker and turn watcher still use.
@@ -230,8 +139,8 @@ export default function SessionChat() {
       (snapshot?.transcript_rows ?? [])
         .slice(-2)
         .map((row) => `${row.kind}:${row.tool ?? ""}:${row.text.length}`)
-        .join("|") + `#${snapshot?.transcript.length ?? 0}`,
-    [snapshot?.transcript_rows, snapshot?.transcript.length],
+        .join("|") + `#${snapshot?.transcript.length ?? 0}#${snapshot?.transcript_total ?? 0}`,
+    [snapshot?.transcript_rows, snapshot?.transcript.length, snapshot?.transcript_total],
   );
   useLiveHistoryRefresh(sessionId, snapshot?.busy ?? false, liveRowsSignal, true);
   // `read_only` means there is genuinely no input path: a terminal session whose Forge build
@@ -241,8 +150,15 @@ export default function SessionChat() {
   // input-less case server-side too (`reject_ws_if_local_read_only` in `serve.rs`). The fleet list
   // is the only place that carries the flag, so look this session up there rather than adding it
   // to every other response shape.
+  const agentsSignal = (snapshot?.subagents ?? []).map((s) => (s.done ? "d" : "r")).join("");
+  const agentIndex = useSessionAgents(snapshot?.parent ? null : sessionId, agentsSignal).data ?? NO_AGENTS;
   const sessionsQuery = useSessions();
-  const readOnly = sessionsQuery.data?.find((row) => row.id === sessionId)?.read_only ?? false;
+  const parentSession = snapshot?.parent ?? null;
+  const connectionAccess = useConnectionAccess();
+  const readOnly =
+    parentSession != null ||
+    connectionAccess.viewOnly ||
+    (sessionsQuery.data?.find((row) => row.id === sessionId)?.read_only ?? false);
   const [selectedMessage, setSelectedMessage] = useState<HistoryRow | null>(null);
   // Pointer-driven opens (right-click / hover ⋯) carry an anchor → compact popover menu;
   // long-press carries none → bottom sheet. Web-only distinction, native never sends one.
@@ -255,9 +171,10 @@ export default function SessionChat() {
 
   const onQuote = useCallback((text: string) => {
     const quote = text.split("\n").map((line) => `> ${line}`).join("\n");
+    const draftText = getDraftText();
     setDraftText(draftText ? `${draftText}\n${quote}` : quote);
     focusComposer();
-  }, [draftText, focusComposer, setDraftText]);
+  }, [focusComposer, getDraftText, setDraftText]);
 
   // Edit & resend: the message text REPLACES the draft (unlike quote, which appends).
   const onEditMessage = useCallback((text: string) => {
@@ -322,7 +239,7 @@ export default function SessionChat() {
   useEffect(() => {
     offlineLoadedRef.current = false;
     let cancelled = false;
-    AsyncStorage.getItem(offlineQueueKey(baseUrl, sessionId)).then((raw) => {
+    readOfflineQueue(AsyncStorage, baseUrl, sessionId).then((raw) => {
       if (cancelled) return;
       setOfflineQueue(parseOfflineQueue(raw));
       offlineLoadedRef.current = true;
@@ -361,15 +278,17 @@ export default function SessionChat() {
         clearPendingAnswer();
       }
     }
-    if (offlineQueue.length > 0) {
-      for (const input of queuedPromptInputs(offlineQueue)) send(input);
-      setOfflineQueue([]);
-    }
     // The pending interrupt is edge-only: it means "Stop pressed while offline", so it fires on the
-    // reconnect edge, not on a plain remount-while-online.
-    if (pendingInterrupt && was !== "open") {
-      send({ kind: "interrupt" });
+    // reconnect edge, not on a plain remount-while-online. It goes before the queued prompts: the
+    // Stop was meant for the turn that was running then, and sent after them it would cancel the
+    // prompt the user typed while offline instead.
+    if (pendingInterrupt) {
+      if (was !== "open") send({ kind: "interrupt" });
       setPendingInterrupt(false);
+    }
+    if (offlineQueue.length > 0) {
+      const sent = flushQueuedPrompts(offlineQueue, send);
+      if (sent > 0) setOfflineQueue((prev) => prev.slice(sent));
     }
   }, [connectionState, offlineQueue, pendingInterrupt, pendingAnswer, snapshot?.prompt_seq, snapshot?.permission_prompt, snapshot?.question, send, clearPendingAnswer]);
 
@@ -382,9 +301,10 @@ export default function SessionChat() {
   // `handleSend`, defined here, can read its current value without reordering the file.
   const [pendingSent, setPendingSent] = useState<PendingSent[]>([]);
   const latestSeqRef = useRef(-1);
+  const returnToLatestRef = useRef<() => void>(() => {});
 
   const handleSend = useCallback(
-    (text: string, attachments: SentAttachment[]): boolean => {
+    (text: string, attachments: SentAttachment[], mode: FollowUpMode = "steer"): boolean => {
       const id = `p${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
       // Only uploaded (path-bearing) attachments can ride the wire — correlate this exact send's
@@ -392,8 +312,13 @@ export default function SessionChat() {
       const withPath = attachments
         .filter((a): a is SentAttachment & { path: string } => a.path != null)
         .map((a) => ({ path: a.path, image: a.image }));
-      if (send({ kind: "prompt", text, attachments: withPath })) {
-        setPendingSent((prev) => [...prev, { id, text, baselineSeq: latestSeqRef.current, attachments }]);
+      // A side question's answer is a card and a `/goal` is a banner, not transcript rows, so
+      // their text never gets a bubble that no history row would ever claim.
+      const sideQuestion = /^\/(btw|side|goal)(\s|$)/i.test(text);
+      const clientMsgId = newClientMsgId();
+      if (send({ kind: mode === "queue" ? "queue" : "prompt", text, attachments: withPath, client_msg_id: clientMsgId })) {
+        returnToLatestRef.current();
+        if (!sideQuestion) setPendingSent((prev) => [...prev, { id, text, baselineSeq: latestSeqRef.current, attachments }]);
         return true;
       }
       // Socket closed between the `online` render and here (race window). Fall through to
@@ -404,7 +329,7 @@ export default function SessionChat() {
         return false;
       }
       setPendingSent((prev) => [...prev, { id, text, baselineSeq: latestSeqRef.current, attachments }]);
-      setOfflineQueue((prev) => [...prev, { text, attachments: withPath }]);
+      setOfflineQueue((prev) => [...prev, { text, attachments: withPath, clientMsgId }]);
       return true;
     },
     [offlineQueue.length, send, toast],
@@ -416,20 +341,6 @@ export default function SessionChat() {
     if (!send({ kind: "interrupt" })) setPendingInterrupt(true);
   }, [send]);
 
-  const handleDequeue = useCallback(
-    (index: number, text: string) => {
-      if (!online) return;
-      send({ kind: "dequeue", index, text });
-      haptics.select();
-    },
-    [online, send],
-  );
-
-  const removeQueuedOffline = useCallback((index: number) => {
-    setOfflineQueue((prev) => prev.filter((_, i) => i !== index));
-    haptics.select();
-  }, []);
-
   // ---------------------------------------------------------------------
   // Timeline construction (ARCHITECTURE §4.1.4)
   // ---------------------------------------------------------------------
@@ -440,6 +351,28 @@ export default function SessionChat() {
     // PWA renders every row, styling "ui" as a note). Filtering to one drops the conversation.
     return pages.flat();
   }, [historyQuery.data]);
+
+  const view = useHistoryView(baseUrl, sessionId, historyQuery, historyRows);
+  const shownRows = view.rows;
+  useEffect(() => {
+    returnToLatestRef.current = view.returnToLatest;
+  });
+  const [findSeq, setFindSeq] = useState<number | null>(null);
+  const workbench = useWorkbench();
+  const findEnabled = useIsFocused() && (workbench.focusedSessionId == null || workbench.focusedSessionId === sessionId);
+  useChatFind({ enabled: findEnabled, baseUrl, sessionId, rows: shownRows, onActivate: setFindSeq });
+
+  const followUp = useFollowUpSetting();
+  const recallPrompts = useMemo(
+    () =>
+      collapsePrompts(
+        historyRows
+          .filter((row) => row.role === "user" && row.kind !== "nudge" && row.visibility === "llm")
+          .map(displayMessageText)
+          .reverse(),
+      ),
+    [historyRows],
+  );
 
   useEffect(() => {
     latestSeqRef.current = historyRows[0]?.seq ?? -1;
@@ -458,16 +391,21 @@ export default function SessionChat() {
   // its timer here too (the effect above already removed it from `pendingSent`, which reruns
   // this effect and cancels the stale timer before it can fire) — so the toast only ever fires
   // for the genuine stuck case, not on every ordinary turn.
+  const queuedKey = (snapshot?.queued ?? []).join("\u0000");
+  const shownPending = useMemo(() => unqueuedPendingMessages(pendingSent, queuedKey ? queuedKey.split("\u0000") : []), [pendingSent, queuedKey]);
   useEffect(() => {
-    if (pendingSent.length === 0) return;
-    const timers = pendingSent.map((p) =>
+    // A prompt still in the offline queue has not been sent yet; its clock starts at the flush.
+    const offlineTexts = new Set(offlineQueue.map((q) => q.text));
+    const waiting = shownPending.filter((p) => !offlineTexts.has(p.text));
+    if (waiting.length === 0) return;
+    const timers = waiting.map((p) =>
       setTimeout(() => {
         setPendingSent((prev) => prev.filter((x) => x.id !== p.id));
         toast.show("message didn't confirm — check connection", { tone: "danger" });
       }, PENDING_SENT_TIMEOUT_MS),
     );
     return () => timers.forEach(clearTimeout);
-  }, [pendingSent, toast]);
+  }, [shownPending, offlineQueue, toast]);
 
   // REST history is authoritative once populated. A successful-but-empty page is not evidence
   // that the daemon transcript is empty, so retain the snapshot tail until history has rows.
@@ -530,7 +468,11 @@ export default function SessionChat() {
     return () => clearInterval(timer);
   }, [historyContradicted, historyRefetch]);
 
-  const streamingText = snapshot?.busy ? snapshot.streaming : "";
+  // Whether reply text is arriving, not the text itself: the text changes every frame and is
+  // drawn by StreamingRow alone (lib/streamStore.ts), so a token never re-renders this screen.
+  const streamHasText = useHasStreamText(streamStore);
+  const streamingPresent = Boolean(snapshot?.busy) && streamHasText;
+  const liveText = streamingPresent ? streamStore.get() : "";
 
   // ---------------------------------------------------------------------
   // Bridge the busy(true)->false gap (see module doc above): the instant `busy` flips false,
@@ -550,40 +492,54 @@ export default function SessionChat() {
   // rendering it the instant `historyRows` advances), so that half uses ordinary effects.
   // ---------------------------------------------------------------------
   const busy = snapshot?.busy ?? false;
+  const rewindBlocked = rewindDisabledReason(busy);
+  const rewindWarning = useMemo(
+    () => sharedWorktreeWarning(sessionsSharingDirectory(sessionsQuery.data, sessionId)),
+    [sessionsQuery.data, sessionId],
+  );
+  // `/rewind` opens the server's checkpoint picker; selecting the message's own row jumps to the
+  // restore-scope step, so the person only chooses chat / files / both. The prompt comes back
+  // into the composer the way the terminal puts it back in its input.
+  const onRewind = useCallback((message: HistoryRow) => {
+    if (!send({ kind: "prompt", text: "/rewind" })) {
+      toast.show("Not connected — could not start the rewind", { tone: "danger" });
+      return;
+    }
+    send({ kind: "overlay_select", id: String(message.seq) });
+    setDraftText(displayMessageText(message));
+    focusComposer();
+  }, [focusComposer, send, setDraftText, toast]);
 
   const [track, setTrack] = useState(() => ({
     sessionId,
     busy,
-    retainedText: streamingText,
+    retainedText: liveText,
     finalizing: null as { text: string; baselineSeq: number } | null,
   }));
 
   if (track.sessionId !== sessionId) {
     // Session switch: nothing carries over.
-    setTrack({ sessionId, busy, retainedText: streamingText, finalizing: null });
+    setTrack({ sessionId, busy, retainedText: liveText, finalizing: null });
   } else if (busy !== track.busy) {
+    // A new turn forgets the last turn's text; the end of one keeps the newest text it wrote.
+    if (busy) streamStore.rememberCurrent();
     setTrack(
       busy
-        ? { sessionId, busy, retainedText: streamingText, finalizing: null }
+        ? { sessionId, busy, retainedText: liveText, finalizing: null }
         : {
             sessionId,
             busy,
-            retainedText: track.retainedText,
-            finalizing: track.retainedText
-              ? { text: track.retainedText, baselineSeq: historyRows[0]?.seq ?? -1 }
+            retainedText: streamStore.last(),
+            finalizing: streamStore.last()
+              ? { text: streamStore.last(), baselineSeq: historyRows[0]?.seq ?? -1 }
               : null,
           },
     );
-  } else if (busy && streamingText && streamingText !== track.retainedText) {
-    // `streamingText` guard: the real daemon can (and does — verified live) send a snapshot
-    // with `streaming` already cleared to "" one tick BEFORE the `busy` true->false edge
-    // itself, not atomically with it. Without this guard that empty tick would blow away
-    // `retainedText` right before the edge, so `finalizing` below (`track.retainedText ? … :
-    // null`) would never arm and the just-finished reply would render as nothing at all —
-    // not a brief flicker but a real gap until the history refetch resolves. Only ever
-    // replace the retained text with another real chunk; a transient empty one is ignored.
-    setTrack({ ...track, retainedText: streamingText });
   }
+  // The real daemon can (and does — verified live) send a snapshot with `streaming` already
+  // cleared to "" one tick BEFORE the `busy` true->false edge itself, not atomically with it.
+  // `streamStore.last()` keeps the newest non-empty chunk through that empty tick, so
+  // `finalizing` still arms and the just-finished reply never renders as nothing.
 
   const { finalizing } = track;
 
@@ -621,57 +577,70 @@ export default function SessionChat() {
   // (verified live — `streaming` goes "" while still busy). Falling back to `track.retainedText`
   // while busy keeps the just-streamed answer on screen through those frames instead of blanking
   // it back to the "thinking…" indicator, then `finalizing` carries it across the busy->false
-  // edge until the history row lands. No frame ever renders the answer absent.
-  const displayText =
-    streamingText || (busy ? track.retainedText : "") || (finalizingActive ? finalizing!.text : "");
+  // edge until the history row lands. No frame ever renders the answer absent (`displayText`, below the folds).
 
-  const toolLedger = useMemo(
-    () => (snapshot?.transcript ?? []).map((line, index) => ({ line: line.trim(), index })).filter(({ line }) => line.startsWith("↳ ")).slice(-3),
-    [snapshot?.transcript],
-  );
-  const latestToolLine = toolLedger.at(-1) ?? null;
-  // `snapshot.transcript` is a fresh array every WS frame, so `toolLedger` above gets a new
-  // identity every ~30ms while streaming even when the ledger's actual content hasn't changed —
-  // that identity change was propagating into `renderItem`'s deps and re-rendering every visible
-  // FlatList cell each frame. Key off the content instead so `toolLedgerLines` (and therefore
-  // `renderItem`) only changes identity when a ledger line is actually added/changed.
-  const toolLedgerKey = toolLedger.map((e) => `${e.index}:${e.line}`).join("\n");
-  const toolLedgerLines = useMemo(
-    () => toolLedger.map(({ line }) => line),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [toolLedgerKey],
-  );
-  const [toolActivity, setToolActivity] = useState<{ line: string; startedAt: number } | null>(null);
-  useEffect(() => {
-    if (!busy || !latestToolLine) {
-      setToolActivity(null);
-      return;
+  // The newest live tool line (`↳ shell {...}`), by value, so a fresh transcript array per frame
+  // does not change `renderItem`'s identity and re-render every visible cell.
+  const transcriptTail = snapshot?.transcript;
+  const liveToolLine = useMemo(() => {
+    const lines = transcriptTail ?? [];
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i].trim();
+      if (line.startsWith("↳ ")) return line;
     }
-    const key = `${latestToolLine.index}:${latestToolLine.line}`;
-    setToolActivity((current) =>
-      current?.line === key ? current : { line: key, startedAt: Date.now() },
-    );
-  }, [busy, latestToolLine]);
+    return null;
+  }, [transcriptTail]);
+  // An older host sends no `activity`; a tool line is then the only sign of what the turn does.
+  const activity = snapshot?.activity || undefined;
+  const turnStartedAt = snapshot?.turn_started_at ?? 0;
+  const liveTail = snapshot?.live_tail ?? null;
+  const activityToolLine = !activity || activity === "running tool" ? liveToolLine : null;
 
   const transcriptRows = snapshot?.transcript_rows;
   // `historyRows` come from react-query and are referentially stable between refetches, so this
   // only recomputes when history actually changes — not on every ~30ms WS snapshot that
   // re-renders SessionChat while streaming.
-  const historyTranscript = useMemo(() => buildTranscript(historyRows), [historyRows]);
-  const inFlight = busy || streamingText.length > 0 || pendingSent.length > 0;
+  const historyTranscript = useMemo(() => buildTranscript(shownRows), [shownRows]);
+  const inFlight = busy || streamingPresent || pendingSent.length > 0;
   const fillerTranscript = useMemo(() => {
     if (!transcriptRows?.length) return [];
     const rows = fillerHistoryRows(transcriptRows, inFlight) ?? [];
     return buildTranscript(rows);
   }, [transcriptRows, inFlight]);
+  // Runs of tool calls fold into one summary row (lib/toolGroups.ts). Folded here, off the
+  // transcripts, not inside `items`: `items` rebuilds on every streamed token, the transcripts
+  // only when history changes, and each memo keeps a group's object while its calls are
+  // unchanged, so a refetch re-summarises only the group that moved.
+  const { foldToolGroups: foldEnabled } = useAppearancePreferences();
+  const [historyGroupMemo] = useState(() => new GroupMemo());
+  const [fillerGroupMemo] = useState(() => new GroupMemo());
+  const foldedHistory = useMemo<FoldedEntry[]>(
+    () => (foldEnabled ? foldToolGroups(historyTranscript, busy, historyGroupMemo) : historyTranscript),
+    [foldEnabled, historyTranscript, busy, historyGroupMemo],
+  );
+  const foldedFiller = useMemo<FoldedEntry[]>(
+    () => (foldEnabled ? foldToolGroups(fillerTranscript, busy, fillerGroupMemo) : fillerTranscript),
+    [foldEnabled, fillerTranscript, busy, fillerGroupMemo],
+  );
+  const timelineHistory = useMemo(() => withTurnFooters(foldedHistory, busy), [foldedHistory, busy]);
+  const retainedText = busy && !streamingPresent ? streamStore.last() : "";
+  const retained = retainedText !== "" && !answerAlreadyShown(useTranscriptFiller ? foldedFiller : foldedHistory, retainedText);
+  const fallbackText = (retained ? retainedText : "") || (finalizingActive ? finalizing!.text : "");
+  // Open groups by id (the id of the group's first call), so they stay open while the list
+  // re-renders, virtualises cells away and grows.
+  const [openGroups, setOpenGroups] = useState<ReadonlyMap<string, boolean>>(() => new Map());
+  const toggleGroup = useCallback((id: string, next: boolean) => {
+    setOpenGroups((prev) => new Map(prev).set(id, next));
+  }, []);
   const items = useMemo<TimelineItem[]>(() => {
     const list: TimelineItem[] = [];
     // `busy` alone (before any tokens arrive) still gets a "streaming" slot — rendered with
     // empty text as the thinking indicator below — so there's never a silent gap between
     // submit and the first token (previously nothing rendered here at all until `displayText`
     // was non-empty, which read as "stuck").
-    if (displayText || busy) {
-      list.push({ kind: "streaming", id: "streaming", text: displayText, streaming: busy || Boolean(streamingText) });
+    const atLive = !view.detached;
+    if (atLive && (streamingPresent || fallbackText || busy)) {
+      list.push({ kind: "streaming", id: "streaming", fallbackText, streaming: busy || streamingPresent });
     }
     // Notes (turn-end notices, e.g. "compacting", "turn failed") are the NEWEST events — they must
     // sit at the newest slot (just under the streaming reply / above the composer in the inverted
@@ -679,23 +648,24 @@ export default function SessionChat() {
     const historyNoteTexts = new Set(
       historyRows.filter((row) => row.visibility === "ui").map((row) => row.content),
     );
-    const notes = (snapshot?.notes ?? []).filter((note) => !historyNoteTexts.has(note));
+    const notes = atLive ? (snapshot?.notes ?? []).filter((note) => !historyNoteTexts.has(note)) : [];
     for (let i = notes.length - 1; i >= 0; i--) {
       list.push({ kind: "note", id: `n${i}`, text: notes[i] });
     }
     // Newest-first (inverted list): the user's own just-sent message is more recent than any
     // settled history row but older than the in-progress reply above, and later sends are newer
     // than earlier ones — walk pendingSent back-to-front.
-    for (let i = pendingSent.length - 1; i >= 0; i--) {
-      const p = pendingSent[i];
-      list.push({ kind: "pendingSent", id: p.id, text: p.text, attachments: p.attachments });
-    }
+    for (const p of atLive ? [...shownPending].reverse() : []) list.push({ kind: "pendingSent", id: p.id, text: p.text, attachments: p.attachments });
     if (!useTranscriptFiller) {
       // Collapse the call/result row PAIR the daemon serves into one ToolCallRow entry, and keep
       // ordinary turns as message rows. `historyRows` is already newest-first, which is what
       // buildTranscript takes and returns.
-      for (const entry of historyTranscript) {
-        if (entry.kind === "tool") {
+      for (const entry of timelineHistory) {
+        if (entry.kind === "turnFooter") {
+          list.push({ kind: "turnFooter", id: entry.key, text: entry.text });
+        } else if (entry.kind === "toolGroup") {
+          list.push({ kind: "toolGroup", id: entry.key, group: entry });
+        } else if (entry.kind === "tool") {
           list.push({ kind: "tool", id: entry.key, invocation: entry.invocation });
         } else {
           list.push({ kind: "history", id: `h${entry.row.seq}`, row: entry.row });
@@ -706,8 +676,10 @@ export default function SessionChat() {
       // rows history uses, so a late/failed history fetch is invisible instead of flipping the
       // whole conversation to plain grey lines (the reported "suddenly all grey" state). Seqs are
       // synthetic; ids are namespaced so they never collide with real history items.
-      for (const entry of fillerTranscript) {
-        if (entry.kind === "tool") {
+      for (const entry of foldedFiller) {
+        if (entry.kind === "toolGroup") {
+          list.push({ kind: "toolGroup", id: `f${entry.key}`, group: entry });
+        } else if (entry.kind === "tool") {
           list.push({ kind: "tool", id: `f${entry.key}`, invocation: entry.invocation });
         } else {
           list.push({ kind: "history", id: `fh${entry.row.seq}`, row: entry.row });
@@ -720,10 +692,10 @@ export default function SessionChat() {
       // empty.
       let filler = snapshot?.transcript ?? [];
       // The tail's newest lines describe the CURRENT turn, which the styled rows above
-      // (pendingSent bubble + streaming reply + LiveToolActivity) already render — keeping
+      // (pendingSent bubble + streaming reply + TurnActivity) already render — keeping
       // them here painted the same exchange twice, once as plain lines. Cut the filler at
       // the current turn's start (the last "you" marker) while a turn is in flight.
-      if (busy || streamingText || pendingSent.length > 0) {
+      if (busy || streamingPresent || shownPending.length > 0) {
         const lastYou = filler.map((l) => l.trim()).lastIndexOf("you");
         if (lastYou >= 0) filler = filler.slice(0, lastYou);
       }
@@ -732,25 +704,40 @@ export default function SessionChat() {
       }
     }
     return list;
-  }, [displayText, streamingText, busy, pendingSent, useTranscriptFiller, historyRows, historyTranscript, fillerTranscript, snapshot?.transcript, transcriptRows, snapshot?.notes]);
+  }, [view.detached, fallbackText, streamingPresent, busy, shownPending, useTranscriptFiller, historyRows, timelineHistory, foldedFiller, snapshot?.transcript, transcriptRows, snapshot?.notes]);
 
   // Pin to the latest item when a NEW item lands at the newest slot — not on every streaming
-  // text tick (same item id, StreamingAnswer owns its own rAF coalescing), and not when an older
+  // text tick (same item id, StreamingRow reads the text from the stream store), and not when an older
   // page is appended at the far end (that only changes the last item, not the first).
   const newestKeyRef = useRef<string | null>(null);
+  const detachedRef = useRef(view.detached);
   useEffect(() => {
     const newestKey = items[0]?.id ?? null;
+    const swapped = detachedRef.current !== view.detached;
+    detachedRef.current = view.detached;
     if (newestKey !== newestKeyRef.current) {
       newestKeyRef.current = newestKey;
+      if (swapped) return;
       if (!showJumpRef.current) {
         listRef.current?.scrollToOffset({ offset: 0, animated: false });
       } else {
         setNewWhileAway((count) => count + 1);
       }
     }
-  }, [items]);
+  }, [items, view.detached]);
 
+  const topRow = useTopRow(items);
+  const { onRowLayout, onScroll: onTopRowScroll, onViewport } = topRow;
+  const autofill = useHistoryAutofill(
+    view,
+    transcriptReady && !useTranscriptFiller,
+    historyRows.length,
+  );
+  const { onScrollNearEnd } = autofill;
+  const onScrollToIndexFailed = useMessageJump(sessionId, items, listRef, view, view.jumpAround);
   const onScroll = useCallback((e: NativeSyntheticEvent<NativeScrollEvent>) => {
+    onScrollNearEnd(e.nativeEvent);
+    onTopRowScroll(e.nativeEvent.contentOffset.y, e.nativeEvent.layoutMeasurement.height);
     const awayFromLatest = e.nativeEvent.contentOffset.y > JUMP_THRESHOLD_PX;
     setShowJump(awayFromLatest);
     if (!awayFromLatest) {
@@ -758,21 +745,33 @@ export default function SessionChat() {
       return;
     }
     setShowResponseNav(true);
-  }, []);
+  }, [onScrollNearEnd, onTopRowScroll]);
 
+  const returnToLatest = view.returnToLatest;
   const jumpToLatest = useCallback(() => {
+    returnToLatest();
     setShowJump(false);
     setNewWhileAway(0);
     listRef.current?.scrollToOffset({ offset: 0, animated: true });
-  }, []);
+  }, [returnToLatest]);
 
-  const renderItem = useCallback(
-    ({ item }: { item: TimelineItem }) => {
+  const renderRow = useCallback(
+    (item: TimelineItem) => {
       switch (item.kind) {
         case "history":
-          return <MessageRow row={item.row} onLongPress={onMessageLongPress} />;
+          return item.row.seq === findSeq ? (
+            <View style={{ backgroundColor: tokens.selection }}>
+              <MessageRow row={item.row} onLongPress={onMessageLongPress} />
+            </View>
+          ) : (
+            <MessageRow row={item.row} onLongPress={onMessageLongPress} />
+          );
         case "tool":
           return <ToolCallRow invocation={item.invocation} />;
+        case "turnFooter":
+          return <TurnFooter text={item.text} />;
+        case "toolGroup":
+          return <ToolGroupRow group={item.group} expanded={openGroups.get(item.group.key)} onToggle={toggleGroup} />;
         case "pendingSent":
           // Renders through the same MessageRow the real (server-truth) row will use once
           // history lands, so there's no visual "jump" when this optimistic bubble is replaced.
@@ -792,43 +791,19 @@ export default function SessionChat() {
               onLongPress={onMessageLongPress}
             />
           );
-        case "streaming": {
-          // Split inline `<think>…</think>` out of the live text: reasoning goes to the collapsed
-          // disclosure, only the answer streams in the main slot (never the raw thinking log).
-          const parsed = parseReasoning(item.text);
-          const hasReasoning = parsed.reasoning.length > 0 || parsed.thinking;
-          if (!hasReasoning && !parsed.answer) {
-            // Queued/busy but no answer/reasoning yet — an explicit "thinking" affordance (same
-            // ActivityIndicator+accent pairing BoundedList's loadingMore footer uses) so this
-            // phase never reads as stuck.
-            return item.streaming ? (
-              toolActivity ? (
-                <View style={styles.streamingRow}>
-                  <LiveToolActivity entries={toolLedgerLines} startedAt={toolActivity.startedAt} />
-                </View>
-              ) : (
-                <View style={[styles.streamingRow, styles.thinkingRow]}>
-                  <BellowsSpinner active />
-                  <Text style={[typeScale.meta, { color: tokens.ink3 }]}>thinking…</Text>
-                </View>
-              )
-            ) : null;
-          }
+        case "streaming":
           return (
-            <View style={styles.streamingRow}>
-              {parsed.answer ? <SpeakerTag speaker="forge" /> : null}
-              {hasReasoning ? (
-                <ReasoningDisclosure
-                  reasoning={parsed.reasoning}
-                  active={parsed.thinking && item.streaming}
-                />
-              ) : null}
-              {parsed.answer ? (
-                <StreamingAnswer text={parsed.answer} streaming={item.streaming} />
-              ) : null}
-            </View>
+            <StreamingRow
+              store={streamStore}
+              fallbackText={item.fallbackText}
+              streaming={item.streaming}
+              busy={busy}
+              activity={activity}
+              toolLine={activityToolLine}
+              startedAt={turnStartedAt}
+              liveTail={liveTail}
+            />
           );
-        }
         case "note":
           return (
             <View style={styles.noteRow}>
@@ -844,16 +819,24 @@ export default function SessionChat() {
           );
       }
     },
-    [tokens.ink2, tokens.ink3, toolActivity, toolLedgerLines, onMessageLongPress],
+    [tokens.ink2, tokens.ink3, tokens.selection, findSeq, streamStore, busy, activity, activityToolLine, turnStartedAt, liveTail, onMessageLongPress, openGroups, toggleGroup],
+  );
+
+  // Each row reports its height so the sticky prompt bar can tell which row is at the top.
+  const renderItem = useCallback(
+    ({ item }: { item: TimelineItem }) => (
+      <View onLayout={(e) => onRowLayout(item.id, e.nativeEvent.layout.height)}>{renderRow(item)}</View>
+    ),
+    [renderRow, onRowLayout],
   );
 
   const keyExtractor = useCallback((item: TimelineItem) => item.id, []);
 
   const onEndReached = useCallback(() => {
-    if (historyQuery.hasNextPage && !historyQuery.isFetchingNextPage) {
-      void historyQuery.fetchNextPage();
+    if (view.hasNextPage && !view.isFetchingNextPage) {
+      void view.fetchNextPage();
     }
-  }, [historyQuery]);
+  }, [view]);
 
   const queued = snapshot?.queued ?? [];
   const hasPending = queued.length > 0 || offlineQueue.length > 0;
@@ -873,13 +856,39 @@ export default function SessionChat() {
     setResponsePosition(next);
     listRef.current?.scrollToIndex({ index: assistantResponseIndices[next], animated: true, viewPosition: 0.5 });
   }, [assistantResponseIndices, responsePosition]);
-  const responseNavigatorVisible = showResponseNav && assistantResponseIndices.length > 1;
+  // On a phone the response stepper and the jump pill stacked two floating controls over the
+  // reading area; the jump button alone stays there.
+  const { isCompact, isExpanded } = useBreakpoint();
+  const finePointer = useFinePointer();
+  const promptEntries = useMemo<PromptEntry[]>(
+    () =>
+      items.flatMap((item, index) =>
+        item.kind === "history" && item.row.role === "user" && item.row.kind !== "nudge" && item.row.visibility === "llm"
+          ? [{ index, seq: item.row.seq, text: displayMessageText(item.row) }]
+          : [],
+      ),
+    [items],
+  );
+  const topIndex = topRow.top;
+  const stickyPrompt = topIndex != null ? stickyPromptFor(promptEntries, topIndex) : null;
+  const scrollToSticky = useCallback(() => {
+    if (!stickyPrompt) return;
+    try {
+      listRef.current?.scrollToIndex({ index: stickyPrompt.index, animated: true, viewPosition: 0.1 });
+    } catch {
+      requestMessageJump(sessionId, stickyPrompt.seq);
+    }
+  }, [stickyPrompt, sessionId]);
+  const rail = usePromptRail(baseUrl, sessionId, historyRows, isExpanded && finePointer);
+  const showRail = railVisible({ promptCount: rail.total, expanded: isExpanded, finePointer });
+  const responseNavigatorVisible = !isCompact && showResponseNav && assistantResponseIndices.length > 1;
 
   return (
     // "bottom" deliberately omitted: Composer owns the home-indicator inset itself (its bg2
     // panel bleeds through it) so Screen's bg1 never shows as a seam below the composer.
+    <AgentIndexProvider value={agentIndex}>
     <Screen edges={["left", "right"]} keyboardAvoiding keyboardVerticalOffset={headerHeight} contentContainerStyle={styles.sessionColumn}>
-      <View style={styles.flex}>
+      <View style={styles.flex} {...findFocusProps("chat")}>
         <BoundedList<TimelineItem>
           ref={listRef}
           // Only invert when there's content — an inverted FlatList mirrors its
@@ -890,9 +899,15 @@ export default function SessionChat() {
           renderItem={renderItem}
           keyExtractor={keyExtractor}
           onScroll={onScroll}
+          onScrollToIndexFailed={onScrollToIndexFailed}
+          onLayout={(e) => {
+            autofill.onLayout(e);
+            onViewport(e.nativeEvent.layout.height);
+          }}
+          onContentSizeChange={autofill.onContentSizeChange}
           scrollEventThrottle={32}
           onEndReached={onEndReached}
-          loadingMore={transcriptReady && historyQuery.isFetchingNextPage}
+          loadingMore={transcriptReady && view.isFetchingNextPage}
           ListEmptyComponent={
             !transcriptReady || (snapshot == null && !snapshotTimedOut) || (!historySettled && !historyQuery.isError) ? (
               <View style={styles.connectingRow}>
@@ -918,6 +933,15 @@ export default function SessionChat() {
           }
         />
 
+        {stickyPrompt ? <StickyPromptBar text={stickyPrompt.text} onPress={scrollToSticky} /> : null}
+        {showRail ? (
+          <PromptRail
+            ticks={rail.ticks}
+            activeSeq={stickyPrompt?.seq ?? null}
+            onSelect={(seq) => requestMessageJump(sessionId, seq)}
+          />
+        ) : null}
+        <FindBar targetId="chat" />
         {responseNavigatorVisible ? (
           <View style={[styles.responseNav, { backgroundColor: tokens.bg3, borderColor: tokens.border }]}>
             <Pressable
@@ -941,7 +965,7 @@ export default function SessionChat() {
             </Pressable>
           </View>
         ) : null}
-        {showJump && !responseNavigatorVisible ? (
+        {showJump || view.detached ? (
           <Pressable
             onPress={jumpToLatest}
             accessibilityRole="button"
@@ -949,37 +973,33 @@ export default function SessionChat() {
             style={[styles.jumpPill, { backgroundColor: busy ? tokens.selection : tokens.bg3, borderColor: busy ? tokens.accent : tokens.border }]}
           >
             <ChevronDown size={16} strokeWidth={1.75} color={tokens.ink2} />
-            <Text style={[typeScale.meta, { color: tokens.ink2 }]}>{busy ? (newWhileAway > 0 ? `${newWhileAway} new ↓` : "live") : "latest"}</Text>
+            <Text style={[typeScale.meta, { color: tokens.ink2 }]}>{newWhileAway > 0 ? `${newWhileAway} new` : busy ? "Back to live" : "Latest"}</Text>
           </Pressable>
         ) : null}
       </View>
 
       {hasPending ? (
-        <View style={[styles.pendingRow, { borderTopColor: tokens.border }]}>
-          {/* Tapping a queued chip sends `dequeue` (index+text echoed) so the daemon can reject a
-           * stale tap after the queue shifted. */}
-          {queued.map((text, i) => (
-            // A server-queued prompt is also in the turn's steer inbox: it reaches the model at
-            // the next tool boundary (or starts the next turn if the current one ends first).
-            <Chip key={`q${i}`} label={`⚡ ${text}`} onPress={() => handleDequeue(i, text)} />
-          ))}
-          {offlineQueue.map((q, i) => (
-            // Deliberately NOT `selected` (ember/accent) — this is a normal "will send on
-            // reconnect" queue state, not an error, and the message itself already rendered as
-            // a normal sent bubble via `pendingSent` above. Calm ink3 + a clock glyph instead.
-            <Chip
-              key={`o${i}`}
-              label={`${q.text} (offline)`}
-              icon={<Clock size={13} strokeWidth={1.75} color={tokens.ink3} />}
-              onPress={() => removeQueuedOffline(i)}
-            />
-          ))}
-        </View>
+        <QueueStrip
+          queued={queued}
+          offline={offlineQueue}
+          online={online}
+          canReorder={followUp.supported}
+          onOfflineChange={setOfflineQueue}
+          onDropped={(text) => setPendingSent((prev) => prev.filter((p) => p.text !== text))}
+        />
       ) : null}
 
       <CardSlot />
 
-      <SubagentStrip subagents={snapshot?.subagents ?? []} onPress={() => router.push(`/session/${sessionId}/agents`)} />
+      <IntegrityDocks baseUrl={baseUrl} sessionId={sessionId} snapshot={snapshot} onSendPrompt={(text) => handleSend(text, [])} />
+
+      <SubagentStrip
+        subagents={snapshot?.subagents ?? []}
+        onPress={() => paneNav.openAgents(sessionId)}
+        onOpenAgent={paneNav.openSession}
+      />
+
+      <ComposerDocks sessionId={sessionId} snapshot={snapshot} />
 
       {readOnly ? (
         // No input path at all reaches this session — never mount the interactive composer
@@ -988,10 +1008,16 @@ export default function SessionChat() {
         // command/prompt/interrupt/kill path" contract, not just cosmetic.
         <View style={styles.readOnlyBar} accessibilityRole="text">
           <Text style={[typeScale.monoMeta, { color: tokens.ink3 }]}>
-            read-only — running in a terminal, view only
+            {parentSession != null
+              ? "subagent — view only, it works for its parent session"
+              : connectionAccess.viewOnly
+                ? "This connection can view but not change"
+                : "read-only — running in a terminal, view only"}
           </Text>
         </View>
       ) : (
+        <>
+        <DeadPinBanner model={snapshot?.model} pinned={snapshot?.model_pinned} onReplace={(id) => handleSend(`/model ${id}`, [])} />
         <Composer
           sessionId={sessionId}
           busy={snapshot?.busy ?? false}
@@ -1000,9 +1026,12 @@ export default function SessionChat() {
           model={snapshot?.model ?? null}
           modelPinned={snapshot?.model_pinned}
           effort={snapshot?.effort ?? null}
+          temper={snapshot?.temper ?? null}
           onSend={handleSend}
+          recallPrompts={recallPrompts}
           onInterrupt={handleInterrupt}
         />
+        </>
       )}
       {actionsAnchor != null ? (
         <MessageActionsMenu
@@ -1014,6 +1043,9 @@ export default function SessionChat() {
           }}
           onQuote={onQuote}
           onEdit={onEditMessage}
+          onRewind={onRewind}
+          rewindDisabledReason={rewindBlocked}
+          rewindWarning={rewindWarning}
         />
       ) : (
         <MessageActionsSheet
@@ -1022,9 +1054,13 @@ export default function SessionChat() {
           onClose={() => setSelectedMessage(null)}
           onQuote={onQuote}
           onEdit={onEditMessage}
+          onRewind={onRewind}
+          rewindDisabledReason={rewindBlocked}
+          rewindWarning={rewindWarning}
         />
       )}
     </Screen>
+    </AgentIndexProvider>
   );
 }
 
@@ -1042,7 +1078,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: space.space16,
   },
   streamingRow: { paddingHorizontal: space.space16, paddingVertical: space.space8 },
-  thinkingRow: { flexDirection: "row", alignItems: "center", gap: space.space8 },
   connectingRow: {
     flexDirection: "row",
     alignItems: "center",
@@ -1050,29 +1085,7 @@ const styles = StyleSheet.create({
     gap: space.space8,
     paddingVertical: space.space24,
   },
-  activityRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: space.space8,
-    paddingHorizontal: space.space12,
-    borderRadius: radii.radius8,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  activityLedger: { gap: space.space4 },
-  activitySettled: { opacity: 0.6, paddingLeft: space.space24 },
-  activityDot: { width: 8, height: 8, borderRadius: 4 },
-  activityLine: { flex: 1 },
   noteRow: { paddingHorizontal: space.space16, paddingVertical: space.space4 },
-  streamingAnswerRow: { flexDirection: "row", alignItems: "flex-end", flexWrap: "wrap", position: "relative", paddingLeft: space.space8 },
-  streamingRail: { position: "absolute", left: 0, top: 0, bottom: 0, width: 2 },
-  streamingAnswerText: { flexShrink: 1 },
-  caret: {
-    width: CARET_SIZE,
-    height: CARET_SIZE,
-    borderRadius: CARET_SIZE / 2,
-    marginLeft: 4,
-    marginBottom: 4,
-  },
   jumpPill: {
     position: "absolute",
     bottom: space.space16,
@@ -1089,12 +1102,10 @@ const styles = StyleSheet.create({
   },
   responseNav: { position: "absolute", bottom: 68, alignSelf: "center", minHeight: 44, flexDirection: "row", alignItems: "center", gap: space.space4, paddingHorizontal: space.space4, borderRadius: 999, borderWidth: StyleSheet.hairlineWidth },
   responseButton: { width: 36, height: 36, alignItems: "center", justifyContent: "center" },
-  pendingRow: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    gap: space.space8,
-    paddingHorizontal: space.space16,
-    paddingTop: space.space8,
-    borderTopWidth: StyleSheet.hairlineWidth,
-  },
 });
+
+// Desktop/web: the session layout keeps this segment mounted itself (SegmentKeepAlive), so the
+// route renders nothing there; phones render the screen as the route.
+export default function SessionChatRoute() {
+  return useSegmentsHosted() ? null : <SessionChat />;
+}

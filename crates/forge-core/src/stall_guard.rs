@@ -108,7 +108,7 @@ impl NarrationTracker {
 /// The first sentence-ish of the reply as lowercase alphanumeric words. Only the opening is
 /// compared: a stuck model repeats its preamble verbatim, while a working model's reply changes
 /// from the first words.
-fn opening_words(text: &str) -> Vec<String> {
+pub(crate) fn opening_words(text: &str) -> Vec<String> {
     text.split_whitespace()
         .take(24)
         .map(|w| {
@@ -121,14 +121,29 @@ fn opening_words(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// A fingerprint of the opening, or `None` when it is too short to be a preamble (the same bar as
+/// [`similar`]). Lets the ledger recognise a model that resumes a stopped turn with the sentence
+/// it was stopped on.
+pub(crate) fn opening_fingerprint(text: &str) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let words = opening_words(text);
+    if words.len() < MIN_WORDS {
+        return None;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    words.hash(&mut h);
+    Some(h.finish())
+}
+
+const MIN_WORDS: usize = 5;
+
 /// Near-identical openings. A one-liner like "Reading." never counts (too short to be a
 /// preamble). Otherwise: the same first four words, or a word-set overlap of at least 60% — the
 /// live loop rephrased its second half every step ("finishing the revert I left half-done",
 /// "fixing the broken revert", "pinning the 429 source") around a fixed opening, and its
 /// fifth word changed every time ("You're right — I looped. Answering / Recovering / I'll …"), so
 /// a five-word prefix let thirty near-identical apologies through.
-fn similar(a: &[String], b: &[String]) -> bool {
-    const MIN_WORDS: usize = 5;
+pub(crate) fn similar(a: &[String], b: &[String]) -> bool {
     const PREFIX_WORDS: usize = 4;
     if a.len() < MIN_WORDS || b.len() < MIN_WORDS {
         return false;

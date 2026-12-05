@@ -99,7 +99,7 @@ models *refuse* to do that (see §3c).
 ### 3b. Live layer — `scripts/bridge-e2e.sh`
 
 Drives **real bridge turns** on the **cheapest subscription model** (`claude-cli::haiku`,
-`codex-cli::gpt-5.4-mini`) — **no direct-API credits** — and asserts on the **real filesystem + the run
+`codex-cli::gpt-5.6-luna`) — **no direct-API credits** — and asserts on the **real filesystem + the run
 log**. Each scenario forces a different bad path:
 
 | Case | Forced condition | What it proves |
@@ -114,8 +114,8 @@ Run it:
 ```bash
 cargo build --release -p forge-agent
 scripts/bridge-e2e.sh                 # claude-cli::haiku (cheapest)
-scripts/bridge-e2e.sh --both          # also codex-cli::gpt-5.4-mini
-BRIDGE_MODEL=codex-cli::gpt-5.4-mini scripts/bridge-e2e.sh
+scripts/bridge-e2e.sh --both          # also codex-cli::gpt-5.6-luna
+BRIDGE_MODEL=codex-cli::gpt-5.6-luna scripts/bridge-e2e.sh
 BRIDGE_MODEL=claude-cli::sonnet scripts/bridge-e2e.sh
 ```
 
@@ -136,7 +136,10 @@ BRIDGE_MODEL=claude-cli::sonnet scripts/bridge-e2e.sh
   is in the subprocess lifecycle, so the test must spawn the real CLI.
 - **Isolated store.** The harness sets `FORGE_DB` to its temporary root and the bridge forwards that
   override to `mcp-serve`. Tests therefore cannot contend with or mutate the operator's live history,
-  model benches, task lists, or active Serve Anywhere daemon.
+  model benches, task lists, or active Serve Anywhere daemon. The bridge also hands `mcp-serve` the
+  resolved per-workspace state root (`FORGE_STATE_DIR`, which defaults to a folder beside that
+  `FORGE_DB`), so checkpoints, evidence and job logs land in the temporary root too and never in the
+  workspace under test; see [workspace-state.md](../features/workspace-state.md).
 - **Async case A is genuinely external.** Forge's shell intentionally kills background descendants
   when the tool call exits, even if they use `setsid`/`nohup`; leaked jobs must not retain processes
   or output pipes. The harness therefore owns the delayed writer as a sibling of Forge (modeling an

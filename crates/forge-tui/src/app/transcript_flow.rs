@@ -79,6 +79,7 @@ impl App {
         }
         self.flush_notice_run();
         let in_turn = self.transcript_ui.turn_open;
+        self.transcript_ui.model_unavailable = notice::says_pick_another_model(text);
         let mut rows = notice::notice_lines(NoticeKind::Err, in_turn, text);
         if let Some(fix) = notice::fix_hint(text) {
             rows.push(notice::next_step(fix, in_turn));
@@ -95,6 +96,11 @@ impl App {
 
     /// Start a user turn: whatever turn was open ends here, and the per-turn state resets.
     pub(super) fn begin_user_turn(&mut self) {
+        // A stream still open here has no turn left to finish it; close it so the notices held
+        // behind it are not stranded.
+        if self.streaming_active {
+            self.finish_streaming_text();
+        }
         self.flush_notice_run();
         self.settle_running_cards();
         if self.transcript_ui.turn_open {
@@ -102,6 +108,7 @@ impl App {
         }
         let ui = &mut self.transcript_ui;
         ui.turn_open = false;
+        ui.model_unavailable = false;
         ui.cooling = None;
         ui.segments.clear();
         ui.tools_used = 0;
@@ -167,6 +174,24 @@ impl App {
 
     /// Show one notice. Inside an open turn it rides the rail; a notice whose text repeats with
     /// only its digits changed folds into one `×N` row.
+    /// The silence guard's `12 steps since the last update: …` note. With tool groups folding,
+    /// the group's summary already says what those steps did, and the note landing in the log
+    /// would end the group and sit in it like a call; the phone, which has no groups, still gets
+    /// it. True when the note was taken here.
+    pub(super) fn absorb_silence_note(&mut self, text: &str) -> bool {
+        let is_note = text
+            .split_once(" steps since the last update")
+            .is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        if !is_note || !self.fold_enabled() {
+            return false;
+        }
+        let in_turn = self.transcript_ui.turn_open;
+        for line in notice::notice_lines(NoticeKind::Info, in_turn, text) {
+            self.remote_only.push((line, LineOrigin::default()));
+        }
+        true
+    }
+
     pub(super) fn push_notice(&mut self, kind: NoticeKind, text: &str) {
         if self.streaming_active && !self.streaming.is_empty() {
             // The answer streamed so far is a segment of its own; what follows is new.
@@ -177,8 +202,8 @@ impl App {
             if std::mem::replace(&mut self.transcript_ui.bridge_notice_seen, true) {
                 return;
             }
-            text = "CLI bridge: runs your local claude/codex login; provider terms may limit \
-                    third-party use, see docs/features/provider-integrations.md"
+            text = "CLI bridge: uses your local login; provider terms may limit third-party use \
+                    (/help)"
                 .to_string();
         }
         let in_turn = self.transcript_ui.turn_open;
@@ -220,6 +245,13 @@ impl App {
             end: start + n,
             held: false,
         });
+    }
+
+    /// Print the notices the surface raised while the answer that just ended was streaming.
+    pub(super) fn flush_deferred_notices(&mut self) {
+        for (kind, text) in std::mem::take(&mut self.transcript_ui.deferred_notices) {
+            self.push_notice(kind, &text);
+        }
     }
 
     /// Print the held `×N` row of a notice that repeated inline, and forget the run.

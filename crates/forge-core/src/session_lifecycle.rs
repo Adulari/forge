@@ -14,9 +14,14 @@ use forge_tools::ToolRegistry;
 use forge_types::{EffortLevel, Message, PermissionMode, Presenter, PresenterEvent};
 
 use crate::{
-    context_pack, current_git_branch, normalize_workspace_target, read_project_agents_md,
-    turn_contract, CoreError, EnvFightTracker, Session, ToolFailureTracker, WorkspaceContext,
+    context_pack, current_git_branch, normalize_workspace_target, turn_contract, CoreError,
+    EnvFightTracker, Session, WorkspaceContext,
 };
+
+/// Shown when a resumed session's previous process died without clearing its terminal claim. A
+/// surface that claims the session before resuming it consumes that signal, and shows this itself.
+pub const UNCLEAN_EXIT_NOTICE: &str = "the previous run of this session ended without a clean \
+     exit (killed or crashed); its last turn may be incomplete";
 
 impl Session {
     pub fn start(
@@ -139,11 +144,9 @@ impl Session {
         // an empty gauge until its next model call.
         session.refresh_gauge_after_history_change_from_hint();
         if session.store.take_unclean_exit(session_id).unwrap_or(false) {
-            session.presenter.emit(PresenterEvent::Warning(
-                "the previous run of this session ended without a clean exit (killed or crashed); \
-                 its last turn may be incomplete"
-                    .to_string(),
-            ));
+            session
+                .presenter
+                .emit(PresenterEvent::Warning(UNCLEAN_EXIT_NOTICE.to_string()));
         }
         Ok(session)
     }
@@ -154,7 +157,7 @@ impl Session {
         store: Arc<Store>,
         provider: Arc<dyn Provider>,
         router: Arc<dyn Router>,
-        tools: ToolRegistry,
+        mut tools: ToolRegistry,
         mut presenter: Box<dyn Presenter>,
         config: Config,
         workspace: WorkspaceContext,
@@ -162,6 +165,7 @@ impl Session {
         seq: i64,
     ) -> Self {
         let mode = config.permission_mode;
+        let harness_flags = config.harness.flags_for("");
         let provider = crate::zero_retention::guard(provider, &config);
         // Opt-in allowlist (`tools.extra_roots`) of extra roots the structured file tools may
         // read and write, in addition to the workspace. Relative entries are ignored. Empty by
@@ -174,6 +178,7 @@ impl Session {
             .map(normalize_workspace_target)
             .collect();
         let _ = tools.bind_extra_roots(extra_tool_roots.clone());
+        tools.set_edit_mode(config.harness.edit_mode);
         // Layer fetched per-model prices (OpenRouter etc., persisted at discovery) under the config
         // overrides, so gateway/credit spend is priced instead of silently $0 (the budget cap and
         // the /usage breakdown both read these computed costs).
@@ -190,9 +195,10 @@ impl Session {
         };
         // Resumed sessions already have AGENTS.md in the stored transcript; don't re-inject.
         let project_prompt_injected = !transcript.is_empty();
-        let checkpoint_root = workspace.root().join(".forge/checkpoints");
+        let checkpoint_root = crate::snapshot::default_root(workspace.root());
         let cached_git_branch = current_git_branch(workspace.root());
-        let cached_agents_md = read_project_agents_md(workspace.root());
+        let instructions = crate::instructions::load(workspace.root());
+        let agents_md_fingerprint = Some(crate::instructions::fingerprint(&instructions.watched));
         let (project, project_diagnostic) =
             crate::project_context::compute_with_diagnostic(workspace.root());
         if let Some(diagnostic) = project_diagnostic {
@@ -216,11 +222,17 @@ impl Session {
             checkpoint_root,
             checkpoint_root_custom: false,
             current_turn_seq: -1,
+            turn_row: Default::default(),
             catalog: None,
             catalog_feed: None,
             catalog_feed_seen: None,
+            catalog_announced: Vec::new(),
+            catalog_unannounced: false,
             tasks,
             pending_plan: None,
+            pending_contract_goal: None,
+            pending_mission: false,
+            contract_outcome: None,
             task_scope: None,
             mcp: None,
             lattice: None,
@@ -232,16 +244,21 @@ impl Session {
             lsp_baselines: Default::default(),
             skills: None,
             fleet: None,
+            control: None,
             dispatch: None,
             pinned_model: None,
             pinned_effort: None,
             exact_effort: None,
+            delegation_off: false,
+            active_crew: None,
+            turn_grant: Default::default(),
             adaptive_effort: Default::default(),
+            window_lookup: None,
             subagent_pin_free: None,
             overflow_window_cap: None,
             require_tool_call: false,
             repetition_pressure: 0,
-            progress: Default::default(),
+            ledger: Default::default(),
             kept_outputs: std::collections::HashMap::new(),
             whitehot_guidance_injected: false,
             pinned_tier: None,
@@ -252,12 +269,15 @@ impl Session {
             extra_tool_roots,
             btw_asker: None,
             pending_hints: vec![],
+            shell_diagnoses: Default::default(),
             steer: crate::steer::SteerInbox::default(),
             resume_absorbed: false,
             job_wake: crate::job_wake::JobWake::default(),
             git_hygiene: crate::git_hygiene::Tracker::default(),
             stale_tasks: crate::task_staleness::Tracker::default(),
             history_epoch: 0,
+            transcript_origin: 0,
+            compactions: 0,
             cache: Default::default(),
             context_floor: Default::default(),
             context_trim: Default::default(),
@@ -267,38 +287,49 @@ impl Session {
             always_compact_on_switch: false,
             bridge_context_tokens: 0,
             project_prompt_injected,
-            agents_md_fingerprint: None,
+            agents_md_fingerprint,
+            instruction_scope: Default::default(),
             pending_images: Vec::new(),
             vision: Default::default(),
             edits_this_turn: 0,
+            asked_user_this_turn: false,
             mutations_this_turn: 0,
+            turn_start_baseline: Default::default(),
             turn_input_tokens: 0,
             turn_billable_input_tokens: 0,
+            bridge_trace: Default::default(),
+            bridge_stall: None,
             turn_output_tokens: 0,
             turn_hard_guard_abort: false,
             run_budget: None,
             run_budget_next: None,
-            turn_run_budget_hit: false,
+            fallback_models: Vec::new(),
+            turn_forced_stop: None,
             harness_profile: forge_config::HarnessProfile::default(),
+            harness_flags,
+            harness_model: String::new(),
             empty_reply_nudged: false,
+            empty_reply_retries: 0,
             trim_watch: Default::default(),
             gauge_model: None,
             spend: Default::default(),
             turn_unfinished_tasks: Vec::new(),
+            advisor_reviewed: false,
+            expert: Default::default(),
             turn_budget_refused: false,
             expect_code_change: false,
             cli_bridge_notice_shown: false,
             tools_unavailable_run: false,
             turn_deadline: None,
             deadline_reconciled: false,
+            outage: None,
             env_fight: EnvFightTracker::default(),
-            failure_tracker: ToolFailureTracker::new(),
             cached_git_branch,
             attribution: Default::default(),
-            // Read AGENTS.md eagerly (sync, off the async path): the pinned block carries it on
-            // every request, a resumed session included.
-            cached_agents_md,
+            // Set below, through `set_instructions`.
+            instructions: Default::default(),
             compact_guard: Default::default(),
+            checkpoint: Default::default(),
             pinned: Default::default(),
             recent_files: Default::default(),
             project,
@@ -306,14 +337,19 @@ impl Session {
             last_turn_contract: turn_contract::TurnContract::default(),
             detached_registry: crate::subagent::DetachedRegistry::new(),
             turns_since_refine: 0,
+            one_shot: false,
+            default_commit_policy: forge_config::CommitPolicy::Unit,
+            unverified_models: Vec::new(),
+            unavailable_models: Vec::new(),
             idle_nudge_carry: (0, 0),
             host_guard: Default::default(),
             compact_directive: None,
             compact_timeout: crate::compaction_run::COMPACT_CALL_TIMEOUT,
         };
         s.pinned.recall_due = true;
-        let body = s.cached_agents_md.take();
-        s.set_agents_md(body);
+        // Read eagerly (sync, off the async path): the pinned block carries the instruction files
+        // on every request, a resumed session included.
+        s.set_instructions(instructions);
         s.refresh_pinned_tasks();
         let id = s.id.clone();
         s.presenter.emit(PresenterEvent::SessionStarted { id });

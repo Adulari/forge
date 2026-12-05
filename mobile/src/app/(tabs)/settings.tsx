@@ -25,24 +25,32 @@
 import { TabPager } from "../../components/TabPager";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { router } from "expo-router";
-import { Bell, ChevronRight, Pencil, Plus, Trash2 } from "lucide-react-native";
+import { enabledServers, HOST_BADGE_LABEL, hostBadge, lastSeenLabel, pickWarmServer, usePresence } from "../../lib/hostPresence";
+import { Bell, ChevronRight, Pencil, Plus, Power, Trash2 } from "lucide-react-native";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
+import { Platform, Pressable, StyleSheet, Text, View, type PressableStateCallbackType } from "react-native";
 import Animated from "react-native-reanimated";
 
-import { EntitlementBadge } from "../../components/anywhere/EntitlementBadge";
 import { Badge, type BadgeTone } from "../../components/ds/Badge";
 import { Button } from "../../components/ds/Button";
 import { ConfirmDialog } from "../../components/ds/ConfirmDialog";
 import { IconButton } from "../../components/ds/IconButton";
 import { Input } from "../../components/ds/Input";
 import { ListRow } from "../../components/ds/ListRow";
+import { Segmented } from "../../components/ds/Segmented";
 import { Screen } from "../../components/ds/Screen";
+import { HostPowerSection } from "../../components/settings/HostPowerSection";
+import { SettingsSearchField, SettingsSearchResults, useSettingsSearch } from "../../components/settings/SettingsSearch";
+import { NotificationPrefsSection } from "../../components/settings/NotificationPrefsSection";
 import { SectionHeader } from "../../components/ds/SectionHeader";
+import { BackLink } from "../../components/ds/BackLink";
+import { leaveSettings } from "../../lib/nav";
 import { Sheet } from "../../components/ds/Sheet";
 import { Switch } from "../../components/ds/Switch";
 import { useToast } from "../../components/ds/ToastHost";
+import { syncHubMeta } from "../../lib/accountSync";
 import { entitlementBadge } from "../../lib/anywhere/format";
+import { PageWidthContext } from "../../components/ds/pageWidth";
 import { useVersionMeta } from "../../lib/appVersion";
 import { useAnywhere } from "../../lib/anywhere/store";
 import { biometricLabel, biometricLabelDefault } from "../../lib/biometricLabel";
@@ -65,7 +73,10 @@ import {
   isAnonymousTelemetryEnabled,
   setAnonymousTelemetryEnabled,
 } from "../../lib/anonymousTelemetry";
-import { useHooks, useMcp, useModels, usePlans, useProviders, useServerFleets, useSkills, useUsage } from "../../lib/queries";
+import { REPORTING_MODES, setReportingMode, useReporting, type ReportingMode } from "../../lib/reporting";
+import { ReportProblemSheet, WhatGetsSentSheet } from "../../components/ReportingUi";
+import { ActivityCard } from "../../components/usage/ActivityCard";
+import { useAccountSync, useHooks, useMcp, useModels, usePlans, useProviders, useServerFleets, useSkills, useUsage } from "../../lib/queries";
 import { catalogModels } from "../../lib/modelCatalog";
 import { isIOS, isTauri, isWeb } from "../../lib/platform";
 import { persistTabBadge, publishTabBadge, useTabBadgePreference } from "../../lib/tabBadge";
@@ -122,15 +133,17 @@ function maskToken(token: string | null): string {
 // Used by every settings sub-page at the `expanded` breakpoint.
 // -----------------------------------------------------------------------------
 
-type SettingsRoute = "/settings" | "/appearance" | "/keybindings" | "/diagnostics" | "/legal" | "/anywhere" | "/usage" | "/providers" | "/models" | "/plans" | "/mcp" | "/configuration" | "/skills" | "/hooks" | "/session-tree";
+type SettingsRoute = "/settings" | "/appearance" | "/desktop" | "/keybindings" | "/diagnostics" | "/legal" | "/anywhere" | "/anywhere/sync" | "/usage" | "/providers" | "/models" | "/plans" | "/mcp" | "/configuration" | "/skills" | "/import" | "/hooks" | "/control" | "/crews" | "/session-tree" | "/workflows" | "/prs" | "/merge-queue" | "/notes" | "/remote-access";
 
 const SETTINGS_NAV_ITEMS: { key: string; label: string; href: SettingsRoute }[] = [
   { key: "general", label: "General", href: "/settings" },
   { key: "appearance", label: "Appearance", href: "/appearance" },
+  { key: "desktop", label: "Desktop", href: "/desktop" },
   { key: "keybindings", label: "Keyboard shortcuts", href: "/keybindings" },
   { key: "diagnostics", label: "Diagnostics & updates", href: "/diagnostics" },
   { key: "legal", label: "Legal & support", href: "/legal" },
   { key: "anywhere", label: "Forge Anywhere", href: "/anywhere" },
+  { key: "anywhere-sync", label: "Sync across machines", href: "/anywhere/sync" },
   { key: "usage", label: "Usage", href: "/usage" },
   { key: "providers", label: "Providers & accounts", href: "/providers" },
   { key: "models", label: "Models & mesh", href: "/models" },
@@ -138,9 +151,20 @@ const SETTINGS_NAV_ITEMS: { key: string; label: string; href: SettingsRoute }[] 
   { key: "mcp", label: "MCP servers", href: "/mcp" },
   { key: "configuration", label: "Configuration", href: "/configuration" },
   { key: "skills", label: "Skills", href: "/skills" },
+  { key: "import", label: "Import conversations", href: "/import" },
   { key: "hooks", label: "Hooks", href: "/hooks" },
+  { key: "control", label: "Control tools", href: "/control" },
+  { key: "crews", label: "Crews", href: "/crews" },
   { key: "session-tree", label: "Session tree", href: "/session-tree" },
+  { key: "workflows", label: "Workflows", href: "/workflows" },
+  { key: "prs", label: "Pull requests", href: "/prs" },
+  { key: "merge-queue", label: "Merge queue", href: "/merge-queue" },
+  { key: "notes", label: "Notes", href: "/notes" },
+  { key: "remote-access", label: "Remote access", href: "/remote-access" },
 ];
+
+// react-native-web adds `hovered`/`focused` to Pressable's state; RN's type only has `pressed`.
+type RailPressState = PressableStateCallbackType & { hovered?: boolean; focused?: boolean };
 
 // Machined D/W Settings General (L791-827 / L153-186): 196px nav rail on desktop,
 // 186px on web; dense 27px rows; the active row gets a neutral ink-alpha fill (never
@@ -151,10 +175,16 @@ export function SettingsNavRail({ active }: { active: string }) {
   const { account } = useAnywhere();
   const versionMeta = useVersionMeta(PROTOCOL_VERSION);
   const railActiveFill = hexToRgba(tokens.ink, 0.07);
+  const railHoverFill = hexToRgba(tokens.ink, 0.04);
+  const search = useSettingsSearch();
+  const searching = search.query.trim().length > 0;
   return (
-    <View style={[railStyles.rail, { width: isWeb ? 186 : 196, borderRightColor: tokens.border }]}>
+    <View style={[railStyles.rail, { width: isWeb ? 186 : 196, borderRightColor: tokens.border, backgroundColor: tokens.bg1 }]}>
+      <BackLink label="Back" accessibilityLabel="Leave Settings" onPress={leaveSettings} />
       <Text style={[type.headingBold, railStyles.title, { color: tokens.ink }]}>Settings</Text>
-      {SETTINGS_NAV_ITEMS.map((item) => {
+      <SettingsSearchField {...search} onPick={() => search.setQuery("")} />
+      {searching ? <SettingsSearchResults query={search.query} hits={search.hits} onPick={() => search.setQuery("")} /> : null}
+      {searching ? null : SETTINGS_NAV_ITEMS.filter((item) => item.key !== "desktop" || isTauri).map((item) => {
         const selected = item.key === active;
         // Only the "anywhere" row ever carries a trailing badge — the entitlement summary
         // from the desktop rail comp (desktop.dc.html "Desktop Settings", line 106).
@@ -166,19 +196,46 @@ export function SettingsNavRail({ active }: { active: string }) {
             accessibilityRole="button"
             accessibilityLabel={item.label}
             accessibilityState={{ selected }}
-            style={[railStyles.item, selected ? { backgroundColor: railActiveFill } : null]}
+            style={({ hovered, focused }: RailPressState) => [
+              railStyles.item,
+              selected ? { backgroundColor: railActiveFill } : hovered ? { backgroundColor: railHoverFill } : null,
+              focused ? { outlineColor: tokens.accent, outlineWidth: 2, outlineStyle: "solid" } : null,
+            ]}
           >
             <View style={railStyles.itemRow}>
               <Text style={[type.bodyBold, railStyles.itemLabel, { color: selected ? tokens.ink : tokens.ink2 }]} numberOfLines={1}>
                 {item.label}
               </Text>
-              {showEntitlement && account ? <EntitlementBadge account={account} /> : null}
+              {showEntitlement && account ? <EntitlementDot account={account} /> : null}
             </View>
           </Pressable>
         );
       })}
       <View style={railStyles.flexFill} />
-      <Text style={[type.monoMeta, tabularNums, railStyles.version, { color: tokens.ink4 }]}>{versionMeta}</Text>
+      {/* One segment per line: the 196px rail broke the joined string mid-segment. */}
+      {versionMeta.split(" · ").map((segment) => (
+        <Text key={segment} style={[type.monoMeta, tabularNums, railStyles.version, { color: tokens.ink4 }]}>{segment}</Text>
+      ))}
+    </View>
+  );
+}
+
+/** The 154px rail row cannot hold "Forge Anywhere" beside a full pill (it truncated the
+ * label to "Forge A…"), so the rail carries only the tone as a dot; the pill text lives
+ * on the Anywhere page itself and in the row's accessibility label. */
+function EntitlementDot({ account }: { account: Parameters<typeof entitlementBadge>[0] }) {
+  const tokens = useTokens();
+  const { label, tone } = entitlementBadge(account);
+  const color = tone === "success" ? tokens.success : tone === "warn" ? tokens.warn : tone === "danger" ? tokens.danger : tokens.ink4;
+  return <View accessibilityLabel={label} style={[railStyles.entitlementDot, { backgroundColor: color }]} />;
+}
+
+function CompactSettingsSearch() {
+  const search = useSettingsSearch();
+  return (
+    <View style={{ gap: space.space8 }}>
+      <SettingsSearchField {...search} onPick={() => search.setQuery("")} />
+      <SettingsSearchResults query={search.query} hits={search.hits} onPick={() => search.setQuery("")} />
     </View>
   );
 }
@@ -186,11 +243,14 @@ export function SettingsNavRail({ active }: { active: string }) {
 /** Wraps a settings sub-page with the desktop nav rail at `expanded`; a no-op elsewhere. */
 export function SettingsShell({ active, children }: { active: string; children: React.ReactNode }) {
   const { isExpanded } = useBreakpoint();
-  if (!isExpanded) return <>{children}</>;
+  const tokens = useTokens();
+  if (!isExpanded) return <PageWidthContext.Provider value>{children}</PageWidthContext.Provider>;
   return (
-    <View style={railStyles.shellRow}>
+    <View style={[railStyles.shellRow, { backgroundColor: tokens.bg0 }]}>
       <SettingsNavRail active={active} />
-      <View style={railStyles.pane}>{children}</View>
+      <View style={railStyles.pane}>
+        <PageWidthContext.Provider value>{children}</PageWidthContext.Provider>
+      </View>
     </View>
   );
 }
@@ -308,8 +368,10 @@ function NavListRow({ label, meta, onPress, showSeparator = true }: { label: str
 
 export function SettingsScreen() {
   const tokens = useTokens();
+  const { isCompact } = useBreakpoint();
   const toast = useToast();
-  const { baseUrl, servers, activeServerId, host, token: activeToken, setActive, removeServer, renameServer } = useAuth();
+  const { baseUrl, servers, activeServerId, host, token: activeToken, setActive, removeServer, renameServer, setServerDisabled } = useAuth();
+  const presence = usePresence();
   const { account: anywhereAccount, signedIn: anywhereSignedIn } = useAnywhere();
 
   const serverQueries = useServerFleets(servers);
@@ -326,6 +388,9 @@ export function SettingsScreen() {
     };
   }, []);
   const [hapticsEnabled, setHapticsEnabledState] = useState(isHapticsEnabled);
+  const reporting = useReporting();
+  const [whatSentOpen, setWhatSentOpen] = useState(false);
+  const [reportProblemOpen, setReportProblemOpen] = useState(false);
   const [anonymousTelemetry, setAnonymousTelemetry] = useState(true);
   const [anonymousTelemetryLoaded, setAnonymousTelemetryLoaded] = useState(false);
   const [pendingRemove, setPendingRemove] = useState<StoredServer | null>(null);
@@ -373,6 +438,7 @@ export function SettingsScreen() {
   // "off · sign in" when signed out; otherwise the same lowercase entitlement label the
   // rail badge and /anywhere hub use (e.g. "trial · 9d") — entitlementBadge() is the single
   // source of truth for that text, this just re-cases it for a row meta instead of a pill.
+  const syncMetaLabel = syncHubMeta(useAccountSync().data).toLowerCase();
   const anywhereMetaLabel = anywhereSignedIn && anywhereAccount ? entitlementBadge(anywhereAccount).label.toLowerCase() : "off · sign in";
 
   useEffect(() => {
@@ -479,6 +545,12 @@ export function SettingsScreen() {
     });
   };
 
+  const onReportingModeChange = (mode: ReportingMode) => {
+    void setReportingMode(mode).catch(() => {
+      toast.show("couldn't save the error report preference.", { tone: "danger" });
+    });
+  };
+
   const onPushChange = useCallback(
     async (value: boolean) => {
       if (!baseUrl || pushBusy) return;
@@ -515,7 +587,7 @@ export function SettingsScreen() {
     if (notifyBusy) return;
     setNotifyBusy(true);
     try {
-      await notify("Forge", "Test notification — this is what a session alert looks like.");
+      await notify("Forge", "Test notification — this is what a session alert looks like.", { force: true });
       const permission = getNotifyPermission();
       setNotifyPermission(permission);
       if (permission !== "granted") {
@@ -534,6 +606,7 @@ export function SettingsScreen() {
     <SettingsShell active="general">
       <Screen scroll contentContainerStyle={styles.content}>
         <Text style={[type.title, styles.pageTitle, { color: tokens.ink }]}>Settings</Text>
+        {isCompact ? <CompactSettingsSearch /> : null}
 
         <View>
           <SectionHeader>Servers</SectionHeader>
@@ -545,16 +618,36 @@ export function SettingsScreen() {
             const active = server.id === activeServerId;
             // D/M/W Settings General caption: "…a1F9 · online · 1 waiting" — the reachability
             // word was previously dropped, leaving only token+waiting-count.
-            const statusWord = fleet.isLoading ? "checking…" : reachable ? "online" : "offline";
+            const statusWord = server.disabled
+              ? "disabled"
+              : fleet.isLoading
+                ? "checking…"
+                : reachable
+                  ? "online"
+                  : `offline · ${lastSeenLabel(presence.lastSeen[server.id])}`;
+            const badge = hostBadge({
+              id: server.id,
+              activeId: activeServerId,
+              warmId: pickWarmServer(enabledServers(servers), activeServerId, presence.recent)?.id ?? null,
+              disabled: Boolean(server.disabled),
+              reachable,
+            });
             return (
               <DenseRow
                 key={server.id}
-                onPress={() => setActive(server.id)}
-                accessibilityLabel={server.name}
+                onPress={() => (server.disabled ? void setServerDisabled(server.id, false) : setActive(server.id))}
+                accessibilityLabel={server.disabled ? `${server.name}, disabled, tap to re-enable` : server.name}
                 hasInteractiveTrailing
                 leading={<View style={[styles.reachabilityDot, { backgroundColor: fleet.isLoading ? tokens.warn : reachable ? tokens.success : tokens.danger }]} />}
                 trailing={
                   <View style={styles.serverTrailing}>
+                    {!active ? (
+                      <IconButton
+                        icon={<Power size={16} strokeWidth={1.75} color={server.disabled ? tokens.accent : tokens.ink4} />}
+                        accessibilityLabel={server.disabled ? `Re-enable server ${server.name}` : `Disable server ${server.name}`}
+                        onPress={() => void setServerDisabled(server.id, !server.disabled)}
+                      />
+                    ) : null}
                     <IconButton
                       icon={<Pencil size={16} strokeWidth={1.75} color={tokens.ink4} />}
                       accessibilityLabel={`Rename server ${server.name}`}
@@ -578,9 +671,11 @@ export function SettingsScreen() {
                   >
                     {server.name}
                   </Text>
-                  {active ? (
-                    <View style={[styles.activeTag, { backgroundColor: tokens.selection }]}>
-                      <Text style={[type.meta, { color: tokens.accent }]} numberOfLines={1}>active</Text>
+                  {badge === "selected" || badge === "kept-ready" || badge === "connected" ? (
+                    <View style={[styles.activeTag, { backgroundColor: badge === "selected" ? tokens.selection : tokens.bg3 }]}>
+                      <Text style={[type.meta, { color: badge === "selected" ? tokens.accent : tokens.ink3 }]} numberOfLines={1}>
+                        {HOST_BADGE_LABEL[badge].toLowerCase()}
+                      </Text>
                     </View>
                   ) : null}
                 </View>
@@ -604,7 +699,9 @@ export function SettingsScreen() {
 
         <View>
           <SectionHeader>Forge</SectionHeader>
+          <ActivityCard />
           <NavListRow label="Forge Anywhere" meta={anywhereMetaLabel} onPress={() => router.push("/anywhere")} />
+          <NavListRow label="Sync across machines" meta={syncMetaLabel} onPress={() => router.push("/anywhere/sync")} />
           <NavListRow label="Usage" meta={usageWeekLabel} onPress={() => router.push("/usage")} />
           <NavListRow label="Providers & accounts" meta={providersConfiguredLabel} onPress={() => router.push("/providers")} />
           <NavListRow label="Models & mesh health" meta={modelsReadyLabel} onPress={() => router.push("/models")} />
@@ -612,55 +709,70 @@ export function SettingsScreen() {
           <NavListRow label="MCP servers" meta={mcpEnabledLabel} onPress={() => router.push("/mcp")} />
           <NavListRow label="Configuration" onPress={() => router.push("/configuration")} />
           <NavListRow label="Skills" meta={skillsCountLabel} onPress={() => router.push("/skills")} />
+          <NavListRow label="Import conversations" onPress={() => router.push("/import")} />
           <NavListRow label="Hooks" meta={hooksCountLabel} onPress={() => router.push("/hooks")} />
-          <NavListRow label="Session tree" onPress={() => router.push("/session-tree")} showSeparator={false} />
+          <NavListRow label="Control tools" onPress={() => router.push("/control")} />
+          <NavListRow label="Crews" onPress={() => router.push("/crews")} />
+          <NavListRow label="Session tree" onPress={() => router.push("/session-tree")} />
+          <NavListRow label="Workflows" onPress={() => router.push("/workflows")} />
+          <NavListRow label="Pull requests" onPress={() => router.push("/prs")} />
+          <NavListRow label="Merge queue" onPress={() => router.push("/merge-queue")} />
+          <NavListRow label="Notes" onPress={() => router.push("/notes")} showSeparator={false} />
         </View>
+
+        <HostPowerSection />
 
         <View>
           <SectionHeader>Preferences</SectionHeader>
           {/* Shortcut capture only exists on desktop and web (the screen says so itself); on a
               phone the row opened a list of bindings that do nothing there. */}
-          <NavListRow label="Appearance" onPress={() => router.push("/appearance")} showSeparator={Platform.OS === "web"} />
+          <NavListRow label="Appearance" onPress={() => router.push("/appearance")} showSeparator={isTauri || Platform.OS === "web"} />
+          {isTauri ? (
+            <NavListRow label="Desktop" onPress={() => router.push("/desktop")} showSeparator />
+          ) : null}
           {Platform.OS === "web" ? (
             <NavListRow label="Keyboard shortcuts" onPress={() => router.push("/keybindings")} showSeparator={false} />
           ) : null}
         </View>
 
-        <View>
-          <SectionHeader>Security &amp; device</SectionHeader>
-          {isIOS && NOTIFICATIONS_SUPPORTED ? (
+        {/* AppLock.tsx never locks on web or desktop, so the toggle did nothing there. */}
+        {Platform.OS !== "web" ? (
+          <View>
+            <SectionHeader>Security &amp; device</SectionHeader>
+            {isIOS && NOTIFICATIONS_SUPPORTED ? (
+              <DenseRow
+                accessibilityLabel="Push notifications"
+                trailing={
+                  pushSupported && pushLoaded ? (
+                    <Switch
+                      value={pushStatus === "subscribed"}
+                      onValueChange={onPushChange}
+                      disabled={pushBusy || !baseUrl}
+                      accessibilityLabel="Push notifications"
+                    />
+                  ) : undefined
+                }
+              >
+                <Text style={[type.body, { color: tokens.ink }]}>Push notifications</Text>
+              </DenseRow>
+            ) : null}
             <DenseRow
-              accessibilityLabel="Push notifications"
+              showSeparator={false}
+              accessibilityLabel={`Require ${appLockLabel}`}
               trailing={
-                pushSupported && pushLoaded ? (
+                appLockLoaded ? (
                   <Switch
-                    value={pushStatus === "subscribed"}
-                    onValueChange={onPushChange}
-                    disabled={pushBusy || !baseUrl}
-                    accessibilityLabel="Push notifications"
+                    value={appLock}
+                    onValueChange={onAppLockChange}
+                    accessibilityLabel={`Require ${appLockLabel}`}
                   />
                 ) : undefined
               }
             >
-              <Text style={[type.body, { color: tokens.ink }]}>Push notifications</Text>
+              <Text style={[type.body, { color: tokens.ink }]}>Require {appLockLabel}</Text>
             </DenseRow>
-          ) : null}
-          <DenseRow
-            showSeparator={false}
-            accessibilityLabel={`Require ${appLockLabel}`}
-            trailing={
-              appLockLoaded ? (
-                <Switch
-                  value={appLock}
-                  onValueChange={onAppLockChange}
-                  accessibilityLabel={`Require ${appLockLabel}`}
-                />
-              ) : undefined
-            }
-          >
-            <Text style={[type.body, { color: tokens.ink }]}>Require {appLockLabel}</Text>
-          </DenseRow>
-        </View>
+          </View>
+        ) : null}
 
         {/* W Settings BEHAVIOR (L180-183): browser notifications + tab badge. Browser
             notifications reuses the same web-push subscription this build already has
@@ -695,16 +807,6 @@ export function SettingsScreen() {
           </View>
         ) : null}
 
-        <View style={styles.footerRow}>
-          <Text style={[type.monoMeta, tabularNums, { color: tokens.ink4, flexShrink: 0 }]}>{versionMeta}</Text>
-          <View style={styles.footerFill} />
-          <Text style={[type.monoMeta, tabularNums, { color: tokens.ink4, flexShrink: 1 }]} numberOfLines={1}>
-            {host
-              ? `${host} · ${servers[activeServerIndex]?.transport === "anywhere" ? "anywhere" : maskToken(activeToken)}`
-              : "not connected"}
-          </Text>
-        </View>
-
         <View>
           <SectionHeader>Connection</SectionHeader>
           <ListRow
@@ -734,14 +836,44 @@ export function SettingsScreen() {
         </View>
 
         <View>
-          <SectionHeader>Feedback</SectionHeader>
+          <SectionHeader>Error reports</SectionHeader>
           <ListRow
-            title="Haptics"
-            subtitle="Use tactile feedback for actions and status changes."
+            title="Report bugs automatically"
+            subtitle={
+              reporting.sent[0]
+                ? `Anonymous and scrubbed. Last report sent ${new Date(reporting.sent[0].at).toLocaleString()}.`
+                : "Anonymous and scrubbed. Never sends prompts, code, paths, keys or accounts."
+            }
             showSeparator={false}
-            trailing={<Switch value={hapticsEnabled} onValueChange={onHapticsChange} accessibilityLabel="Haptics" />}
           />
+          <View style={{ paddingHorizontal: 16, paddingBottom: 8 }}>
+            <Segmented
+              testID="reporting-mode"
+              value={reporting.mode}
+              onChange={onReportingModeChange}
+              options={REPORTING_MODES.map((value) => ({
+                value,
+                label: value === "auto" ? "Automatic" : value === "ask" ? "Ask first" : "Off",
+              }))}
+            />
+          </View>
+          <ListRow title="What gets sent" onPress={() => setWhatSentOpen(true)} />
+          <ListRow title="Report a problem" onPress={() => setReportProblemOpen(true)} showSeparator={false} />
         </View>
+        <WhatGetsSentSheet visible={whatSentOpen} onClose={() => setWhatSentOpen(false)} />
+        <ReportProblemSheet visible={reportProblemOpen} onClose={() => setReportProblemOpen(false)} />
+
+        {Platform.OS !== "web" ? (
+          <View>
+            <SectionHeader>Feedback</SectionHeader>
+            <ListRow
+              title="Haptics"
+              subtitle="Use tactile feedback for actions and status changes."
+              showSeparator={false}
+              trailing={<Switch value={hapticsEnabled} onValueChange={onHapticsChange} accessibilityLabel="Haptics" />}
+            />
+          </View>
+        ) : null}
 
         {isTauri ? (
           <View>
@@ -761,18 +893,22 @@ export function SettingsScreen() {
           </View>
         ) : null}
 
+        <NotificationPrefsSection />
+
         <View>
           <SectionHeader>About &amp; diagnostics</SectionHeader>
           <ListRow
             title="Diagnostics & updates"
             subtitle={
-              desktopUpdate.phase === "available"
-                ? `Desktop ${desktopUpdate.availableVersion} is ready to install`
-                : desktopUpdate.phase === "error"
-                  ? "Update check needs attention"
-                  : isTauri
-                    ? "Compatibility, host health, resources, and desktop updates"
-                    : "Compatibility, host health, resources, and support details"
+              desktopUpdate.phase === "available" && !desktopUpdate.selfInstall
+                ? `Desktop ${desktopUpdate.availableVersion} is available on the release page`
+                : desktopUpdate.phase === "available"
+                  ? `Desktop ${desktopUpdate.availableVersion} is ready to install`
+                  : desktopUpdate.phase === "error"
+                    ? "Update check needs attention"
+                    : isTauri
+                      ? "Compatibility, host health, resources, and desktop updates"
+                      : "Compatibility, host health, resources, and support details"
             }
             onPress={() => router.push("/diagnostics")}
           />
@@ -782,6 +918,16 @@ export function SettingsScreen() {
             onPress={() => router.push("/legal")}
             showSeparator={false}
           />
+        </View>
+
+        <View style={styles.footerRow}>
+          <Text style={[type.monoMeta, tabularNums, { color: tokens.ink4, flexShrink: 0 }]}>{versionMeta}</Text>
+          <View style={styles.footerFill} />
+          <Text style={[type.monoMeta, tabularNums, { color: tokens.ink4, flexShrink: 1 }]} numberOfLines={1}>
+            {host
+              ? `${host} · ${servers[activeServerIndex]?.transport === "anywhere" ? "anywhere" : maskToken(activeToken)}`
+              : "not connected"}
+          </Text>
         </View>
 
         <ConfirmDialog
@@ -876,6 +1022,7 @@ const railStyles = StyleSheet.create({
   item: { minHeight: 27, paddingHorizontal: space.space8, borderRadius: radii.radius4, justifyContent: "center" },
   itemRow: { flexDirection: "row", alignItems: "center", gap: space.space8 },
   itemLabel: { flex: 1 },
+  entitlementDot: { width: 6, height: 6, borderRadius: 3 },
   flexFill: { flex: 1 },
   version: { paddingHorizontal: space.space8 },
   pane: { flex: 1, minWidth: 0 },

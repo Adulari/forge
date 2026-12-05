@@ -12,6 +12,13 @@ const out = await tools.shell({ command: "cargo check -p forge-agent-config" });
 return out.split("\n").slice(0, 20).join("\n");
 ```
 
+`run_code` is a direct-path tool. A CLI bridge (`claude-cli::`, `codex-cli::`) never sees it, and its
+requests never carry the guidance block that teaches it: the block rides with the tool, and
+`Session::transcript_with_preamble_and_tools` leaves it out for a bridge model even though the
+request is sized against the direct tool catalog. (Until the fix it reached both bridges: a bridged
+codex was told to end a script with `return`, a syntax error in its code mode, and 13 of the 20
+failed `exec` scripts of a 52-task `codex-cli::gpt-6-luna` benchmark were exactly that.)
+
 ## When the model reaches for it
 
 Advertising the tool was not enough: before the guidance below, `inferhub::glm-5.3-flash` made zero
@@ -65,9 +72,11 @@ There is no `fs`, `fetch`, `require` or timer API. The sandbox is the forge-work
 engine, whose only capability here is the `tools` bridge.
 
 Not callable from a script: `run_code` itself, `run_workflow`, `spawn_agents` and the other
-subagent tools, `ask_user`, `present_plan`, `update_tasks`, `use_skill`, `remember`, and the
-session messaging, dispatch, heartbeat, wakeup and push tools. They drive the session, not the
-workspace; call them as normal tools.
+subagent tools, `ask_user`, `present_plan`, `use_skill`, `remember`, and the session messaging,
+dispatch, heartbeat, wakeup and push tools. They drive the session, not the workspace; call them
+as normal tools. `update_tasks` is the exception: it only rewrites the task checklist, so a script
+can tick a task off and run the next calls in the same step. (It used to be denied, which killed a
+script that led with a task update on its first line and threw away every call batched after it.)
 
 ## Every inner call is a normal call
 
@@ -76,13 +85,13 @@ Each `tools.<name>()` request is sent back to the session task and runs through
 workspace rooting, PreToolUse/PostToolUse hooks, the permission decision with its prompt, the /undo
 snapshot, `ToolStart`/`ToolResult` events, the output cap and an audit row under the same
 assistant message. After it returns, the same `observe_tool_outcome` bookkeeping that a plain call
-gets updates the phantom-edit gate (`mutations_ran`), the verification ledger, the failure-loop
-counts and the env-fight cap. A `cargo test` run inside a script counts as verification; a write
+gets updates the phantom-edit gate (`mutations_ran`), the verification ledger, the progress ledger's
+observations and the env-fight cap. A `cargo test` run inside a script counts as verification; a write
 inside a script counts as a mutation. The `run_code` wrapper itself is not evidence: it counts
 as a failure only when the script threw, failed or ran out of time (not when it returns a failing
-test's output), and a script that returns does not reset the failure-loop guard's nudge latch, so
-a script that re-runs the same failing test every step is still halted after the nudge. The
-footer's timing is ignored when judging whether a step brought new information.
+test's output), so a script that re-runs the same failing test every step is still a stale step
+for the progress ledger and ends in a nudge and a stop. The footer's timing is ignored when
+judging whether a step brought new information.
 
 Calls run one at a time, in the order the script makes them. `Promise.all` works but does not run
 calls in parallel; writes are therefore always serialized.
@@ -190,3 +199,18 @@ the turn's mutations.
 | `forge-store/src/codemode_store.rs` | `codemode_stats`, `tool_call_rows` |
 | `forge-cli/src/cli/commands/stats_codemode.rs` | `forge stats codemode` |
 | `forge-config/src/codemode.rs` | `[codemode]` |
+
+## Parallel inner calls (`[harness] script_parallel`)
+
+Off by default. With `script_parallel = true`, inner calls a script awaits together
+(`Promise.all`, `allSettled`) run concurrently when every one of them is read-only, needs no
+permission prompt and no tool hook is configured; any other mix runs one at a time in arrival
+order, so prompts, `/undo` snapshots and writes to the same path stay serialized. Every inner call
+still goes through the same permission, audit and bookkeeping path. The flag also raises the
+inner-result ceiling from 32K to 128K characters (the script trims it), names the file holding each
+complete inner output in the result footer, and adds `await tools.$background(command, opts)`, which
+starts a shell command as a background job and resolves to `{id, text}` at once; the job's exit is
+delivered to the session without polling, and `tools.shell_job({action: "log", id})` reads it.
+
+Other `[harness]` tool flags: `read_shaping`, `shell_autobackground` (off) and `edit_errors`,
+`arg_coercion` (on).

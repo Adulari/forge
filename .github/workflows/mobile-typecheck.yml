@@ -84,6 +84,9 @@ jobs:
       - name: Test parity guard rejects drift
         working-directory: .
         run: python3 scripts/test-mobile-parity.py
+      - name: Check the tauri crate and @tauri-apps/api share a minor
+        working-directory: .
+        run: python3 scripts/ci/check-tauri-versions.py
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
@@ -117,6 +120,14 @@ jobs:
               || echo "::warning title=Expo SDK patch drift::installed Expo packages are behind the SDK's current patch versions; bump them in a PR that also plans a native build"
             EXPO_DOCTOR_SKIP_DEPENDENCY_VERSION_CHECK=1 npm run check
           fi
+      # A config plugin or app.config.ts change can break native project generation while every
+      # JS check stays green; that only surfaced at the next store build. Generating the Android
+      # project (gitignored, no install) is cheap and catches it in the PR. iOS is tracked in git,
+      # so it is left to Xcode Cloud. docs/architecture/versioning.md has the OTA rules.
+      - name: Guard native project generation
+        run: |
+          npx --no-install expo prebuild --no-install --platform android
+          rm -rf android
       - name: Export web app
         run: npx --no-install expo export -p web
         env:
@@ -160,10 +171,7 @@ jobs:
       # concerns VariantStrIter, which Forge never calls; keep every other vulnerability blocking
       # while upstream completes its GTK dependency migration. Unmaintained GTK3 warnings remain
       # visible without failing because Tauri/Wry still require that stack on Linux.
-      # RUSTSEC-2026-0367/0368/0369 (zip extract() symlink/SUID handling, fixed only in zip 9): zip 4.6.1 is
-      # pulled by the Tauri updater/bundler and no release moves off it yet; Forge never calls extract() on
-      # untrusted archives. Recheck when Tauri bumps zip.
-      - run: cargo audit --file mobile/src-tauri/Cargo.lock --ignore RUSTSEC-2024-0429 --ignore RUSTSEC-2026-0367 --ignore RUSTSEC-2026-0368 --ignore RUSTSEC-2026-0369
+      - run: cargo audit --file mobile/src-tauri/Cargo.lock --ignore RUSTSEC-2024-0429
       - name: Bound persistent build cache
         if: always()
         run: bash scripts/ci/trim-runner-cache.sh

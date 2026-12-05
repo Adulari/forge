@@ -10,8 +10,7 @@
 use forge_provider::ToolSpec;
 use serde_json::{json, Map, Value};
 
-pub const TOOL_SEARCH: &str = "tool_search";
-pub const TOOL_CALL: &str = "tool_call";
+pub use forge_types::deferred_call::{TOOL_CALL, TOOL_SEARCH};
 
 /// Advertised up front on both paths. Everything else is deferred behind [`TOOL_SEARCH`] /
 /// [`TOOL_CALL`].
@@ -30,8 +29,10 @@ pub const CORE_TOOLS: &[&str] = &[
     "update_tasks",
     "present_plan",
     "use_skill",
+    crate::recall::RECALL_TOOL,
     "dispatch_sessions",
     crate::worktree_ops::WORKTREE_TOOL,
+    crate::CONSULT_EXPERT_TOOL,
     TOOL_SEARCH,
     TOOL_CALL,
 ];
@@ -40,8 +41,13 @@ pub const CORE_TOOLS: &[&str] = &[
 /// its measured lean surface keeps `spawn_agents` deferred; FORGE_SYSTEM tells a direct model to
 /// ask before pushing, and spawn_agents is the most-used platform tool (23 of 407 sessions).
 /// `run_code` is direct-only too, and hiding it behind `tool_search` would defeat its purpose.
-pub const DIRECT_CORE_EXTRA: &[&str] =
-    &["ask_user", "spawn_agents", crate::codemode::RUN_CODE_TOOL];
+pub const DIRECT_CORE_EXTRA: &[&str] = &[
+    "ask_user",
+    "spawn_agents",
+    "scout",
+    crate::codemode::RUN_CODE_TOOL,
+    forge_tools::PYTHON_TOOL,
+];
 
 /// External-MCP meta-tools that `tool_search`/`tool_call` replace on the direct path. They are
 /// dropped from the catalog but stay callable by name (old transcripts, the orchestrate skill).
@@ -276,31 +282,15 @@ pub fn unwrap_tool_call(
     if call.name != TOOL_CALL {
         return None;
     }
-    let inner = call
-        .args
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or_default();
-    if inner.is_empty() || inner == TOOL_CALL || inner == TOOL_SEARCH {
-        return Some(Err(
-            "error: tool_call needs the exact name of a tool found with tool_search".to_string(),
-        ));
-    }
-    let args = match ["arguments", "args", "input"]
-        .iter()
-        .find_map(|k| call.args.get(*k))
-    {
-        // Weak models often send the arguments as an escaped JSON string.
-        Some(Value::String(raw)) => serde_json::from_str(raw).unwrap_or(Value::String(raw.clone())),
-        Some(Value::Null) | None => Value::Object(Map::new()),
-        Some(other) => other.clone(),
-    };
-    Some(Ok(forge_types::ToolCall {
-        id: call.id.clone(),
-        name: inner.to_string(),
-        args,
-    }))
+    Some(
+        forge_types::deferred_call::inner_call(&call.args).map(|(name, args)| {
+            forge_types::ToolCall {
+                id: call.id.clone(),
+                name,
+                args,
+            }
+        }),
+    )
 }
 
 #[cfg(test)]

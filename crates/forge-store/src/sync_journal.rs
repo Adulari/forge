@@ -227,6 +227,19 @@ impl Store {
 
     /// Stage one verified remote record and advance its cursor in the same transaction.
     pub fn stage_remote_sync_record(&self, record: &RemoteSyncRecord) -> Result<bool> {
+        self.stage_remote(record, true)
+    }
+
+    /// Stage a record found ahead of the history cursor by the account-first pass. The history
+    /// cursor does not move: the ordinary replay reaches this cursor later, finds the revision
+    /// already staged (or re-stages it if staging was pruned) and the apply step classifies it
+    /// against the materialized version, so nothing is duplicated, regressed or resurrected.
+    /// Returns false when the history cursor is already at or past the record.
+    pub fn stage_account_sync_record(&self, record: &RemoteSyncRecord) -> Result<bool> {
+        self.stage_remote(record, false)
+    }
+
+    fn stage_remote(&self, record: &RemoteSyncRecord, advance_history: bool) -> Result<bool> {
         if record.cursor <= 0
             || record.record_kind.trim().is_empty()
             || record.stable_id.trim().is_empty()
@@ -302,10 +315,12 @@ impl Store {
                 ],
             )?;
         }
-        transaction.execute(
-            "UPDATE anywhere_sync_cursor SET cursor = ?1 WHERE singleton = 1",
-            [record.cursor],
-        )?;
+        if advance_history {
+            transaction.execute(
+                "UPDATE anywhere_sync_cursor SET cursor = ?1 WHERE singleton = 1",
+                [record.cursor],
+            )?;
+        }
         transaction.commit()?;
         Ok(true)
     }

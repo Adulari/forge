@@ -56,6 +56,13 @@ single-tenant hosting are future products rather than hidden V1 requirements.
 4. Sign in from the mobile or web app and approve the short-lived pairing QR challenge from an
    authorized device. Verify the displayed account and device fingerprints before approval.
 
+Forge Desktop skips step 4 when the Forge CLI on the same computer is already signed in. At
+launch, a signed-out desktop app creates its own device keys and pairing request, then runs
+`forge anywhere approve <challenge> --expect-signing-key <key>`. The CLI approves without a
+prompt only when the relay returns the exact signing key the app generated, so a relay that swaps
+the key gets nothing. The app becomes a separate device of the same account; no keys or tokens are
+copied between them. Signing the desktop app out turns this off until you sign in again.
+
 `forge anywhere enable` starts or attaches the managed connector to local `forge serve`; it does
 not expose the daemon token. An optional configuration block controls the connector:
 
@@ -119,11 +126,27 @@ The normative envelope and API contract is
 [`licensing boundary`](../../protocol/anywhere-licensing-boundary.md) for the complete trust and
 source-code boundaries.
 
+## Ship from the phone
+
+The relay bridges the PR reads (list, detail, diff, status, PR Watch read) and the merge queue
+always. Ship and arming PR Watch commit, push and queue a merge on the host, so they are refused
+unless the owner set `[anywhere] allow_ship_over_relay = true` on that host (default `false`). See
+[Ship over Anywhere](ship.md#ship-over-anywhere) for what it does and the risk it accepts.
+
 ## Recovery, device loss, and revocation
 
-- **One device lost, another remains:** list devices from an authorized endpoint and revoke the
-  missing device immediately. Revocation atomically invalidates its tokens and creates a new data
-  key epoch wrapped only to remaining devices and the recovery secret.
+- **One device lost, another remains:** revoke it from any other device: `forge anywhere devices
+  --revoke <id>`, the TUI `/anywhere` menu (`x` on a device), or Devices in the app. Revocation
+  atomically invalidates its tokens and creates a new data key epoch wrapped only to remaining
+  devices and the recovery secret. It asks for the Recovery Kit and cannot be undone.
+- **Who may revoke whom:** any active device may revoke any other device of the account, except
+  the owner device (tagged `owner` everywhere), which only the owner may revoke. The owner is the
+  account's oldest active device until the owner hands ownership to another device with
+  `forge anywhere devices --make-owner <id>`, `m` on a device in the TUI `/anywhere` menu, or the
+  crown on the app's Devices page (each asks first; shown only on the owner device, and only when
+  the service advertises `owner_transfer`). An owner that revokes itself passes ownership to the
+  oldest remaining device. That keeps a compromised secondary device from locking the owner out. A lost
+  owner's sign-in still lapses 30 days after its last use; refresh tokens rotate on every use.
 - **All devices lost, recovery phrase available:** install Forge on a trusted device, choose account
   recovery during `forge anywhere login`, enter the phrase locally, and re-enroll the device. Do not
   send the phrase to Forge support or enter it on the service website.

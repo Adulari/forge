@@ -9,12 +9,15 @@
 use forge_mesh::ModelCatalog;
 
 mod recovery;
+mod verdict;
 use super::CATALOG_CACHE_MAX_AGE_SECS;
 use crate::*;
 use recovery::{
-    carry_forward_unreachable, discover_until_keyed_providers_answer, warn_unreachable,
-    DISCOVERY_RETRY_BACKOFF, DISCOVERY_RETRY_STEADY, DISCOVERY_RETRY_STEADY_ROUNDS,
+    carry_forward_unreachable, discover_until_keyed_providers_answer, retain_flapping_models,
+    warn_unreachable, DISCOVERY_RETRY_BACKOFF, DISCOVERY_RETRY_STEADY,
+    DISCOVERY_RETRY_STEADY_ROUNDS,
 };
+pub(crate) use verdict::rejection as key_rejection;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DiscoveryStatusKind {
@@ -234,8 +237,20 @@ pub(super) fn write_catalog(catalog: &ModelCatalog) {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(json) = serde_json::to_vec(catalog) {
-        let _ = std::fs::write(&path, json);
+        let _ = write_beside_then_rename(&path, &json);
     }
+}
+
+/// Write `bytes` to a sibling file and rename it over `path`: a refresh that dies mid-write (a
+/// one-shot exits while its background discovery is still running) must not leave a truncated
+/// catalog that every later startup reads as "no catalog" and waits for a full discovery again.
+fn write_beside_then_rename(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, bytes)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
 }
 
 /// Delete the on-disk catalog cache so the next lookup re-discovers from scratch. A new
@@ -341,6 +356,14 @@ async fn discover_provider_models(
 }
 
 pub(crate) async fn discover_catalog_with_status(
+    config: &forge_config::Config,
+) -> (forge_mesh::ModelCatalog, Vec<ProviderDiscoveryStatus>) {
+    let (catalog, statuses) = discover_catalog_with_status_inner(config).await;
+    verdict::record(&statuses);
+    (catalog, statuses)
+}
+
+async fn discover_catalog_with_status_inner(
     config: &forge_config::Config,
 ) -> (forge_mesh::ModelCatalog, Vec<ProviderDiscoveryStatus>) {
     use std::time::Duration;
@@ -607,6 +630,7 @@ pub(crate) async fn discover_catalog_with_status(
     // A provider we could not ask this round keeps the models it listed last time (bounded), so a
     // boot-time DNS gap does not shrink the catalog to the providers that happened to answer.
     carry_forward_unreachable(&mut models, &mut statuses, &config.mesh.disabled);
+    retain_flapping_models(&mut models, &statuses, &config.mesh.disabled);
     // Fetch + persist real per-model context windows (OpenRouter exposes `context_length`) so the
     // core can trim each turn to the routed model's window instead of overflowing it. Best-effort;
     // the family heuristic covers everything else.
@@ -906,5 +930,48 @@ mod startup_refresh_tests {
             CATALOG_STARTUP_REFRESH_AFTER_SECS
         )));
         assert!(startup_refresh_due(Some(CATALOG_CACHE_MAX_AGE_SECS + 1)));
+    }
+}
+
+#[cfg(test)]
+mod atomic_write_tests {
+    use super::write_beside_then_rename;
+
+    #[test]
+    fn a_rewrite_replaces_the_file_and_leaves_no_sibling_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.json");
+        write_beside_then_rename(&path, b"{\"models\":[\"a\"]}").unwrap();
+        write_beside_then_rename(&path, b"{\"models\":[\"b\"]}").unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{\"models\":[\"b\"]}"
+        );
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["catalog.json"], "no temporary file may remain");
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_previous_catalog_and_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.json");
+        std::fs::write(&path, "previous").unwrap();
+        // The rename target is a directory, so the final step fails after the temp file was written.
+        let blocked = dir.path().join("blocked.json");
+        std::fs::create_dir(&blocked).unwrap();
+
+        assert!(write_beside_then_rename(&blocked, b"new").is_err());
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous");
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["blocked.json", "catalog.json"]);
     }
 }

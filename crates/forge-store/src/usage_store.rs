@@ -15,6 +15,30 @@ pub struct ModelUsageRow {
 }
 
 impl Store {
+    /// The latest observation of every subscription window, for the usage surfaces. Unlike
+    /// [`Self::subscription_windows`] this keeps an observation past its routing freshness gate
+    /// (Codex's is five minutes) so the user still sees the last reading with its age; only a
+    /// window whose reset has passed is dropped, because its reading no longer describes anything.
+    pub fn subscription_windows_for_display(&self, now: i64) -> Result<Vec<SubscriptionWindow>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT provider, window_kind, status, resets_at, fraction, updated_at
+             FROM subscription_usage WHERE resets_at IS NULL OR resets_at > ?1
+             ORDER BY provider, window_kind",
+        )?;
+        let rows = stmt.query_map([now], |row| {
+            Ok(SubscriptionWindow {
+                provider: row.get(0)?,
+                window_kind: row.get(1)?,
+                status: row.get(2)?,
+                resets_at: row.get(3)?,
+                fraction: row.get(4)?,
+                updated_at: row.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     /// Provider-consumed usage across the complete session ledger.
     ///
     /// Unlike [`Store::session_tokens`], this includes inactive synthetic side calls (recap,
@@ -66,11 +90,13 @@ impl Store {
     }
 
     /// Every provider call in a session (side calls and deactivated turns included, as in
-    /// [`Store::session_token_usage`]) grouped by model and by zero/non-zero recorded cost.
+    /// [`Store::session_token_usage`]) grouped by model and by zero/non-zero recorded cost. A
+    /// usage row counts as the model round trips it stands for (`usage.api_calls`, else one).
     pub fn session_usage_by_model(&self, session_id: &str) -> Result<Vec<ModelUsageRow>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT COALESCE(u.model, m.model) AS mdl, u.cost_usd = 0 AS zero, COUNT(*),
+            "SELECT COALESCE(u.model, m.model) AS mdl, u.cost_usd = 0 AS zero,
+                    SUM(COALESCE(u.api_calls, 1)),
                     SUM(u.input_tokens), SUM(u.cached_input_tokens), SUM(u.cache_write_tokens),
                     SUM(u.reasoning_tokens), SUM(u.output_tokens), COALESCE(SUM(u.cost_usd), 0.0)
              FROM usage u JOIN message m ON m.id = u.message_id
@@ -100,6 +126,43 @@ impl Store {
         Ok(rows)
     }
 
+    /// Record that the usage row(s) of `message_id` stand for `calls` model round trips (a
+    /// CLI-bridge turn runs its whole agent loop inside one provider call). A no-op when the
+    /// message has no usage row.
+    pub fn set_usage_api_calls(&self, message_id: &str, calls: u64) -> Result<()> {
+        self.lock()?.execute(
+            "UPDATE usage SET api_calls = ?1 WHERE message_id = ?2",
+            (calls as i64, message_id),
+        )?;
+        Ok(())
+    }
+
+    /// The id of the session's message at `seq`, when there is one.
+    pub fn message_id_at(&self, session_id: &str, seq: i64) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .lock()?
+            .query_row(
+                "SELECT id FROM message WHERE session_id = ?1 AND seq = ?2",
+                (session_id, seq),
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// How many scout runs (`spawn_agents` of the built-in `scout` agent) the session made at or
+    /// after message `from_seq`.
+    pub fn count_scout_calls_since(&self, session_id: &str, from_seq: i64) -> Result<u32> {
+        let n: i64 = self.lock()?.query_row(
+            "SELECT COUNT(*) FROM tool_call t JOIN message m ON m.id = t.message_id
+             WHERE m.session_id = ?1 AND m.seq >= ?2 AND t.tool_name = 'spawn_agents'
+             AND t.args_json LIKE '%\"agent\":\"scout\"%'",
+            (session_id, from_seq),
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as u32)
+    }
+
     /// Number of tool calls recorded in a session, across every turn.
     pub fn session_tool_call_count(&self, session_id: &str) -> Result<u64> {
         let n: i64 = self.lock()?.query_row(
@@ -127,6 +190,56 @@ impl Store {
     /// row cannot say which summarizer returned nothing. The anchor message carries the model too:
     /// per-provider usage is grouped on `message.model`, and a NULL there made a side call count
     /// against whichever provider happened to own the neighbouring turn.
+    /// How many side-call usage rows whose label starts with `label_prefix` the session has
+    /// recorded at or after message `from_seq` (`expert/tool:` counts a turn's bridged consults).
+    pub fn count_side_calls_since(
+        &self,
+        session_id: &str,
+        label_prefix: &str,
+        from_seq: i64,
+    ) -> Result<u32> {
+        let conn = self.lock()?;
+        let like = format!("{}%", label_prefix.replace('%', ""));
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM message WHERE session_id = ?1 AND role = 'system' \
+             AND active = 0 AND seq >= ?2 AND content LIKE ?3",
+            (session_id, from_seq, like),
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as u32)
+    }
+
+    /// The label of the session's newest side-call row whose label starts with `label_prefix`.
+    pub fn latest_side_call_label(
+        &self,
+        session_id: &str,
+        label_prefix: &str,
+    ) -> Result<Option<String>> {
+        let conn = self.lock()?;
+        let like = format!("{}%", label_prefix.replace('%', ""));
+        Ok(conn
+            .query_row(
+                "SELECT content FROM message WHERE session_id = ?1 AND role = 'system' \
+                 AND active = 0 AND content LIKE ?2 ORDER BY seq DESC LIMIT 1",
+                (session_id, like),
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// What the session's side calls whose label starts with `label_prefix` cost in total.
+    pub fn side_call_cost(&self, session_id: &str, label_prefix: &str) -> Result<f64> {
+        let conn = self.lock()?;
+        let like = format!("{}%", label_prefix.replace('%', ""));
+        Ok(conn.query_row(
+            "SELECT COALESCE(SUM(u.cost_usd), 0.0) FROM usage u JOIN message m \
+             ON m.id = u.message_id WHERE m.session_id = ?1 AND m.role = 'system' \
+             AND m.active = 0 AND m.content LIKE ?2",
+            (session_id, like),
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn record_side_call_usage_for(
         &self,
         session_id: &str,
@@ -344,6 +457,66 @@ mod tests {
                 ],
                 "{pass}"
             );
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn a_bridge_row_counts_as_the_model_calls_it_stands_for() {
+        let store = Store::open_in_memory().unwrap();
+        let sid = store.create_session("/tmp", "default").unwrap();
+        let usage = Usage {
+            input_tokens: 100,
+            output_tokens: 10,
+            ..Default::default()
+        };
+        let looped = store
+            .add_message(&sid, 0, Role::Assistant, "a", Some("claude-cli::sonnet"))
+            .unwrap();
+        store
+            .record_usage(&sid, &looped, &usage, Some("claude-cli::sonnet"))
+            .unwrap();
+        let plain = store
+            .add_message(&sid, 1, Role::Assistant, "b", Some("claude-cli::sonnet"))
+            .unwrap();
+        store
+            .record_usage(&sid, &plain, &usage, Some("claude-cli::sonnet"))
+            .unwrap();
+        let calls = || store.session_usage_by_model(&sid).unwrap()[0].calls;
+        assert_eq!(
+            calls(),
+            2,
+            "one call per row until the bridge says otherwise"
+        );
+        store.set_usage_api_calls(&looped, 7).unwrap();
+        assert_eq!(calls(), 8, "7 round trips in one row + 1 in the other");
+        store.set_usage_api_calls("no-such-message", 3).unwrap();
+        assert_eq!(calls(), 8);
+    }
+
+    #[test]
+    fn migration_46_adds_a_nullable_api_calls_column_to_an_existing_store() {
+        let path = std::env::temp_dir().join(format!("forge-m46-{}.db", forge_types::new_id()));
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(schema::SCHEMA).unwrap();
+            conn.execute_batch("ALTER TABLE usage DROP COLUMN api_calls;")
+                .unwrap();
+            conn.pragma_update(None, "user_version", 45i64).unwrap();
+        }
+        for pass in ["first open (migrates)", "second open (idempotent)"] {
+            let store = Store::open(&path).unwrap_or_else(|e| panic!("{pass}: {e:?}"));
+            let conn = store.lock().unwrap();
+            let notnull: i64 = conn
+                .query_row(
+                    "SELECT \"notnull\" FROM pragma_table_info('usage') WHERE name = 'api_calls'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or_else(|e| panic!("{pass}: column missing: {e}"));
+            assert_eq!(notnull, 0, "{pass}");
         }
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));

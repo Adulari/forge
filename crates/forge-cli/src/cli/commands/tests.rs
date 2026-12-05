@@ -1,6 +1,6 @@
 use super::assay::bundle_source;
 use super::import::{convert_mdc_to_command_md, copy_catalog_assets};
-use super::local::bridge_plans;
+use super::replay::most_recent_to_continue;
 use super::run::{
     chat_action, expand_at_files, extract_code_blocks, loop_stop_reason, models_for_provider,
     models_provider_view, nth_assistant_response, ChatAction, LOOP_MAX_ITERS,
@@ -93,8 +93,24 @@ fn anywhere_exposes_approval_and_explicit_recovery_fallback() {
     assert!(matches!(
         approve.command.unwrap(),
         Command::Anywhere {
-            cmd: AnywhereCmd::Approve { ref challenge }
+            cmd: AnywhereCmd::Approve { ref challenge, expect_signing_key: None }
         } if challenge == "challenge"
+    ));
+
+    let unattended = Cli::try_parse_from([
+        "forge",
+        "anywhere",
+        "approve",
+        "challenge",
+        "--expect-signing-key",
+        "key",
+    ])
+    .expect("unattended approval");
+    assert!(matches!(
+        unattended.command.unwrap(),
+        Command::Anywhere {
+            cmd: AnywhereCmd::Approve { expect_signing_key: Some(ref key), .. }
+        } if key == "key"
     ));
 
     let setup = Cli::try_parse_from(["forge", "anywhere", "setup", "--recovery"])
@@ -161,7 +177,7 @@ fn mcp_add_preserves_transport_and_stdio_command_tail() {
         cli.command.unwrap(),
         Command::Mcp {
             cmd: Some(McpCmd::Add {
-                transport: McpTransportArg::Stdio,
+                transport: Some(McpTransportArg::Stdio),
                 env,
                 command,
                 ..
@@ -186,13 +202,125 @@ fn mcp_add_preserves_transport_and_stdio_command_tail() {
         cli.command.unwrap(),
         Command::Mcp {
             cmd: Some(McpCmd::Add {
-                transport: McpTransportArg::Http,
+                transport: Some(McpTransportArg::Http),
                 url: Some(ref url),
                 header,
                 ..
             })
         } if url == "https://mcp.example" && header == ["X-Test=yes"]
     ));
+}
+
+#[test]
+fn mcp_add_accepts_claude_mcp_add_syntax() {
+    // `claude mcp add --transport http sentry https://mcp.sentry.dev/mcp --header "..."`.
+    let cli = Cli::try_parse_from([
+        "forge",
+        "mcp",
+        "add",
+        "--transport",
+        "http",
+        "sentry",
+        "https://mcp.sentry.dev/mcp",
+        "--header",
+        "Authorization: Bearer abc",
+    ])
+    .expect("claude-style HTTP add");
+    assert!(matches!(
+        cli.command.unwrap(),
+        Command::Mcp {
+            cmd: Some(McpCmd::Add {
+                ref name,
+                transport: Some(McpTransportArg::Http),
+                url: None,
+                ref header,
+                ref command,
+                ..
+            })
+        } if name == "sentry"
+            && command == &["https://mcp.sentry.dev/mcp"]
+            && header == &["Authorization: Bearer abc"]
+    ));
+    // Short flags `-t`, `-H`, and a positional stdio command without `--`.
+    let cli = Cli::try_parse_from([
+        "forge",
+        "mcp",
+        "add",
+        "-t",
+        "sse",
+        "-H",
+        "X-Key: 1",
+        "legacy",
+        "https://x/sse",
+    ])
+    .expect("short flags");
+    assert!(matches!(
+        cli.command.unwrap(),
+        Command::Mcp {
+            cmd: Some(McpCmd::Add {
+                transport: Some(McpTransportArg::Sse),
+                ref header,
+                ..
+            })
+        } if header == &["X-Key: 1"]
+    ));
+    let cli = Cli::try_parse_from(["forge", "mcp", "add", "fs", "npx", "server"]).unwrap();
+    assert!(matches!(
+        cli.command.unwrap(),
+        Command::Mcp {
+            cmd: Some(McpCmd::Add { transport: None, ref command, .. })
+        } if command == &["npx", "server"]
+    ));
+}
+
+#[test]
+fn mcp_list_and_add_json_parse() {
+    for list in ["list", "ls"] {
+        let cli = Cli::try_parse_from(["forge", "mcp", list]).unwrap();
+        assert!(matches!(
+            cli.command.unwrap(),
+            Command::Mcp {
+                cmd: Some(McpCmd::List)
+            }
+        ));
+    }
+    let cli = Cli::try_parse_from([
+        "forge",
+        "mcp",
+        "add-json",
+        "srv",
+        r#"{"type":"http","url":"https://x"}"#,
+        "-s",
+        "user",
+    ])
+    .unwrap();
+    assert!(matches!(
+        cli.command.unwrap(),
+        Command::Mcp {
+            cmd: Some(McpCmd::AddJson {
+                ref name,
+                scope: Scope::User,
+                ..
+            })
+        } if name == "srv"
+    ));
+}
+
+#[test]
+fn chat_takes_a_first_prompt() {
+    let cli = Cli::try_parse_from(["forge", "chat", "--mock", "explain", "this repo"]).unwrap();
+    assert!(matches!(
+        cli.command.unwrap(),
+        Command::Chat { ref prompt, mock: true, .. } if prompt == &["explain", "this repo"]
+    ));
+    let cli = Cli::try_parse_from(["forge", "chat"]).unwrap();
+    assert!(matches!(cli.command.unwrap(), Command::Chat { ref prompt, .. } if prompt.is_empty()));
+    let cli = Cli::try_parse_from(["forge", "chat", "--prompt", "hi there"]).unwrap();
+    assert!(matches!(
+        cli.command.unwrap(),
+        Command::Chat { ref prompt, prompt_flag: Some(ref p), .. } if prompt.is_empty() && p == "hi there"
+    ));
+    assert!(Cli::try_parse_from(["forge", "chat", "--prompt", "a", "b"]).is_err());
 }
 
 #[test]
@@ -527,28 +655,6 @@ fn models_for_provider_lists_models_with_badges() {
 }
 
 #[test]
-fn onboarding_only_when_nothing_is_configured() {
-    // Fresh machine: no key, no bridge, no config → onboard.
-    assert!(needs_onboarding(false, false, false));
-    // Any one signal of prior setup suppresses it.
-    assert!(!needs_onboarding(true, false, false)); // has a key
-    assert!(!needs_onboarding(false, true, false)); // a bridge is installed
-    assert!(!needs_onboarding(false, false, true)); // a saved config exists
-}
-
-#[test]
-fn bridge_plans_cover_both_clis_with_stored_slugs() {
-    let claude = bridge_plans(forge_provider::CliKind::ClaudeCode);
-    assert!(claude.iter().any(|(_, slug)| *slug == "max-20x"));
-    let codex = bridge_plans(forge_provider::CliKind::Codex);
-    assert!(codex.iter().any(|(_, slug)| *slug == "plus"));
-    // Every plan has a non-empty human label + slug.
-    for (label, slug) in claude.iter().chain(codex) {
-        assert!(!label.is_empty() && !slug.is_empty());
-    }
-}
-
-#[test]
 fn bundle_source_collects_source_and_skips_build_dirs() {
     let dir = std::env::temp_dir().join(format!("forge-bundle-{}", forge_types::new_id()));
     std::fs::create_dir_all(dir.join("src")).unwrap();
@@ -639,7 +745,7 @@ fn session_title_collapses_whitespace_truncates_and_falls_back() {
 #[test]
 fn resume_mode_neither_flag_gives_fresh() {
     let store = make_store_with_sessions(2);
-    let mode = resolve_resume_mode(false, None, &store, false).unwrap();
+    let mode = resolve_resume_mode(false, false, None, &store, false).unwrap();
     assert_eq!(mode, ResumeMode::Fresh);
 }
 
@@ -651,7 +757,7 @@ fn resume_mode_continue_returns_most_recent_id() {
     store.add_message(&a, 0, Role::User, "a", None).unwrap();
     let b = store.create_session("/b", "default").unwrap();
     store.add_message(&b, 0, Role::User, "b", None).unwrap();
-    let mode = resolve_resume_mode(true, None, &store, false).unwrap();
+    let mode = resolve_resume_mode(true, true, None, &store, false).unwrap();
     assert_eq!(mode, ResumeMode::Id(b.clone()));
     // a is not the most recent
     assert_ne!(mode, ResumeMode::Id(a));
@@ -669,15 +775,65 @@ fn resume_mode_continue_skips_a_session_that_was_never_used() {
         .add_message(&used, 0, Role::User, "real work", None)
         .unwrap();
     let _blank = store.create_session("/blank", "default").unwrap();
-    let mode = resolve_resume_mode(true, None, &store, false).unwrap();
+    let mode = resolve_resume_mode(true, true, None, &store, false).unwrap();
     assert_eq!(mode, ResumeMode::Id(used));
 }
 
 #[test]
 fn resume_mode_continue_with_no_sessions_errors() {
     let store = make_store_with_sessions(0);
-    let err = resolve_resume_mode(true, None, &store, false).unwrap_err();
+    let err = resolve_resume_mode(true, false, None, &store, false).unwrap_err();
     assert!(err.to_string().contains("no prior sessions"));
+}
+
+#[test]
+fn continue_stays_in_the_given_directory_unless_scope_is_lifted() {
+    use forge_types::Role;
+    let store = make_store_with_sessions(0);
+    let mine = store.create_session("/work/here", "default").unwrap();
+    store
+        .add_message(&mine, 0, Role::User, "mine", None)
+        .unwrap();
+    let elsewhere = store.create_session("/work/there", "default").unwrap();
+    store
+        .add_message(&elsewhere, 0, Role::User, "other", None)
+        .unwrap();
+    assert_eq!(
+        most_recent_to_continue(&store, Some("/work/here")).unwrap(),
+        mine
+    );
+    assert_eq!(most_recent_to_continue(&store, None).unwrap(), elsewhere);
+}
+
+#[test]
+fn continue_names_the_escape_hatch_when_only_other_directories_have_sessions() {
+    use forge_types::Role;
+    let store = make_store_with_sessions(0);
+    let elsewhere = store.create_session("/work/there", "default").unwrap();
+    store
+        .add_message(&elsewhere, 0, Role::User, "other", None)
+        .unwrap();
+    let message = most_recent_to_continue(&store, Some("/work/here"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.contains("no prior session in /work/here"),
+        "{message}"
+    );
+    assert!(message.contains("--all-dirs"), "{message}");
+    let empty = make_store_with_sessions(0);
+    let message = most_recent_to_continue(&empty, Some("/work/here"))
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("no prior sessions"), "{message}");
+}
+
+#[test]
+fn all_dirs_needs_continue() {
+    assert!(Cli::try_parse_from(["forge", "run", "task", "--all-dirs"]).is_err());
+    assert!(Cli::try_parse_from(["forge", "chat", "--all-dirs"]).is_err());
+    assert!(Cli::try_parse_from(["forge", "run", "task", "--continue", "--all-dirs"]).is_ok());
+    assert!(Cli::try_parse_from(["forge", "chat", "--continue", "--all-dirs"]).is_ok());
 }
 
 #[test]
@@ -685,7 +841,7 @@ fn resume_mode_resume_with_id_resolves_prefix() {
     let store = make_store_with_sessions(0);
     let id = store.create_session("/x", "default").unwrap();
     let prefix: String = id.chars().take(6).collect();
-    let mode = resolve_resume_mode(false, Some(Some(prefix)), &store, false).unwrap();
+    let mode = resolve_resume_mode(false, false, Some(Some(prefix)), &store, false).unwrap();
     assert_eq!(mode, ResumeMode::Id(id));
 }
 
@@ -693,7 +849,7 @@ fn resume_mode_resume_with_id_resolves_prefix() {
 fn resume_mode_bare_resume_plain_gives_error() {
     let store = make_store_with_sessions(1);
     // plain=true: headless, no TTY → should error
-    let err = resolve_resume_mode(false, Some(None), &store, true).unwrap_err();
+    let err = resolve_resume_mode(false, false, Some(None), &store, true).unwrap_err();
     assert!(err.to_string().contains("--resume <id>"));
 }
 
@@ -999,10 +1155,12 @@ fn run_accepts_role_separated_system_prompts() {
     .unwrap();
 
     match cli.command.unwrap() {
-        Command::Run { prompt, system, .. } => {
+        Command::Run {
+            prompt, session, ..
+        } => {
             assert_eq!(prompt, ["How many tasks are due today?"]);
             assert_eq!(
-                system,
+                session.system,
                 ["You are a task assistant.", "Use the on-screen task data."]
             );
         }

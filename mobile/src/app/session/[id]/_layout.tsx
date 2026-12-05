@@ -13,7 +13,7 @@
 import * as Clipboard from "expo-clipboard";
 import { router, Slot, useLocalSearchParams, usePathname } from "expo-router";
 import { ArrowLeft } from "lucide-react-native";
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Activity, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import Animated, { useAnimatedStyle, useReducedMotion, useSharedValue, withTiming } from "react-native-reanimated";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
@@ -22,9 +22,19 @@ import { Banner } from "../../../components/ds/Banner";
 import { IconButton } from "../../../components/ds/IconButton";
 import { TabStrip, type TabStripOption } from "../../../components/ds/TabStrip";
 import { useToast } from "../../../components/ds/ToastHost";
+import { useContinueInClaudeCode } from "../../../lib/claudeHandoffQueries";
 import { OverlayHost } from "../../../components/overlay/OverlayHost";
 import { usePalette } from "../../../components/overlay/CommandPalette";
+import { ChildSessionHeader } from "../../../components/session/ChildSessionHeader";
 import { SessionHeader } from "../../../components/session/SessionHeader";
+import {
+  KEEP_SEGMENTS_ALIVE,
+  RouteScreensHostedContext,
+  SegmentKeepAlive,
+  SegmentsHostedContext,
+  type KeptSegment,
+  type SegmentScreen,
+} from "../../../components/session/SegmentKeepAlive";
 import { SessionLifecycleSheet } from "../../../components/session/SessionLifecycleSheet";
 import { useWorkbench } from "../../../components/workbench/WorkbenchProvider";
 import { activeWorkbenchSurface } from "../../../components/workbench/model";
@@ -40,65 +50,102 @@ import { InitProjectSheet } from "../../../components/session/InitProjectSheet";
 import { AssaySheet } from "../../../components/session/AssaySheet";
 
 import { SelfMcpSheet } from "../../../components/session/SelfMcpSheet";
+import { WorktreeSheet } from "../../../components/session/WorktreeSheet";
 
 
 import { CheckpointSheet } from "../../../components/session/CheckpointSheet";
 
 
+import { PrChip } from "../../../components/pr/PrChip";
+import { PortsSheet } from "../../../components/ports/PortsSheet";
 import { PullRequestSheet } from "../../../components/session/PullRequestSheet";
 
 
 import { MemorySheet } from "../../../components/session/MemorySheet";
 
 
+import { HistorySearchSheet } from "../../../components/session/HistorySearchSheet";
+import { JobsSheet } from "../../../components/session/JobsSheet";
+import { ciBanner } from "../../../lib/ciModel";
+import { openCi } from "../../../lib/ciRequest";
 import { LatticeSheet } from "../../../components/session/LatticeSheet";
 import { StatusStrip } from "../../../components/session/StatusStrip";
 import { useAnywhere } from "../../../lib/anywhere/store";
 import { useAuth } from "../../../lib/auth";
 import { useDesktopMenuAction } from "../../../lib/desktopMenu";
-import { assessCompatibility } from "../../../lib/diagnostics";
-import { goBackOr } from "../../../lib/nav";
+import { assessCompatibility, mismatchMessage } from "../../../lib/diagnostics";
+import { socketChipModel } from "../../../lib/socketChip";
+import { useHostRestarting } from "../../../lib/hostStatus";
+import { goBackOr, openSession } from "../../../lib/nav";
 import { useAppShortcut } from "../../../lib/shortcuts";
-import { useHistory, useSessions, useSessionWeeklyDelta, useTurnCompleted } from "../../../lib/queries";
+import { useHistory, usePrefetchSessionPanels, useSessions, useSessionWeeklyDelta, useTurnCompleted } from "../../../lib/queries";
 import { useReviewComments } from "../../../lib/reviewComments";
 import { SessionProvider, useSessionCtx } from "../../../lib/sessionContext";
+import {
+  getSessionPrewarmRequest,
+  MAX_KEPT_SESSIONS,
+  rememberSessionPath,
+  settleActivation,
+  subscribeSessionPrewarm,
+  useSessionActivationOverride,
+  useKeepSessionsMounted,
+} from "../../../lib/sessionPrewarm";
+import { isSegmentPath, type SegmentValue } from "../../../lib/sessionSegments";
+import { useSessionSegment } from "../../../lib/useSessionSegment";
+import { sessionDisplayTitle } from "../../../lib/sessionTitle";
 import { PROTOCOL_VERSION } from "../../../lib/ws";
+import { providerOutageBanner } from "../../../lib/providerOutage";
+import { worktreeBaseBanner, worktreeSetupBanner } from "../../../lib/worktreeCommands";
 import { durations, easings } from "../../../theme/motion";
 import { useTokens } from "../../../theme/ThemeProvider";
 import { radii, space, type StatusDotState } from "../../../theme/tokens";
 import { type as typeScale } from "../../../theme/typography";
+import { routedSessionId } from "../../../components/shell/activeSession";
 import { useBreakpoint } from "../../../theme/useBreakpoint";
+import { SessionAgents } from "./agents";
+import { SessionFiles } from "./files";
+import { SessionChat } from "./index";
+import { SessionReplayScreen } from "./replay";
+import { Review as SessionReview } from "./review";
+import { SessionTasks } from "./tasks";
+import { SessionTerminal } from "./terminal";
+import { WorkflowRunScreen } from "./workflow";
+import { WorkflowLibraryScreen } from "./workflows";
 
-type SegmentValue = "chat" | "tasks" | "agents" | "review" | "files" | "terminal" | "replay";
+// Module-level so the memoised host below never re-renders with the layout's per-frame churn.
+const SEGMENT_SCREENS: readonly SegmentScreen[] = [
+  { segment: "chat", Component: SessionChat },
+  { segment: "tasks", Component: SessionTasks },
+  { segment: "agents", Component: SessionAgents },
+  { segment: "review", Component: SessionReview },
+  { segment: "files", Component: SessionFiles },
+  { segment: "replay", Component: SessionReplayScreen },
+];
 
-// Path suffix appended to `/session/{id}` for each segment ("" = the index/Chat route).
-const SEGMENT_SUFFIX: Record<SegmentValue, string> = {
-  chat: "",
-  tasks: "tasks",
-  agents: "agents",
-  review: "review",
-  files: "files",
-  terminal: "terminal",
-  replay: "replay",
-};
-
-function segmentFromPathname(pathname: string): SegmentValue {
-  const last = pathname.split("/").filter(Boolean).pop();
-  if (
-    last === "tasks"
-    || last === "agents"
-    || last === "review"
-    || last === "files"
-    || last === "terminal"
-    || last === "replay"
-  ) return last;
-  return "chat";
+// Sheets mount the first time they open and stay mounted afterwards (so their close animation
+// still plays). A closed Sheet still runs window-dimension, safe-area, reanimated and gesture
+// hooks on every render of the shell, and the shell renders on every WS frame and keystroke:
+// twelve of them cost more than the rest of the header put together.
+function OnFirstOpen({ visible, children }: { visible: boolean; children: React.ReactNode }) {
+  const [opened, setOpened] = useState(visible);
+  if (visible && !opened) setOpened(true);
+  return opened ? <>{children}</> : null;
 }
 
-function SessionShell({ sessionId }: { sessionId: string }) {
+function SessionShell({ sessionId, active, hostRoutes }: { sessionId: string; active: boolean; hostRoutes: boolean }) {
   const tokens = useTokens();
   const toast = useToast();
-  const pathname = usePathname();
+  // A hidden (kept-alive) session must not follow the URL of the session that is open now: it
+  // holds the pathname it last had while active, and resumes following when shown again.
+  const livePathname = usePathname();
+  const [pathname, setPathname] = useState(livePathname);
+  // Only follow the URL while it is this session's: right after a rail click the URL still names
+  // the previous session for a moment.
+  const ownsUrl = routedSessionId(livePathname) === sessionId;
+  if (active && ownsUrl && pathname !== livePathname) setPathname(livePathname);
+  useEffect(() => {
+    if (active && ownsUrl) rememberSessionPath(sessionId, livePathname);
+  }, [active, ownsUrl, sessionId, livePathname]);
   const { isCompact, isExpanded } = useBreakpoint();
   const workbench = useWorkbench();
   const activeRightSurface = activeWorkbenchSurface(workbench.state, "right");
@@ -112,6 +159,9 @@ function SessionShell({ sessionId }: { sessionId: string }) {
 
   const [initVisible, setInitVisible] = useState(false);
   const [projectWarningDismissed, setProjectWarningDismissed] = useState(false);
+  const [setupDismissed, setSetupDismissed] = useState<string | null>(null);
+  const [setupExpanded, setSetupExpanded] = useState(false);
+  const [baseDismissed, setBaseDismissed] = useState<string | null>(null);
   const [projectSetupRequested, setProjectSetupRequested] = useState(false);
 
   useEffect(() => {
@@ -128,13 +178,17 @@ function SessionShell({ sessionId }: { sessionId: string }) {
 
 
   const [pullRequestVisible, setPullRequestVisible] = useState(false);
+  const [portsVisible, setPortsVisible] = useState(false);
 
 
   const [memoryVisible, setMemoryVisible] = useState(false);
 
 
   const [latticeVisible, setLatticeVisible] = useState(false);
+  const [jobsVisible, setJobsVisible] = useState(false);
+  const [historySearchVisible, setHistorySearchVisible] = useState(false);
   const [lifecycleVisible, setLifecycleVisible] = useState(false);
+  const [worktreeVisible, setWorktreeVisible] = useState(false);
 
   // Forge Anywhere — session-surface features (host·transport meta, handoff, share-replay).
   // Gated on `signedIn` so a session opened without an Anywhere account renders identically
@@ -149,6 +203,11 @@ function SessionShell({ sessionId }: { sessionId: string }) {
     () => (sessionHistory?.pages ?? []).flat().find((row) => row.role === "assistant" && row.model)?.model ?? null,
     [sessionHistory],
   );
+  const snapshotTitle = snapshot?.title;
+  const title = useMemo(
+    () => sessionDisplayTitle(snapshotTitle, (sessionHistory?.pages ?? []).flat(), sessionId),
+    [snapshotTitle, sessionHistory, sessionId],
+  );
   const { open: openPalette } = usePalette();
   const sendWithFeedback = useCallback((input: Parameters<typeof send>[0]) => {
     if (send(input)) return true;
@@ -160,6 +219,7 @@ function SessionShell({ sessionId }: { sessionId: string }) {
   // query so the finalized turn appears from the store. The shell only needs to call the
   // hook to fire that side effect — segments consume useHistory independently.
   useTurnCompleted(snapshot);
+  usePrefetchSessionPanels(sessionId, KEEP_SEGMENTS_ALIVE);
 
   const lastCopyText = useRef<string | null>(null);
 
@@ -208,13 +268,26 @@ function SessionShell({ sessionId }: { sessionId: string }) {
     lastCopyText.current = null;
   }, [sessionId]);
 
-  const activeSegment = segmentFromPathname(pathname);
+  const { segment: activeSegment, setSegment: onSegmentChange } = useSessionSegment(pathname, sessionId, KEEP_SEGMENTS_ALIVE);
+  // The terminal segment is deliberately not kept alive (hiding it would pause its PTY socket):
+  // it mounts when active and unmounts when left.
+  const onSegmentPath = isSegmentPath(pathname);
+  const keptSegment: KeptSegment | null = onSegmentPath && activeSegment !== "terminal" ? activeSegment : null;
+  const terminalActive = KEEP_SEGMENTS_ALIVE && onSegmentPath && activeSegment === "terminal";
 
+  const parentSession = snapshot?.parent ?? null;
+  const isChild = parentSession != null;
   const segmentOptions = useMemo<TabStripOption<SegmentValue>[]>(() => {
     const taskCount = snapshot?.tasks.length ?? 0;
     const agentCount = snapshot?.subagents.length ?? 0;
     const reviewPending =
       snapshot?.plan != null || snapshot?.diff != null || reviewComments.length > 0;
+    if (isChild) {
+      return [
+        { value: "chat", label: "Chat" },
+        { value: "replay", label: "Replay" },
+      ];
+    }
     return [
       { value: "chat", label: "Chat" },
       { value: "tasks", label: "Tasks", badge: taskCount || undefined },
@@ -225,6 +298,7 @@ function SessionShell({ sessionId }: { sessionId: string }) {
       { value: "replay", label: "Replay" },
     ];
   }, [
+    isChild,
     reviewComments.length,
     snapshot?.tasks.length,
     snapshot?.subagents.length,
@@ -236,22 +310,13 @@ function SessionShell({ sessionId }: { sessionId: string }) {
   const segmentOpacity = useSharedValue(1);
   const segmentY = useSharedValue(0);
   useEffect(() => {
-    if (reduced) { segmentOpacity.value = 1; segmentY.value = 0; return; }
+    if (reduced || KEEP_SEGMENTS_ALIVE) { segmentOpacity.value = 1; segmentY.value = 0; return; }
     segmentOpacity.value = 0;
     segmentY.value = 6;
     segmentOpacity.value = withTiming(1, { duration: durations.base, easing: easings.standard });
     segmentY.value = withTiming(0, { duration: durations.base, easing: easings.standard });
   }, [activeSegment, reduced, segmentOpacity, segmentY]);
   const segmentStyle = useAnimatedStyle(() => ({ opacity: segmentOpacity.value, transform: [{ translateY: segmentY.value }] }));
-
-  const onSegmentChange = useCallback(
-    (value: SegmentValue) => {
-      if (value === activeSegment) return;
-      const suffix = SEGMENT_SUFFIX[value];
-      router.replace(`/session/${sessionId}${suffix ? `/${suffix}` : ""}` as never);
-    },
-    [activeSegment, sessionId],
-  );
 
   // Web/desktop in-session keyboard shortcuts (native `useHotkey` is a no-op). Alt+C/T/A/R
   // switch the Chat/Tasks/Agents/Review segment (Alt+1..4 is already tab-level navigation in
@@ -278,13 +343,12 @@ function SessionShell({ sessionId }: { sessionId: string }) {
     : assessCompatibility(snapshot.protocol, undefined, PROTOCOL_VERSION, "");
   const protocolWarning = compatibility?.status === "client-limited"
     ? compatibility.detail
-    : compatibility?.status === "client-outdated"
-      ? `This app cannot safely interpret protocol v${snapshot?.protocol}. Update the app before continuing.`
-      : compatibility?.status === "daemon-outdated"
-        ? `Forge protocol v${snapshot?.protocol} lacks features required by this app. Update Forge before continuing.`
-        : null;
+    : compatibility?.status === "client-outdated" || compatibility?.status === "daemon-outdated"
+      ? mismatchMessage(compatibility.status, snapshot?.protocol, PROTOCOL_VERSION)
+      : null;
   const publicExposure = (snapshot?.exposure ?? "").startsWith("public");
   const reconnecting = connectionState === "reconnecting";
+  const hostRestarting = useHostRestarting();
   // "Unreachable" is only honest when the daemon itself is gone. If the fleet list still
   // answers but no longer contains this session, the session ENDED (archived/discarded) —
   // scary "can't reach forge serve" for a normally-ended session reads as an outage. The
@@ -292,9 +356,18 @@ function SessionShell({ sessionId }: { sessionId: string }) {
   // instead of after the full unreachable backoff.
   const { data: fleetRows } = useSessions();
   const wsDown = connectionState === "reconnecting" || connectionState === "unreachable";
-  const sessionEnded = wsDown && fleetRows != null && !fleetRows.some((row) => row.id === sessionId);
+  const sessionEnded = !isChild && wsDown && fleetRows != null && !fleetRows.some((row) => row.id === sessionId);
   const unreachable = connectionState === "unreachable" && !sessionEnded;
+  const socketChip = useMemo(() => socketChipModel(connectionState, sessionEnded), [connectionState, sessionEnded]);
   const projectNeedsInitialization = snapshot?.project_initialized === false && !projectWarningDismissed;
+  const setupBanner = worktreeSetupBanner(snapshot?.worktree_setup);
+  const setupState = snapshot?.worktree_setup?.state;
+  const baseBanner = worktreeBaseBanner(snapshot?.worktree_base);
+  const outageBanner = providerOutageBanner(snapshot?.outage);
+  const ciBannerModel = ciBanner(snapshot?.ci);
+  useEffect(() => {
+    setSetupExpanded(false);
+  }, [setupState]);
 
   const statusState: StatusDotState =
     snapshot == null
@@ -313,6 +386,15 @@ function SessionShell({ sessionId }: { sessionId: string }) {
   // frames — hoisted here instead of the inline arrow functions/object literals JSX had
   // before, none of which changes what any handler does.
   const onBack = useCallback(() => goBackOr("/(tabs)"), []);
+  const parentId = parentSession?.id ?? null;
+  // `navigate`, not `back`: a window narrowed from the desktop layout has no stack to pop (the
+  // rail replaces sessions), and Back from there landed on the fleet instead of the parent.
+  const onBackToParent = useCallback(() => router.navigate(`/session/${parentId}/agents` as never), [parentId]);
+  const onOpenParent = useCallback(() => {
+    if (parentId == null) return;
+    if (isCompact) router.navigate(`/session/${parentId}` as never);
+    else openSession(parentId);
+  }, [parentId, isCompact]);
   const onNewHere = useCallback(() => {
     router.push({ pathname: "/new-session", params: { cwd: snapshot?.cwd ?? "" } });
   }, [snapshot?.cwd]);
@@ -326,9 +408,14 @@ function SessionShell({ sessionId }: { sessionId: string }) {
   const onSelfMcp = useCallback(() => setSelfMcpVisible(true), []);
   const onCheckpoint = useCallback(() => setCheckpointVisible(true), []);
   const onPullRequest = useCallback(() => setPullRequestVisible(true), []);
+  const onPorts = useCallback(() => setPortsVisible(true), []);
   const onMemory = useCallback(() => setMemoryVisible(true), []);
   const onLattice = useCallback(() => setLatticeVisible(true), []);
+  const onJobs = useCallback(() => setJobsVisible(true), []);
+  const onHistorySearch = useCallback(() => setHistorySearchVisible(true), []);
   const onManageLifecycle = useCallback(() => setLifecycleVisible(true), []);
+  const continueInClaudeCode = useContinueInClaudeCode();
+  const onContinueClaude = useCallback(() => continueInClaudeCode(sessionId), [continueInClaudeCode, sessionId]);
   const onToggleFiles = useCallback(() => {
     if (activeRightSurface?.kind === "files") workbench.hidePlacement("right");
     else workbench.openSurface({ kind: "files" });
@@ -392,10 +479,24 @@ function SessionShell({ sessionId }: { sessionId: string }) {
             physical top inset and reports the complete header height. */}
         <View style={{ backgroundColor: tokens.bg2 }}>
           <View style={gutter}>
+          {parentSession != null ? (
+            <ChildSessionHeader
+              title={title}
+              parentTitle={parentSession.title}
+              state={statusState}
+              model={snapshot?.model && snapshot.model !== "—" ? snapshot.model : latestAssistantModel}
+              costUsd={snapshot?.cost_usd ?? 0}
+              showBack={!isExpanded}
+              onBack={onBackToParent}
+              onOpenParent={onOpenParent}
+            />
+          ) : (
+            <>
           <SessionHeader
-            title={snapshot?.title || `session ${sessionId.slice(0, 8)}`}
+            title={title}
             state={statusState}
             exposure={snapshot?.exposure ?? "loopback"}
+            socketChip={socketChip}
             onBack={onBack}
             showBack={!isExpanded}
             onNewHere={onNewHere}
@@ -410,9 +511,14 @@ function SessionShell({ sessionId }: { sessionId: string }) {
             onSelfMcp={onSelfMcp}
             onCheckpoint={onCheckpoint}
             onPullRequest={onPullRequest}
+            onPorts={onPorts}
+            prChip={<PrChip sessionId={sessionId} onPress={onPullRequest} />}
             onMemory={onMemory}
             onLattice={onLattice}
+            onJobs={onJobs}
+            onHistorySearch={onHistorySearch}
             onManageLifecycle={onManageLifecycle}
+            onContinueClaude={onContinueClaude}
             onToggleFiles={onToggleFiles}
             onTogglePreview={onTogglePreview}
             onToggleGitReview={onToggleGitReview}
@@ -443,11 +549,14 @@ function SessionShell({ sessionId }: { sessionId: string }) {
             cwd={snapshot?.cwd ?? sessionId}
             worktree={snapshot?.worktree ?? null}
             reconnecting={reconnecting && !sessionEnded}
+            hostRestarting={hostRestarting}
             // Real sessions run Direct today — there's no relay-hosted session state yet, so
             // `strip` stays unset rather than fabricating one of the 7 Anywhere conditions.
             // A future relay-hosted session sets `transport: "anywhere"` and a real `strip`.
             transport={transportProp}
           />
+            </>
+          )}
           {snapshot?.workflow ? (
             <Pressable
               onPress={() => router.push(`/session/${sessionId}/workflow`)}
@@ -462,44 +571,51 @@ function SessionShell({ sessionId }: { sessionId: string }) {
           ) : null}
           </View>
 
-        <DuelSheet visible={duelVisible} onClose={() => setDuelVisible(false)} send={sendWithFeedback} />
-        <PlanSheet
+        <OnFirstOpen visible={duelVisible}><DuelSheet visible={duelVisible} onClose={() => setDuelVisible(false)} send={sendWithFeedback} /></OnFirstOpen>
+        <OnFirstOpen visible={planVisible}><PlanSheet
           visible={planVisible}
           onClose={() => setPlanVisible(false)}
           send={sendWithFeedback}
           plan={snapshot?.plan}
-        />
+        /></OnFirstOpen>
 
-        <ForkSheet visible={forkVisible} onClose={() => setForkVisible(false)} sessionId={sessionId} />
+        <OnFirstOpen visible={forkVisible}><ForkSheet visible={forkVisible} onClose={() => setForkVisible(false)} sessionId={sessionId} /></OnFirstOpen>
 
-        <InitProjectSheet visible={initVisible} onClose={() => setInitVisible(false)} send={sendWithFeedback} />
+        <OnFirstOpen visible={initVisible}><InitProjectSheet visible={initVisible} onClose={() => setInitVisible(false)} send={sendWithFeedback} /></OnFirstOpen>
 
-        <AssaySheet visible={assayVisible} onClose={() => setAssayVisible(false)} send={sendWithFeedback} />
+        <OnFirstOpen visible={assayVisible}><AssaySheet visible={assayVisible} onClose={() => setAssayVisible(false)} send={sendWithFeedback} /></OnFirstOpen>
 
-        <SelfMcpSheet visible={selfMcpVisible} onClose={() => setSelfMcpVisible(false)} send={sendWithFeedback} />
-
-
-        <CheckpointSheet visible={checkpointVisible} onClose={() => setCheckpointVisible(false)} send={sendWithFeedback} />
+        <OnFirstOpen visible={selfMcpVisible}><SelfMcpSheet visible={selfMcpVisible} onClose={() => setSelfMcpVisible(false)} send={sendWithFeedback} /></OnFirstOpen>
 
 
-        <PullRequestSheet visible={pullRequestVisible} onClose={() => setPullRequestVisible(false)} send={sendWithFeedback} />
+        <OnFirstOpen visible={checkpointVisible}><CheckpointSheet visible={checkpointVisible} onClose={() => setCheckpointVisible(false)} send={sendWithFeedback} /></OnFirstOpen>
 
 
-        <MemorySheet visible={memoryVisible} onClose={() => setMemoryVisible(false)} send={sendWithFeedback} />
+        <OnFirstOpen visible={pullRequestVisible}><PullRequestSheet visible={pullRequestVisible} onClose={() => setPullRequestVisible(false)} sessionId={sessionId} send={sendWithFeedback} /></OnFirstOpen>
 
 
-        <LatticeSheet visible={latticeVisible} onClose={() => setLatticeVisible(false)} send={sendWithFeedback} />
-        <SessionLifecycleSheet
+        <OnFirstOpen visible={memoryVisible}><MemorySheet visible={memoryVisible} onClose={() => setMemoryVisible(false)} send={sendWithFeedback} /></OnFirstOpen>
+
+
+        <OnFirstOpen visible={latticeVisible}><LatticeSheet visible={latticeVisible} onClose={() => setLatticeVisible(false)} send={sendWithFeedback} /></OnFirstOpen>
+        <OnFirstOpen visible={historySearchVisible}><HistorySearchSheet visible={historySearchVisible} onClose={() => setHistorySearchVisible(false)} sessionId={sessionId} /></OnFirstOpen>
+        <OnFirstOpen visible={jobsVisible}><JobsSheet visible={jobsVisible} onClose={() => setJobsVisible(false)} sessionId={sessionId} /></OnFirstOpen>
+        <OnFirstOpen visible={portsVisible}><PortsSheet visible={portsVisible} onClose={() => setPortsVisible(false)} sessionId={sessionId} /></OnFirstOpen>
+        <OnFirstOpen visible={lifecycleVisible}><SessionLifecycleSheet
           target={{
             id: sessionId,
-            title: snapshot?.title || `session ${sessionId.slice(0, 8)}`,
+            title,
             cwd: snapshot?.cwd ?? "",
             archived: false,
             running: !(closed || sessionEnded),
+            starred: fleetRows?.find((r) => r.id === sessionId)?.starred ?? false,
+            done: fleetRows?.find((r) => r.id === sessionId)?.done_at != null,
           }}
           visible={lifecycleVisible}
           onClose={() => setLifecycleVisible(false)}
-        />
+          onWorktree={() => setWorktreeVisible(true)}
+        /></OnFirstOpen>
+        <OnFirstOpen visible={worktreeVisible}><WorktreeSheet visible={worktreeVisible} onClose={() => setWorktreeVisible(false)} cwd={snapshot?.cwd ?? ""} send={sendWithFeedback} /></OnFirstOpen>
 
 
         {protocolWarning ? (
@@ -516,7 +632,10 @@ function SessionShell({ sessionId }: { sessionId: string }) {
         ) : null}
         {/* A soft reconnect blip renders inline in the StatusStrip meta line (calmer than a
             full-width banner); only the hard unreachable state still earns a Banner. */}
-        {unreachable ? (
+        {hostRestarting && wsDown && !sessionEnded ? (
+          <Banner tone="neutral" compact message="host restarting — this session is safe and will reconnect on its own" />
+        ) : null}
+        {unreachable && !hostRestarting ? (
           <Banner
             tone="danger"
             compact
@@ -530,8 +649,35 @@ function SessionShell({ sessionId }: { sessionId: string }) {
               value={activeSegment}
               onChange={onSegmentChange}
               testID="session-segmented"
+              background={tokens.bg2}
             />
           </View>
+          {setupBanner && setupDismissed !== snapshot?.worktree_setup?.state ? (
+            <Banner
+              tone={setupBanner.tone}
+              message={setupExpanded ? setupBanner.message : setupBanner.preview}
+              maxLines={setupExpanded ? undefined : 3}
+              actionLabel={setupBanner.expandable ? (setupExpanded ? "Show less" : "Show all") : undefined}
+              onAction={setupBanner.expandable ? () => setSetupExpanded((open) => !open) : undefined}
+              onDismiss={setupBanner.dismissible ? () => setSetupDismissed(snapshot?.worktree_setup?.state ?? null) : undefined}
+            />
+          ) : null}
+          {baseBanner && baseDismissed !== snapshot?.worktree_base ? (
+            <Banner
+              tone={baseBanner.tone}
+              message={baseBanner.message}
+              onDismiss={() => setBaseDismissed(snapshot?.worktree_base ?? null)}
+            />
+          ) : null}
+          {outageBanner ? <Banner tone={outageBanner.tone} message={outageBanner.message} /> : null}
+          {ciBannerModel ? (
+            <Banner
+              tone={ciBannerModel.tone}
+              message={ciBannerModel.message}
+              actionLabel="Open"
+              onAction={() => openCi(sessionId)}
+            />
+          ) : null}
           {projectNeedsInitialization ? (
             <Banner
               tone="warn"
@@ -550,9 +696,19 @@ function SessionShell({ sessionId }: { sessionId: string }) {
         <GoalBanner snapshot={snapshot} send={sendWithFeedback} />
       </View>
 
-      <Animated.View key={activeSegment} style={[styles.flex, segmentStyle]}>
-        <Slot />
-      </Animated.View>
+      {KEEP_SEGMENTS_ALIVE ? (
+        <SegmentsHostedContext.Provider value>
+          <SegmentKeepAlive active={keptSegment} screens={SEGMENT_SCREENS} deferFirstFrame={active} />
+          {terminalActive ? <SessionTerminal /> : null}
+          <View style={keptSegment || terminalActive ? styles.none : styles.flex}>
+            {hostRoutes ? (active && !onSegmentPath ? <PushedScreen pathname={pathname} /> : null) : <Slot />}
+          </View>
+        </SegmentsHostedContext.Provider>
+      ) : (
+        <Animated.View key={activeSegment} style={[styles.flex, segmentStyle]}>
+          <Slot />
+        </Animated.View>
+      )}
       {/* HANDOFF(T4.1): overlay mirror — reads snapshot.overlay itself, no props. */}
       <OverlayHost />
     </View>
@@ -561,6 +717,11 @@ function SessionShell({ sessionId }: { sessionId: string }) {
 
 export default function SessionLayout() {
   const { id } = useLocalSearchParams<{ id: string }>();
+  const keepMounted = useKeepSessionsMounted();
+
+  // Wide desktop: `session/_layout` hosts the sessions (HostedSessions); this layout only has to
+  // stay a navigator so the child routes resolve, and those render nothing.
+  if (keepMounted) return <Slot />;
 
   // No id (shouldn't happen under `session/[id]`, but keeps this defensive): render a bare
   // back affordance rather than crashing on a null SessionProvider sessionId.
@@ -578,12 +739,85 @@ export default function SessionLayout() {
 
   return (
     <SessionProvider sessionId={id}>
-      <SessionShell sessionId={id} />
+      <SessionShell sessionId={id} active hostRoutes={false} />
     </SessionProvider>
+  );
+}
+
+function PushedScreen({ pathname }: { pathname: string }) {
+  if (pathname.endsWith("/workflows")) return <WorkflowLibraryScreen />;
+  if (pathname.endsWith("/workflow")) return <WorkflowRunScreen />;
+  return null;
+}
+
+/** Wide web/desktop host, rendered by `session/_layout`: the open session plus the most recent
+ * others stay mounted (see KeptSessions); the `[id]` route tree sits beside them, hidden, because
+ * its screens render nothing in this mode. */
+export function HostedSessions() {
+  const pathname = usePathname();
+  const routedId = routedSessionId(pathname);
+  // Off a session route (Settings pushed over it) the last open session stays the active one.
+  const [routedActive, setRoutedActive] = useState(routedId);
+  if (routedId != null && routedId !== routedActive) setRoutedActive(routedId);
+  // A rail click names the session before the URL does (see activateSession).
+  const override = useSessionActivationOverride();
+  useEffect(() => settleActivation(routedId), [routedId, override]);
+  const activeId = override ?? routedActive;
+  return (
+    <SegmentsHostedContext.Provider value>
+      <RouteScreensHostedContext.Provider value>
+        {activeId ? <KeptSessions activeId={activeId} /> : null}
+        <View style={styles.none}>
+          <Slot />
+        </View>
+      </RouteScreensHostedContext.Provider>
+    </SegmentsHostedContext.Provider>
+  );
+}
+
+// Wide web/desktop: the open session plus the most recent others (MAX_KEPT_SESSIONS in all) stay
+// mounted. Hidden ones sit in <Activity mode="hidden">: display:none, state and DOM kept, effects
+// cleaned up (so their socket is closed and nothing renders live snapshots) and re-renders
+// deferred; showing one again re-runs its effects, which reconnect from the last revision.
+// Memoised so a switch re-renders only the session leaving and the one arriving, not every kept one.
+const KeptSession = React.memo(function KeptSession({ sessionId, active }: { sessionId: string; active: boolean }) {
+  return (
+    <SessionProvider sessionId={sessionId}>
+      <SessionShell sessionId={sessionId} active={active} hostRoutes />
+    </SessionProvider>
+  );
+});
+
+function KeptSessions({ activeId }: { activeId: string }) {
+  const [recent, setRecent] = useState<string[]>([activeId]);
+  if (recent[0] !== activeId) {
+    setRecent([activeId, ...recent.filter((sid) => sid !== activeId)].slice(0, MAX_KEPT_SESSIONS));
+  }
+  // A session the rail is hovering is mounted hidden before the click (it only takes a free
+  // slot: it never evicts the open session or a more recent one).
+  const warmRequest = useSyncExternalStore(subscribeSessionPrewarm, getSessionPrewarmRequest, getSessionPrewarmRequest);
+  const [warm, setWarm] = useState<string[]>([]);
+  const [seenRequest, setSeenRequest] = useState(warmRequest);
+  if (warmRequest !== seenRequest) {
+    setSeenRequest(warmRequest);
+    if (warmRequest && !recent.includes(warmRequest.id)) {
+      setWarm([warmRequest.id, ...warm.filter((sid) => sid !== warmRequest.id)].slice(0, MAX_KEPT_SESSIONS));
+    }
+  }
+  const ids = [...recent, ...warm.filter((sid) => !recent.includes(sid))].slice(0, MAX_KEPT_SESSIONS);
+  return (
+    <>
+      {ids.map((sid) => (
+        <Activity key={sid} mode={sid === activeId ? "visible" : "hidden"}>
+          <KeptSession sessionId={sid} active={sid === activeId} />
+        </Activity>
+      ))}
+    </>
   );
 }
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },
+  none: { display: "none" },
   segmentedWrap: { paddingBottom: space.space8 },
 });

@@ -57,6 +57,39 @@ impl Session {
         self.route_external_mcp(inner)
     }
 
+    /// [`Self::resolve_deferred_call`], with the placeholder values a model that must fill in every
+    /// property sends for the optional ones it is not using (`commands: []`, `path: ""`,
+    /// `timeout_secs: 0`) removed from the arguments, so the permission rules, hooks, loop guards
+    /// and the tool all see the call the model meant. The transcript keeps what the model sent: it
+    /// is replayed as the provider produced it, and a request that differs from the response's own
+    /// items cannot reuse the previous one.
+    pub(crate) fn resolve_model_call(&self, call: &forge_types::ToolCall) -> forge_types::ToolCall {
+        let mut resolved =
+            crate::scouts::rewrite(&self.config.harness, self.resolve_deferred_call(call));
+        resolved.args = self.normalized_call_args(&resolved.name, &resolved.args);
+        resolved
+    }
+
+    /// `args` against the schema of the tool `name` (a registry tool or a core-owned one).
+    /// External MCP tools keep their arguments as sent: their schemas are the server's, and an
+    /// empty string there can be a real value.
+    fn normalized_call_args(&self, name: &str, args: &serde_json::Value) -> serde_json::Value {
+        if !args.is_object() || self.mcp.as_ref().is_some_and(|m| m.knows_tool(name)) {
+            return args.clone();
+        }
+        if self.tools.get(name).is_some() {
+            return self.tools.normalize_args(name, args);
+        }
+        match self
+            .full_tool_specs()
+            .into_iter()
+            .find(|spec| spec.name == name)
+        {
+            Some(spec) => forge_tools::normalize_args(&spec.schema, args),
+            None => args.clone(),
+        }
+    }
+
     /// `inner` unchanged unless it names an external `server__tool` the registry does not hold;
     /// that becomes an `mcp_call`. Shared with `run_code`, whose scripts call tools by bare name.
     pub(crate) fn route_external_mcp(&self, inner: forge_types::ToolCall) -> forge_types::ToolCall {
@@ -168,14 +201,18 @@ impl Session {
         if name == "shell" {
             // Only when the broker would allow it outright: the batch path never prompts, so a
             // shell line that would ask must go through the serial path's confirmation instead.
+            // The workspace matters to Ask's read-only auto-allow, which resolves the call's paths
+            // against it exactly as the serial path does.
+            let workspace = self.workspace_binding.read().ok().map(|g| g.clone());
             return self.tools.get(name).is_some()
                 && permission::is_read_only_shell_call(&call.args)
-                && permission::decide(
+                && permission::decide_in(
                     self.mode,
                     forge_types::SideEffect::Shell,
                     name,
                     &call.args,
                     &self.rules,
+                    workspace.as_deref(),
                 ) == PermissionDecision::Allow;
         }
         if name == subagent::SPAWN_AGENTS_TOOL
@@ -185,6 +222,7 @@ impl Session {
             || name == PRESENT_PLAN_TOOL
             || name == USE_SKILL_TOOL
             || name == REMEMBER_TOOL
+            || name == CONSULT_EXPERT_TOOL
             || name == fleet::MESSAGE_SESSION_TOOL
             || name == fleet::LIST_SESSIONS_TOOL
             || name == crate::dispatch::DISPATCH_SESSIONS_TOOL

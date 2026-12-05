@@ -26,15 +26,26 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{AnywhereCmd, ShareExpiry};
 
+pub(crate) mod account_sync;
+
+/// Set by the relay connector on every request it replays against the local daemon, which would
+/// otherwise see them as the owner. Handlers that return secrets check it and withhold them.
+pub(crate) const RELAY_REQUEST_HEADER: &str = "x-forge-via-relay";
+mod approval_key;
+mod approvals;
 mod connector;
+mod devices;
 mod display;
-use display::{configured_host_name, display_timestamp};
+use display::{configured_host_name, display_timestamp, human_bytes};
 mod handoff;
 mod jobs;
 pub(crate) mod peers;
 pub(crate) mod push;
 mod share;
 mod sync;
+mod sync_conflict;
+mod sync_recover;
+pub(crate) mod tui_menu;
 
 pub(crate) fn spawn_connector(local_base_url: String) -> tokio::task::JoinHandle<()> {
     connector::spawn(local_base_url)
@@ -71,6 +82,7 @@ pub(crate) async fn notify_attention_required() {
     .await;
 }
 
+mod key_blob;
 mod state;
 pub(crate) use state::*;
 
@@ -130,6 +142,9 @@ struct ServiceCapabilities {
 struct ServiceFeatures {
     account_bound_enrollment: bool,
     recovery_kit_v2: bool,
+    /// `POST /v1/devices/{id}/make-owner` exists. Absent (false) on older services.
+    #[serde(default)]
+    owner_transfer: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -300,6 +315,10 @@ struct DeviceRow {
     signing_public_key: Option<String>,
     #[serde(default)]
     exchange_public_key: Option<String>,
+    /// Only the owner device may revoke the owner device. Absent from services that predate the
+    /// rule, which leaves the decision to the service.
+    #[serde(default)]
+    owner: bool,
 }
 
 #[derive(Deserialize)]
@@ -339,8 +358,12 @@ pub(crate) async fn anywhere_cmd(command: AnywhereCmd) -> Result<()> {
     match command {
         AnywhereCmd::Setup { name, recovery } => setup(name, recovery).await,
         AnywhereCmd::Login { recovery } => login(recovery).await,
-        AnywhereCmd::Approvals => list_approvals().await,
-        AnywhereCmd::Approve { challenge } => approve_pairing(&challenge).await,
+        AnywhereCmd::Approvals => approvals::list_approvals().await,
+        AnywhereCmd::Approve {
+            challenge,
+            expect_signing_key,
+        } => approve_pairing(&challenge, expect_signing_key.as_deref()).await,
+        AnywhereCmd::SafetyCode { challenge } => approvals::print_safety_code(&challenge).await,
         AnywhereCmd::Enable { name } => enable(name).await,
         AnywhereCmd::Status => status().await,
         AnywhereCmd::Doctor => doctor().await,
@@ -365,7 +388,12 @@ pub(crate) async fn anywhere_cmd(command: AnywhereCmd) -> Result<()> {
             .await
         }
         AnywhereCmd::Jobs => jobs::resume_pending().await,
-        AnywhereCmd::Devices { revoke } => devices(revoke.as_deref()).await,
+        AnywhereCmd::Devices {
+            revoke,
+            make_owner,
+            yes,
+        } => devices::devices(revoke.as_deref(), make_owner.as_deref(), yes).await,
+        AnywhereCmd::Sync { cmd } => account_sync::cli::sync_cmd(cmd).await,
         AnywhereCmd::Disable => disable().await,
         AnywhereCmd::Logout => logout().await,
     }
@@ -413,7 +441,7 @@ async fn setup(name: Option<String>, recovery: bool) -> Result<()> {
 
 async fn login(recovery: bool) -> Result<()> {
     let store = StateStore::platform()?;
-    let mut state = store.load()?;
+    let mut state = store.load_lenient()?;
     if state.is_logged_in() {
         println!(
             "Already logged in{}.",
@@ -771,42 +799,11 @@ fn open_approved_device_wrap(
 /// The wizard tells the user their request "appears automatically in the Approval inbox" of an
 /// enrolled device. When no enrolled surface shows it, there was previously no way to even confirm
 /// the request had reached the service — the pairing just expired with nothing to look at.
-async fn list_approvals() -> Result<()> {
-    let store = StateStore::platform()?;
-    let mut state = store.load()?;
-    let token = ensure_access_token(&store, &mut state).await?;
-    let service_url = forge_config::load()?.anywhere.service_url().to_owned();
-    let list: PairingList = send_json(
-        client()?
-            .get(format!("{service_url}/v1/pairings"))
-            .bearer_auth(token),
-    )
-    .await
-    .context("list pending device approvals")?;
+/// Exit status of `forge anywhere approve` when the person typed DENY. A distinct code lets a
+/// caller such as `forge host add` tell "declined" from "approved" without parsing text.
+pub(crate) const APPROVAL_DENIED_EXIT: i32 = 3;
 
-    if list.pairings.is_empty() {
-        println!("No enrollment requests are waiting for approval.");
-        return Ok(());
-    }
-    let now = now_ms();
-    println!("Enrollment requests waiting for approval:");
-    for pairing in &list.pairings {
-        let remaining = pairing.expires_at_ms.saturating_sub(now) / 1_000;
-        println!(
-            "  {}  expires in {remaining}s",
-            safe_display_text(&pairing.device_name)
-        );
-    }
-    println!();
-    println!("Approve with: forge anywhere approve <CHALLENGE>");
-    println!(
-        "The challenge is shown on the device that is waiting — it is deliberately not listed"
-    );
-    println!("here, so a stolen account token cannot approve a device on its own.");
-    Ok(())
-}
-
-async fn approve_pairing(encoded_challenge: &str) -> Result<()> {
+async fn approve_pairing(encoded_challenge: &str, expect_signing_key: Option<&str>) -> Result<()> {
     let store = StateStore::platform()?;
     let mut state = store.load()?;
     let access_token = ensure_access_token(&store, &mut state).await?;
@@ -829,28 +826,34 @@ async fn approve_pairing(encoded_challenge: &str) -> Result<()> {
         state.account_id.as_deref().context("missing account id")?,
         "account id",
     )?;
-    let safety_code = pairing_safety_code(&challenge, &details.signing_public_key, &account_id)?;
-    let account = state.github_login.as_deref().unwrap_or("signed-in account");
-    let remaining = challenge.expires_at_ms.saturating_sub(now_ms()) / 1_000;
-    print!(
-        "{}",
-        format_approval_prompt(&details.device_name, account, remaining, &safety_code)
-    );
-    std::io::stdout().flush().context("show approval prompt")?;
-    let mut answer = String::new();
-    std::io::stdin()
-        .read_line(&mut answer)
-        .context("read approval decision")?;
-    match answer.trim() {
-        "APPROVE" => {}
-        "DENY" => {
-            println!(
-                "Denied. No account access was granted; the request will expire automatically."
-            );
-            return Ok(());
-        }
-        _ => {
-            bail!("approval not confirmed; type exactly APPROVE or DENY and run the command again")
+    if let Some(expected) = expect_signing_key {
+        approval_key::ensure_expected_signing_key(&details.signing_public_key, expected)?;
+    } else {
+        let safety_code =
+            pairing_safety_code(&challenge, &details.signing_public_key, &account_id)?;
+        let account = state.github_login.as_deref().unwrap_or("signed-in account");
+        let remaining = challenge.expires_at_ms.saturating_sub(now_ms()) / 1_000;
+        print!(
+            "{}",
+            format_approval_prompt(&details.device_name, account, remaining, &safety_code)
+        );
+        std::io::stdout().flush().context("show approval prompt")?;
+        let mut answer = String::new();
+        std::io::stdin()
+            .read_line(&mut answer)
+            .context("read approval decision")?;
+        match answer.trim() {
+            "APPROVE" => {}
+            "DENY" => {
+                println!(
+                    "Denied. No account access was granted; the request will expire automatically."
+                );
+                std::io::stdout().flush().ok();
+                std::process::exit(APPROVAL_DENIED_EXIT);
+            }
+            _ => bail!(
+                "approval not confirmed; type exactly APPROVE or DENY and run the command again"
+            ),
         }
     }
 
@@ -1384,10 +1387,14 @@ async fn status() -> Result<()> {
             ""
         }
     );
+    if let Some(line) = sync_recover::outbox_line(&forge_store) {
+        println!("{line}");
+    }
     println!(
         "Connector link: {}",
         link_status_text(current_link_health()?)
     );
+    println!("{}", account_sync::cli::summary_line());
     if !state.is_logged_in() {
         return Ok(());
     }
@@ -1421,13 +1428,14 @@ pub(crate) fn tui_status_summary() -> Result<String> {
         _ => "not enrolled".to_string(),
     };
     Ok(format!(
-        "Forge Anywhere: {account} · connector {} · sync {}",
+        "Forge Anywhere: {account} · connector {} · sync {} · {}",
         if config.anywhere.enabled {
             "active"
         } else {
             "inactive"
         },
         if config.anywhere.sync { "on" } else { "off" },
+        account_sync::cli::summary_line().to_lowercase(),
     ))
 }
 
@@ -1477,6 +1485,22 @@ async fn doctor() -> Result<()> {
     // clue why — "connector: not configured" alone reads as "never set up", not "misspelled".
     for warning in forge_config::anywhere_config_warnings() {
         println!("  config: {warning}");
+    }
+    if config.anywhere.sync {
+        match crate::open_store()
+            .ok()
+            .and_then(|s| sync_recover::outbox_line(&s))
+        {
+            Some(line) => println!("  sync outbox: {line}"),
+            None => println!("  sync outbox: empty"),
+        }
+        if let Some(failure) = forge_config::account_sync::read_outbox_failure() {
+            println!(
+                "  sync outbox error: {} (since {})",
+                failure.code.as_deref().unwrap_or(&failure.message),
+                display_timestamp(&failure.since_ms.to_string())
+            );
+        }
     }
     let command_error = current_command_error()?;
     println!(
@@ -1606,230 +1630,6 @@ async fn handoff(session: &str, to: &str) -> Result<()> {
     handoff::create(session, to).await
 }
 
-async fn devices(revoke: Option<&str>) -> Result<()> {
-    let store = StateStore::platform()?;
-    let mut state = store.load()?;
-    let token = ensure_access_token(&store, &mut state).await?;
-    let service_url = forge_config::load()?.anywhere.service_url().to_owned();
-    refresh_account_epoch(&store, &mut state, &service_url, &token).await?;
-    if let Some(device_id) = revoke {
-        revoke_device(&store, &mut state, &service_url, &token, device_id).await?;
-        return Ok(());
-    }
-
-    let rows: DeviceList = send_json(
-        client()?
-            .get(format!("{service_url}/v1/devices"))
-            .bearer_auth(token),
-    )
-    .await
-    .context("list Anywhere devices")?;
-    for device in rows.devices {
-        println!(
-            "{}  {}  enrolled {}{}",
-            device.id,
-            device.name,
-            display_timestamp(&device.created_at),
-            device
-                .last_seen_at
-                .map(|seen| format!("  last seen {}", display_timestamp(&seen)))
-                .unwrap_or_default()
-        );
-    }
-    Ok(())
-}
-
-async fn revoke_device(
-    store: &StateStore,
-    state: &mut LocalState,
-    service_url: &str,
-    access_token: &str,
-    target_device_id: &str,
-) -> Result<()> {
-    let rows: DeviceList = send_json(
-        client()?
-            .get(format!("{service_url}/v1/devices"))
-            .bearer_auth(access_token),
-    )
-    .await
-    .context("load active devices before revocation")?;
-    if !rows
-        .devices
-        .iter()
-        .any(|device| device.id == target_device_id)
-    {
-        bail!("device {target_device_id} is not an active enrolled device");
-    }
-    let account_id = decode_hex_array::<16>(
-        state
-            .account_id
-            .as_deref()
-            .context("Anywhere account id is missing")?,
-        "account id",
-    )?;
-    let sender_device_id = decode_hex_array::<16>(
-        state
-            .device_id
-            .as_deref()
-            .context("Anywhere device id is missing")?,
-        "device id",
-    )?;
-    let signing_private = decode_base64_array::<32>(
-        state
-            .signing_private_key
-            .as_deref()
-            .context("Anywhere signing key is missing")?,
-        "signing private key",
-    )?;
-    let signing_key = SigningKey::from_bytes(&signing_private);
-    let exchange_private = decode_base64_array::<32>(
-        state
-            .exchange_private_key
-            .as_deref()
-            .context("Anywhere exchange key is missing")?,
-        "exchange private key",
-    )?;
-    let current_data_key = decode_base64_array::<32>(
-        state
-            .account_data_key
-            .as_deref()
-            .context("Anywhere account data key is missing")?,
-        "account data key",
-    )?;
-    let current_epoch = state.key_epoch.context("Anywhere key epoch is missing")?;
-    let new_epoch = current_epoch
-        .checked_add(1)
-        .context("Anywhere key epoch is exhausted")?;
-
-    let current_recovery: RecoveryWrapResponse = send_json(
-        client()?
-            .get(format!(
-                "{service_url}/v1/key-epochs/{current_epoch}/wraps/recovery"
-            ))
-            .bearer_auth(access_token),
-    )
-    .await
-    .context("load the current encrypted recovery wrap")?;
-    if current_recovery.epoch != current_epoch {
-        bail!("service returned the wrong recovery key epoch");
-    }
-    if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-        bail!("revoking a device needs the Recovery Kit typed at a terminal; run this in an interactive shell");
-    }
-    let recovery_words = rpassword::prompt_password(
-        "Recovery Kit (12 or 24 words, or the path to a .forge-recovery file): ",
-    )?;
-    let recovery_words = recovery_words.trim();
-    let old_envelope = Envelope::decode(
-        &URL_SAFE_NO_PAD
-            .decode(&current_recovery.recovery_wrap_envelope)
-            .context("decode current recovery wrap")?,
-    )?;
-    let old_recovery_key =
-        recovery_wrap_key_from_input(recovery_words, service_url, &account_id, current_epoch)?;
-    let old_signing_key = ed25519_dalek::VerifyingKey::from_bytes(&decode_base64_array(
-        &current_recovery.signing_public_key,
-        "recovery-wrap signing key",
-    )?)?;
-    let recovered = old_envelope.open(old_recovery_key.as_bytes(), &old_signing_key)?;
-    if recovered.as_slice() != current_data_key {
-        bail!("recovery phrase does not match the current account key; no device was revoked");
-    }
-
-    let new_data_key = rand::random::<[u8; 32]>();
-    let wrap_count = rows.devices.len().saturating_sub(1).saturating_add(1);
-    let (reserved_state, mut next_sequence) = store.reserve_sequences(wrap_count)?;
-    *state = reserved_state;
-    let mut device_wraps = Vec::with_capacity(rows.devices.len().saturating_sub(1));
-    for device in &rows.devices {
-        if device.id == target_device_id {
-            continue;
-        }
-        let recipient_id = decode_hex_array::<16>(&device.id, "recipient device id")?;
-        let recipient_exchange_key = decode_base64_array::<32>(
-            device
-                .exchange_public_key
-                .as_deref()
-                .context("service omitted a device exchange key")?,
-            "device exchange public key",
-        )?;
-        let wrap_key = derive_device_wrap_key(
-            &exchange_private,
-            &recipient_exchange_key,
-            &account_id,
-            new_epoch,
-        )?;
-        let envelope = key_wrap_envelope(
-            new_data_key,
-            *wrap_key.as_bytes(),
-            account_id,
-            sender_device_id,
-            RecipientKind::Device,
-            recipient_id,
-            new_epoch,
-            next_sequence,
-            &signing_key,
-        )?;
-        next_sequence = next_sequence
-            .checked_add(1)
-            .context("Anywhere sequence is exhausted")?;
-        device_wraps.push(RotationDeviceWrap {
-            device_id: device.id.clone(),
-            envelope: URL_SAFE_NO_PAD.encode(envelope),
-        });
-    }
-    let recovery_wrap_key =
-        recovery_wrap_key_from_input(recovery_words, service_url, &account_id, new_epoch)?;
-    let recovery_wrap = key_wrap_envelope(
-        new_data_key,
-        *recovery_wrap_key.as_bytes(),
-        account_id,
-        sender_device_id,
-        RecipientKind::Account,
-        account_id,
-        new_epoch,
-        next_sequence,
-        &signing_key,
-    )?;
-    next_sequence = next_sequence
-        .checked_add(1)
-        .context("Anywhere sequence is exhausted")?;
-
-    debug_assert_eq!(next_sequence, state.next_sequence);
-    let response: RevokeDeviceResponse = send_json(
-        client()?
-            .post(format!(
-                "{service_url}/v1/devices/{target_device_id}/revoke"
-            ))
-            .bearer_auth(access_token)
-            .header("Idempotency-Key", idempotency_key())
-            .json(&RevokeDeviceRequest {
-                epoch: new_epoch,
-                recovery_wrap_envelope: URL_SAFE_NO_PAD.encode(recovery_wrap),
-                device_wraps,
-            }),
-    )
-    .await
-    .context("atomically revoke device and rotate the account key")?;
-    if response.epoch != new_epoch {
-        bail!("service acknowledged the wrong replacement key epoch");
-    }
-    let target_is_local = state.device_id.as_deref() == Some(target_device_id);
-    let encoded_data_key = URL_SAFE_NO_PAD.encode(new_data_key);
-    *state = store.update(|latest| {
-        if target_is_local {
-            latest.clear_tokens();
-        } else if latest.key_epoch.unwrap_or(0) < new_epoch {
-            latest.account_data_key = Some(encoded_data_key.clone());
-            latest.key_epoch = Some(new_epoch);
-            latest.data_key_epochs.insert(new_epoch, encoded_data_key);
-        }
-        Ok(())
-    })?;
-    println!("Revoked device {target_device_id} and rotated encrypted data to epoch {new_epoch}.");
-    Ok(())
-}
-
 async fn disable() -> Result<()> {
     let store = StateStore::platform()?;
     let mut state = store.load()?;
@@ -1866,7 +1666,7 @@ async fn disable() -> Result<()> {
 
 async fn logout() -> Result<()> {
     let store = StateStore::platform()?;
-    let state = store.load()?;
+    let state = store.load_lenient()?;
     let refresh_token = state.refresh_token.clone();
     let service_url = forge_config::load()
         .ok()
@@ -1890,7 +1690,7 @@ async fn logout() -> Result<()> {
         };
     // Local revocation is the security boundary. It is one owner-only atomic state replacement
     // and must not depend on service reachability; encrypted history and device keys stay intact.
-    let _ = store.update(|latest| {
+    let _ = store.update_lenient(|latest| {
         latest.clear_tokens();
         Ok(())
     })?;
@@ -2169,23 +1969,13 @@ async fn require_empty_success(response: reqwest::Response) -> Result<()> {
 }
 
 fn service_error(status: StatusCode, body: &[u8]) -> String {
-    #[derive(Deserialize)]
-    struct ErrorBody {
-        code: Option<String>,
-        message: Option<String>,
-    }
-    let error = serde_json::from_slice::<ErrorBody>(body).ok();
-    let searchable = error
-        .as_ref()
-        .map(|error| {
-            format!(
-                "{} {}",
-                error.code.as_deref().unwrap_or_default(),
-                error.message.as_deref().unwrap_or_default()
-            )
-            .to_ascii_lowercase()
-        })
-        .unwrap_or_default();
+    let (code, message) = sync_recover::error_fields(body);
+    let searchable = format!(
+        "{} {}",
+        code.as_deref().unwrap_or_default(),
+        message.as_deref().unwrap_or_default()
+    )
+    .to_ascii_lowercase();
     if searchable.contains("entitlement_read_only") || searchable.contains("read-only") {
         "this account is read-only (subscription or trial ended) — existing data stays readable, but writes need an active plan; enrollment is not the problem".into()
     } else if searchable.contains("expired") || status == StatusCode::GONE {
@@ -2206,8 +1996,12 @@ fn service_error(status: StatusCode, body: &[u8]) -> String {
     } else if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
         "device enrollment is not authorized — run `forge anywhere setup`".into()
     } else {
+        let code = sync_recover::error_code(body)
+            .filter(|_| status == StatusCode::CONFLICT)
+            .map(|code| format!(", {code}"))
+            .unwrap_or_default();
         format!(
-            "Forge Anywhere could not complete the request (HTTP {}) — run `forge anywhere doctor`",
+            "Forge Anywhere could not complete the request (HTTP {}{code}) — run `forge anywhere doctor`",
             status.as_u16()
         )
     }
@@ -2324,16 +2118,6 @@ fn whole_second_ms(ms: u64) -> u64 {
 
 fn idempotency_key() -> String {
     hex::encode(rand::random::<[u8; 16]>())
-}
-
-fn human_bytes(bytes: u64) -> String {
-    const GIB: u64 = 1024 * 1024 * 1024;
-    const MIB: u64 = 1024 * 1024;
-    if bytes >= GIB {
-        format!("{:.2} GiB", bytes as f64 / GIB as f64)
-    } else {
-        format!("{:.1} MiB", bytes as f64 / MIB as f64)
-    }
 }
 
 #[cfg(test)]
@@ -2666,6 +2450,23 @@ mod tests {
         assert!(!error.contains("invalid_request"));
         assert!(!error.contains("safe message"));
         assert!(!error.contains("do-not-log"));
+    }
+
+    #[test]
+    fn nested_service_error_bodies_are_understood() {
+        let read_only = br#"{"version":1,"error":{"code":"entitlement_read_only","message":"x"}}"#;
+        assert!(service_error(StatusCode::FORBIDDEN, read_only)
+            .starts_with("this account is read-only"));
+    }
+
+    #[test]
+    fn a_conflict_names_the_service_code_but_never_free_text() {
+        let known = br#"{"version":1,"error":{"code":"replay_detected","message":"m"}}"#;
+        assert!(service_error(StatusCode::CONFLICT, known).contains("HTTP 409, replay_detected"));
+        let hostile = br#"{"error":{"code":"x[31m evil","message":"m"}}"#;
+        let text = service_error(StatusCode::CONFLICT, hostile);
+        assert!(text.contains("HTTP 409)"), "{text}");
+        assert!(!text.contains("evil"));
     }
 
     #[test]

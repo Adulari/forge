@@ -60,6 +60,12 @@
     "category": "behavior"
   },
   {
+    "file": "mobile/src/app/desktop.tsx",
+    "platform": "desktop",
+    "reason": "Tauri-only settings page (launch at login, background notifications, usage refresh); other targets see a note that the page belongs to the desktop app",
+    "category": "behavior"
+  },
+  {
     "file": "mobile/src/app/diagnostics.tsx",
     "platform": "desktop",
     "reason": "declared platform behavior boundary; shared product rules must remain aligned",
@@ -102,8 +108,32 @@
     "category": "behavior"
   },
   {
+    "file": "mobile/src/components/CrashScreen.tsx",
+    "platform": "desktop",
+    "reason": "web and the desktop app can reload or relaunch from the crash screen and offer update actions on desktop; phones only get Try again and Copy diagnostics",
+    "category": "behavior"
+  },
+  {
+    "file": "mobile/src/components/DesktopOtaHost.tsx",
+    "platform": "desktop",
+    "reason": "Tauri-only: reports the app shell rendered to the native OTA module and offers 'Reload to update'; renders nothing on phones and the plain web build",
+    "category": "behavior"
+  },
+  {
     "file": "mobile/src/components/DesktopWindowChrome.tsx",
     "platform": "desktop",
+    "reason": "declared platform behavior boundary; shared product rules must remain aligned",
+    "category": "behavior"
+  },
+  {
+    "file": "mobile/src/components/ErrorBoundary.tsx",
+    "platform": "web/native",
+    "reason": "window error and unhandled-rejection capture, and the desktop shell's renderer-loop marker, exist only where a window does; render errors are handled on every platform",
+    "category": "behavior"
+  },
+  {
+    "file": "mobile/src/components/HostPressureBanner.tsx",
+    "platform": "web/native",
     "reason": "declared platform behavior boundary; shared product rules must remain aligned",
     "category": "behavior"
   },
@@ -114,15 +144,33 @@
     "category": "behavior"
   },
   {
+    "file": "mobile/src/components/StartupWatchdog.tsx",
+    "platform": "desktop",
+    "reason": "Restart and Reload need a window and update actions need the Tauri updater; native phones only get Keep waiting",
+    "category": "behavior"
+  },
+  {
+    "file": "mobile/src/components/UpdateBannerHost.tsx",
+    "platform": "desktop",
+    "reason": "desktop installs or restarts into app and CLI updates in place; web and phones only get a read-only notice that the host CLI is outdated, because nothing can be installed from there",
+    "category": "behavior"
+  },
+  {
     "file": "mobile/src/components/UpdateNotice.tsx",
     "platform": "desktop",
-    "reason": "runtime-gated update-seen capture seeding for unattended desktop performance launches; normal update UX remains shared",
-    "category": "capability"
+    "reason": "desktop shows the changelog section matching its installed version (shared with the daemon) and links to the published release notes; mobile builds have their own version line and show the newest daemon release; plus runtime-gated update-seen seeding for unattended desktop performance launches",
+    "category": "behavior"
   },
   {
     "file": "mobile/src/components/cards/PermissionCard.tsx",
     "platform": "web/native",
     "reason": "declared platform behavior boundary; shared product rules must remain aligned",
+    "category": "behavior"
+  },
+  {
+    "file": "mobile/src/components/cards/QuestionCard.tsx",
+    "platform": "web",
+    "reason": "1-9 keys pick an answer row on web and desktop; phones have no hardware keyboard to shortcut from",
     "category": "behavior"
   },
   {
@@ -138,9 +186,21 @@
     "category": "behavior"
   },
   {
+    "file": "mobile/src/components/chat/MathView.web.tsx",
+    "platform": "web",
+    "reason": "typeset TeX (KaTeX, lazy chunk) is web and desktop only; MathView.tsx shows the source on phones",
+    "category": "capability"
+  },
+  {
     "file": "mobile/src/components/chat/MessageRow.tsx",
     "platform": "web/native",
     "reason": "shared surface contains platform-specific handling",
+    "category": "capability"
+  },
+  {
+    "file": "mobile/src/components/chat/PathChip.tsx",
+    "platform": "web",
+    "reason": "web chips are keyboard focusable and open on Enter or Space; native chips open on tap",
     "category": "capability"
   },
   {
@@ -168,6 +228,12 @@
     "category": "capability"
   },
   {
+    "file": "mobile/src/components/ds/ImageViewer.tsx",
+    "platform": "web/native",
+    "reason": "keyboard shortcuts, ctrl-wheel zoom and double-click zoom exist only on web and desktop; phones use the buttons and the pinch gesture",
+    "category": "capability"
+  },
+  {
     "file": "mobile/src/components/ds/Input.tsx",
     "platform": "web/native",
     "reason": "declared platform behavior boundary; shared product rules must remain aligned",
@@ -188,13 +254,25 @@
   {
     "file": "mobile/src/components/ds/Sheet.tsx",
     "platform": "web/native",
-    "reason": "shared surface contains platform-specific handling",
-    "category": "capability"
+    "reason": "shared surface contains platform-specific handling; on desktop the sheet stays below the custom title bar and leaves a drag strip over it",
+    "category": "behavior"
   },
   {
     "file": "mobile/src/components/ds/ToastHost.tsx",
     "platform": "desktop",
     "reason": "declared platform behavior boundary; shared product rules must remain aligned",
+    "category": "behavior"
+  },
+  {
+    "file": "mobile/src/components/find/FindBar.tsx",
+    "platform": "web",
+    "reason": "Enter steps to the next hit through onKeyPress on web (it carries Shift for the previous one) and through onSubmitEditing on native, which has no key events",
+    "category": "behavior"
+  },
+  {
+    "file": "mobile/src/components/fleet/FleetWatcher.tsx",
+    "platform": "web/tauri/native",
+    "reason": "window focus (web/Tauri) vs AppState (native) decides whether an alert is a toast or an OS notification; the fleet diff, routing rules and toast copy are shared",
     "category": "behavior"
   },
   {
@@ -208,6 +286,12 @@
     "platform": "desktop",
     "reason": "declared platform behavior boundary; shared product rules must remain aligned",
     "category": "behavior"
+  },
+  {
+    "file": "mobile/src/components/ide/FileEditor.web.tsx",
+    "platform": "web",
+    "reason": "DOM textarea editor for IDE mode, which only runs on desktop and wide web; FileEditor.tsx shows an explanation on phones",
+    "category": "capability"
   },
   {
     "file": "mobile/src/components/mcp/AddMcpServerSheet.tsx",
@@ -228,6 +312,12 @@
     "category": "capability"
   },
   {
+    "file": "mobile/src/components/onboarding/brief.ts",
+    "platform": "desktop",
+    "reason": "Tauri-only: the desktop shell asks its local daemon whether setup should open and whether Claude Code needs reconnecting; phones and the web build never ask",
+    "category": "behavior"
+  },
+  {
     "file": "mobile/src/components/overlay/CommandPalette.tsx",
     "platform": "web/native",
     "reason": "declared platform behavior boundary; shared product rules must remain aligned",
@@ -238,6 +328,12 @@
     "platform": "web/native",
     "reason": "shared surface contains platform-specific handling",
     "category": "capability"
+  },
+  {
+    "file": "mobile/src/components/overlay/PaletteRows.tsx",
+    "platform": "web",
+    "reason": "Palette options carry listbox/option ARIA attributes and hover selection on web only; native renders plain buttons.",
+    "category": "behavior"
   },
   {
     "file": "mobile/src/components/pairing/QRScan.native.tsx",
@@ -258,16 +354,16 @@
     "category": "behavior"
   },
   {
+    "file": "mobile/src/components/recovery/HostRecoveryGate.tsx",
+    "platform": "desktop/web",
+    "reason": "opening the daemon's data folder only makes sense in the desktop shell, and the screen sits below its window chrome",
+    "category": "behavior"
+  },
+  {
     "file": "mobile/src/components/review/DiffCard.tsx",
     "platform": "web/native",
     "reason": "Android's TextView ignores ellipsize on selectable text, so the diff path is selectable everywhere except Android",
     "category": "behavior"
-  },
-  {
-    "file": "mobile/src/components/session/EffortPicker.tsx",
-    "platform": "web/native",
-    "reason": "shared surface contains platform-specific handling",
-    "category": "capability"
   },
   {
     "file": "mobile/src/components/session/ReplayView.tsx",
@@ -276,22 +372,52 @@
     "category": "capability"
   },
   {
+    "file": "mobile/src/components/session/SegmentKeepAlive.tsx",
+    "platform": "web",
+    "reason": "desktop/web keep visited session segments mounted behind <Activity>; phones keep one mounted route so the OS can reclaim hidden screens",
+    "category": "capability"
+  },
+  {
+    "file": "mobile/src/components/settings/NotificationPrefsSection.tsx",
+    "platform": "android/ios/web/tauri",
+    "reason": "Android replaces the Sound switch with a link to its system channel settings, because the OS owns channel sound; every other switch is shared",
+    "category": "behavior"
+  },
+  {
     "file": "mobile/src/components/shell/QuickComposer.tsx",
     "platform": "web/native",
     "reason": "shared surface contains platform-specific handling",
     "category": "capability"
   },
   {
-    "file": "mobile/src/components/shell/SplitPanes.tsx",
+    "file": "mobile/src/components/shell/ResizeHandle.tsx",
     "platform": "web/native",
-    "reason": "shared surface contains platform-specific handling",
-    "category": "capability"
+    "reason": "web-only cursor, hover/focus highlight and arrow-key nudging on the desktop drag seams; touch platforms never render this chrome",
+    "category": "behavior"
+  },
+  {
+    "file": "mobile/src/components/shell/SidebarSessionRow.tsx",
+    "platform": "web/native",
+    "reason": "the sidebar's right-click session menu is web/desktop-only (contextmenu has no touch equivalent); the rail itself only renders on the expanded desktop shell",
+    "category": "behavior"
   },
   {
     "file": "mobile/src/components/shell/TerminalDock.tsx",
     "platform": "web/native",
     "reason": "Android delivers the soft keyboard's Enter as a submit, not a key press, so the newline is sent there",
     "category": "capability"
+  },
+  {
+    "file": "mobile/src/components/shell/useTerminalLinkOpener.ts",
+    "platform": "desktop/web/native",
+    "reason": "A terminal URL opens in the desktop app's embedded Preview dock, which only the Tauri shell has; web and phones open the system browser",
+    "category": "capability"
+  },
+  {
+    "file": "mobile/src/components/shell/UsageRing.tsx",
+    "platform": "web",
+    "reason": "the hover tooltip is a web title attribute; touch has no hover, the same text is the spoken label everywhere",
+    "category": "behavior"
   },
   {
     "file": "mobile/src/lib/AnywhereProvider.tsx",
@@ -372,9 +498,39 @@
     "category": "capability"
   },
   {
+    "file": "mobile/src/lib/desktopLaunch.ts",
+    "platform": "desktop",
+    "reason": "Tauri-only bridge to the shell's launch-at-login settings; resolves null elsewhere",
+    "category": "capability"
+  },
+  {
     "file": "mobile/src/lib/desktopMenu.ts",
     "platform": "desktop",
     "reason": "declared platform behavior boundary; shared product rules must remain aligned",
+    "category": "behavior"
+  },
+  {
+    "file": "mobile/src/lib/desktopOnboarding.test.ts",
+    "platform": "desktop",
+    "reason": "Tauri desktop capability boundary (tests for the install bridge)",
+    "category": "capability"
+  },
+  {
+    "file": "mobile/src/lib/desktopOnboarding.ts",
+    "platform": "desktop",
+    "reason": "Tauri desktop capability boundary: installing the forge CLI and the background service has no equivalent on phones or the web",
+    "category": "capability"
+  },
+  {
+    "file": "mobile/src/lib/desktopOta.test.ts",
+    "platform": "desktop",
+    "reason": "Tauri desktop capability boundary",
+    "category": "capability"
+  },
+  {
+    "file": "mobile/src/lib/desktopOta.ts",
+    "platform": "desktop",
+    "reason": "Tauri-only client of the native desktop OTA commands; every entry point is a no-op outside the desktop shell",
     "category": "behavior"
   },
   {
@@ -390,6 +546,12 @@
     "category": "capability"
   },
   {
+    "file": "mobile/src/lib/escapeSkip.ts",
+    "platform": "web",
+    "reason": "The overlay Escape stack skips elements marked with a data attribute, which only exists on web.",
+    "category": "capability"
+  },
+  {
     "file": "mobile/src/lib/folderPicker.ts",
     "platform": "desktop",
     "reason": "Tauri desktop capability boundary",
@@ -402,9 +564,21 @@
     "category": "capability"
   },
   {
+    "file": "mobile/src/lib/imageActions.web.ts",
+    "platform": "web",
+    "reason": "image copy and save use the browser clipboard and a download link; imageActions.ts uses the share sheet and the native clipboard",
+    "category": "capability"
+  },
+  {
     "file": "mobile/src/lib/incomingShare.tsx",
     "platform": "web/native",
     "reason": "shared surface contains platform-specific handling",
+    "category": "capability"
+  },
+  {
+    "file": "mobile/src/lib/nav.ts",
+    "platform": "web",
+    "reason": "a wide desktop window replaces the open session instead of stacking it (no Back button there); phones and narrow windows still push",
     "category": "capability"
   },
   {
@@ -424,6 +598,12 @@
     "platform": "desktop",
     "reason": "declared platform behavior boundary; shared product rules must remain aligned",
     "category": "behavior"
+  },
+  {
+    "file": "mobile/src/lib/onboarding/open.ts",
+    "platform": "desktop",
+    "reason": "Tauri opener plugin on desktop, Linking elsewhere; same links on every platform",
+    "category": "capability"
   },
   {
     "file": "mobile/src/lib/performance.test.ts",
@@ -462,9 +642,27 @@
     "category": "capability"
   },
   {
+    "file": "mobile/src/lib/reporting.test.ts",
+    "platform": "desktop",
+    "reason": "declared platform behavior boundary; shared product rules must remain aligned",
+    "category": "capability"
+  },
+  {
+    "file": "mobile/src/lib/reporting.ts",
+    "platform": "desktop",
+    "reason": "declared platform behavior boundary; shared product rules must remain aligned",
+    "category": "behavior"
+  },
+  {
     "file": "mobile/src/lib/secureStore.web.ts",
     "platform": "web",
     "reason": "platform-specific implementation required by Expo resolution",
+    "category": "capability"
+  },
+  {
+    "file": "mobile/src/lib/sessionPrewarm.ts",
+    "platform": "web",
+    "reason": "wide desktop windows keep the last three sessions mounted hidden and activate a rail click locally; phones and narrow windows stack sessions as screens and keep Back",
     "category": "capability"
   },
   {
@@ -477,7 +675,19 @@
     "file": "mobile/src/lib/shortcuts/bindings.ts",
     "platform": "desktop",
     "reason": "Tauri desktop capability boundary",
+    "category": "behavior"
+  },
+  {
+    "file": "mobile/src/lib/shortcuts/nativeMenuSync.test.ts",
+    "platform": "desktop",
+    "reason": "Tauri desktop capability boundary",
     "category": "capability"
+  },
+  {
+    "file": "mobile/src/lib/shortcuts/globalChord.ts",
+    "platform": "desktop",
+    "reason": "Tauri-only: registers the Quick Composer chord system-wide through the shell; a no-op elsewhere",
+    "category": "behavior"
   },
   {
     "file": "mobile/src/lib/shortcuts/useHotkeys.web.ts",
@@ -516,9 +726,33 @@
     "category": "behavior"
   },
   {
+    "file": "mobile/src/lib/usageShareCard.web.ts",
+    "platform": "web",
+    "reason": "web draws the share card on a canvas and downloads a PNG; native shares the text summary",
+    "category": "capability"
+  },
+  {
+    "file": "mobile/src/lib/useFinePointer.ts",
+    "platform": "web",
+    "reason": "hover affordances (the prompt rail) need a precise pointer; read from matchMedia on web and always absent on a phone",
+    "category": "behavior"
+  },
+  {
+    "file": "mobile/src/lib/useOverlayEscape.ts",
+    "platform": "web",
+    "reason": "Escape-key overlay stack registration is web and desktop only; native overlays close through hardware back or gestures.",
+    "category": "capability"
+  },
+  {
     "file": "mobile/src/lib/voice/chordHold.ts",
     "platform": "web/native",
     "reason": "shared surface contains platform-specific handling",
+    "category": "capability"
+  },
+  {
+    "file": "mobile/src/lib/voice/micAccess.ts",
+    "platform": "web/native",
+    "reason": "native reopens the OS settings on a denied microphone; a browser cannot, so web shows where to allow it instead",
     "category": "capability"
   },
   {
@@ -556,5 +790,89 @@
     "platform": "web/native",
     "reason": "declared platform behavior boundary; shared product rules must remain aligned",
     "category": "behavior"
+  },
+  {
+    "file": "mobile/src/theme/useBreakpoint.ts",
+    "platform": "desktop",
+    "reason": "the desktop app keeps the expanded workbench layout at medium window widths; web and phones keep the 1024 threshold",
+    "category": "capability"
+  },
+  {
+    "file": "mobile/src/components/fleet/OfflineHosts.tsx",
+    "platform": "desktop",
+    "reason": "Certificate-changed check runs only in the Tauri shell, which owns pinning.",
+    "category": "capability"
+  },
+  {
+    "file": "mobile/src/components/pairing/ConfirmTargetCard.tsx",
+    "platform": "android",
+    "reason": "Android adds a local-network permission note for LAN hosts.",
+    "category": "behavior"
+  },
+  {
+    "file": "mobile/src/components/pairing/InstallHint.web.tsx",
+    "platform": "web",
+    "reason": "PWA install button and iOS Add-to-Home-Screen hint exist only in the browser.",
+    "category": "capability"
+  },
+  {
+    "file": "mobile/src/components/pairing/NearbyHosts.tsx",
+    "platform": "desktop",
+    "reason": "Nearby mDNS hosts come from the Tauri shell; native pinning and Nearby need a later native build.",
+    "category": "behavior"
+  },
+  {
+    "file": "mobile/src/lib/pairingLocation.ts",
+    "platform": "web",
+    "reason": "Reads and strips the pairing token in the browser address bar.",
+    "category": "capability"
+  },
+  {
+    "file": "mobile/src/lib/pinnedLan.test.ts",
+    "platform": "desktop",
+    "reason": "Exercises the Tauri-only pinned-proxy routing.",
+    "category": "capability"
+  },
+  {
+    "file": "mobile/src/lib/pinnedLan.ts",
+    "platform": "desktop",
+    "reason": "Certificate pinning for --lan daemons goes through the Tauri shell; iOS and Android need a native module.",
+    "category": "behavior"
+  },
+  {
+    "file": "mobile/src/lib/qrImage.web.ts",
+    "platform": "web",
+    "reason": "Decoding a QR from a photo uses the browser BarcodeDetector and a file picker.",
+    "category": "capability"
+  },
+  {
+    "file": "mobile/src/lib/useSyncToggleContext.ts",
+    "platform": "desktop",
+    "reason": "The Keys & tokens sync category can only be switched on a computer connected directly; phones and Anywhere connections see it locked.",
+    "category": "capability"
+  },
+  {
+    "file": "mobile/src/components/workspace/FilePreview.tsx",
+    "platform": "web and desktop",
+    "reason": "SVG and PDF previews need a browser image and frame; phones show the source and a note",
+    "category": "behavior"
+  },
+  {
+    "file": "mobile/src/components/ports/PortsDock.tsx",
+    "platform": "desktop",
+    "reason": "Open in preview needs the desktop shell's native browser preview; web and mobile open the port in a new tab or copy its URL.",
+    "category": "behavior"
+  },
+  {
+    "file": "mobile/src/components/shell/useTerminalFind.ts",
+    "platform": "web/native",
+    "reason": "Terminal find reads DOM element geometry on web only; native elements have no getBoundingClientRect.",
+    "category": "capability"
+  },
+  {
+    "file": "mobile/src/components/workspace/WorkspaceDock.tsx",
+    "platform": "web/native",
+    "reason": "Dock scroll sync reads DOM scrollTop on web only; native views skip it.",
+    "category": "capability"
   }
 ]

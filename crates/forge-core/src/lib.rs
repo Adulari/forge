@@ -27,9 +27,18 @@ use forge_types::{
 use forge_types::{Presenter, PresenterEvent};
 
 mod adaptive_effort;
+mod bridge_prewarm;
+mod turn_trace;
+mod window_lookup;
+pub use window_lookup::WindowLookup;
 mod build_command;
+mod test_guard;
+#[cfg(test)]
+mod test_state;
+pub use test_guard::{is_assertion_line, is_skip_marker_line, is_test_path};
 pub mod git_attribution;
 mod memory_scope;
+mod transcript_mark;
 
 /// Create `dir` and keep it out of the user's `git status`: a `*` ignore file inside the directory
 /// ignores everything under it, itself included, so nothing the user owns is edited. Never
@@ -46,16 +55,24 @@ use build_command::is_env_setup_command;
 mod catalog_feed;
 mod local_evidence;
 pub use local_evidence::apply_local_evidence;
+mod advisor;
 pub mod assay;
 pub mod auto_classifier;
 mod auxiliary_candidates;
 mod auxiliary_policy;
+mod bridge_trace;
 mod btw_policy;
+pub mod expert;
+pub mod goal_contract;
 pub mod goal_evaluator;
 mod goal_evidence;
+pub mod goal_mission;
+mod goal_qa;
+pub mod goal_relay;
 mod shell_batch;
 mod silence_guard;
 mod workspace_policy;
+pub use bridge_progress::{BridgeProgress, BridgeVerdict};
 pub use btw_policy::{busy_asker, BtwAsker};
 pub use goal_evaluator::{GoalEvalRequest, GoalVerdict};
 pub use workspace_policy::{accept_edits_write_gate, writes_beyond_workspace};
@@ -66,6 +83,8 @@ pub mod codemode;
 mod commit_policy;
 mod compaction_budget;
 mod compaction_chain;
+mod compaction_checkpoint;
+mod compaction_episodes;
 mod compaction_headroom;
 mod compaction_input;
 mod compaction_policy;
@@ -77,11 +96,16 @@ pub(crate) mod completion;
 mod context_floor;
 pub mod context_pack;
 pub(crate) mod context_pipeline;
+pub mod control;
 pub mod deferred_tools;
 mod detached_subagents;
 pub mod dispatch;
+mod droid_loop;
 pub mod duel;
+pub mod duel_judge;
 mod empty_reply;
+mod error_report;
+mod eval_kernel;
 pub mod evidence_capture;
 mod exact_effort;
 mod failure_verdict;
@@ -90,13 +114,36 @@ pub mod fleet;
 pub(crate) mod git_hygiene;
 mod harness_notes;
 mod harness_profile;
+mod hashline_note;
 pub mod heartbeat;
 pub mod hooks;
+mod hooks_async;
 mod hooks_cc;
+pub mod hooks_events;
+mod hooks_exec;
+mod hooks_http;
 pub mod hooks_llm;
+mod hooks_match;
+mod hooks_model;
+pub mod hooks_session;
+mod hooks_subagent;
+mod hooks_turn;
+mod turn_record;
+pub use turn_record::{
+    describe_end, end_fails_run, end_label, expert_of_detail, is_resumable, shape_label, stop_note,
+    TurnEndView,
+};
+mod hooks_worktree;
 pub mod host_move;
+mod stop_guards;
 pub use hooks_cc::forge_tool_to_cc;
+pub mod bridge_progress;
+mod child_ask;
+pub mod context_report;
+mod crew_guidance;
+pub mod delegation_flag;
 mod file_restore;
+mod instructions;
 pub mod job_wake;
 mod lean_context;
 pub mod llm_router;
@@ -117,27 +164,46 @@ mod nudge_policy;
 mod orchestration;
 pub mod permission;
 mod pinned_context;
+mod post_turn_calls;
 mod prefix_cache_key;
+pub(crate) mod progress_ledger;
+mod progress_report;
+mod progress_supervisor;
 pub mod project_context;
 pub mod push_notify;
 mod quality_gates;
 pub mod readiness;
+pub mod recall;
 mod recent_files;
 pub mod redact;
 mod refinement;
 mod replay;
+mod review_evidence;
 mod review_gate;
 mod routing_policy;
 pub mod run_budget;
+mod run_overrides;
+mod shell_diagnosis;
+pub mod subagent_wait;
 pub use run_budget::RunBudget;
 pub use session_restore::RestoredTurnState;
+mod pin_availability;
 mod session_controls;
 mod session_history;
 mod session_lifecycle;
+pub use session_lifecycle::UNCLEAN_EXIT_NOTICE;
 mod session_restore;
+mod session_rewind;
+pub use session_rewind::{RewindScope, SummarizeOutcome, SUMMARIZED_FROM_HERE};
+pub mod host_limits;
+pub mod outage_wait;
+mod scouts;
+pub mod session_slash_controls;
 mod session_usage_detail;
 mod session_virtual_tools;
 mod session_worktree;
+mod skill_fork;
+pub mod skill_shell;
 pub mod snapshot;
 pub(crate) mod stall_guard;
 pub mod steer;
@@ -152,12 +218,19 @@ pub(crate) mod task_staleness;
 mod text_policy;
 pub mod tokens;
 mod tool_dispatch;
+mod tool_intent;
 mod tool_output;
+mod user_shell;
+pub use user_shell::UserShellRun;
 pub mod wakeup;
 pub(crate) use tool_output::tool_detail;
+pub mod project_ops;
+pub mod project_registry;
+pub mod remote_url;
 mod spend_guard;
 mod turn_context;
 pub mod turn_contract;
+pub mod turn_grant;
 mod turn_guards;
 mod unapplied_edit;
 mod vision_policy;
@@ -165,17 +238,26 @@ pub mod workflow;
 pub mod workflow_meta;
 mod workspace_context;
 pub mod worktree;
+pub mod worktree_base;
 pub mod worktree_ops;
 pub mod worktree_reclaim;
+pub mod worktree_setup;
 pub mod zero_retention;
 
+pub use expert::{
+    consult_expert_spec, expert_config_problem, expert_tool_configured, BridgeExpert,
+    CONSULT_EXPERT_TOOL,
+};
 pub use llm_router::LlmRouter;
 pub use pinned_context::render_task_list;
+pub use recall::{recall_spec, RECALL_TOOL};
 use replay::messages_to_replay_items;
-pub use session_usage_detail::SessionUsageDetail;
+pub use replay::stored_replay_items;
+pub use session_usage_detail::{row_notional_cost, SessionUsageDetail};
 use session_virtual_tools::ASK_USER_TOOL;
 pub use session_virtual_tools::{remember_spec, REMEMBER_TOOL};
 use text_policy::{completed_tasks_recap, memory_scope_at, recap_line, sanitize_suggestion};
+pub use turn_grant::{ForkTurn, TurnGrant};
 pub use workspace_context::WorkspaceContext;
 pub use worktree_ops::WORKTREE_TOOL;
 
@@ -216,7 +298,9 @@ const SHELL_DIAGNOSE_SYSTEM: &str = "A shell command run by a coding agent just 
 Respond with exactly one or two lines:\n\
 Line 1: the most likely cause in one terse sentence (no preamble, no restating the command).\n\
 Line 2 (optional): if a single shell command fixes it, write exactly: FIX: <the command>. \
-Omit line 2 if no single command fixes it.";
+Omit line 2 if no single command fixes it. Never suggest sudo, su or pkexec, and never suggest \
+chmod or chown unless running a script that lacks its execute bit is the whole task; when \
+permissions or ownership are what blocks the work, name that as the cause and omit line 2.";
 
 /// Shell diagnosis is optional context, never part of the user's requested work. Bound both its
 /// silent-stream interval and total wall time so an unhealthy auxiliary provider cannot hold the
@@ -294,7 +378,12 @@ specific inputs. If a test or the task itself looks wrong or infeasible, say so 
 around it.
 - After editing, verify: run focused checks after the relevant change and one final complete \
 build/test/lint pass when available; for a small single-file change the complete pass alone is \
-enough. Reuse still-current successful evidence; do not rerun an unchanged check or print \
+enough. Scale that pass to the project: when the task names the checks to use or says building \
+is slow, run only the checks it names and confirm the rest by reading and searching, even where \
+you edited other packages; otherwise, when a whole-workspace build would take minutes, check only \
+the packages your change touches. Verification \
+confirms the change you made; once it passes, finish instead of widening into new exploratory \
+experiments. Reuse still-current successful evidence; do not rerun an unchanged check or print \
 verbose passing output merely for reassurance. Fix failures before reporting done.
 
 Tools:
@@ -302,6 +391,7 @@ Tools:
 - During long multi-step work, include a one-sentence progress note for the user every several \
 tool calls, in the same response as the next tool calls (never instead of them).
 - When you need several independent reads or searches, request them together in one step.
+- When waiting on a result, poll for the condition (shell poll mode or a background job); never a fixed sleep.
 - edit_file replaces ONE exact, unique occurrence — include enough surrounding context in `old` to \
 match exactly once, and read the file first so whitespace matches. To change one file in several \
 places at once, multi_edit applies a list of edits atomically. For a large or multi-file change, \
@@ -355,6 +445,10 @@ pub enum CoreError {
     /// A tool aimed at a previous host's path after the session moved (host_move.rs).
     #[error("{0}")]
     StaleHostPath(String),
+    /// A pinned model that will not be served, in the one plain line the person reads: which model,
+    /// why in a few words, and `/model` as the way out. The provider's own wording is in the log.
+    #[error("{message}")]
+    ModelUnavailable { model: String, message: String },
     /// Failover walked the whole routed/fallback chain (and any last-resort model) without finding
     /// anything usable. `verdict` is derived from every observed provider failure in the chain;
     /// `last_error` preserves the final provider detail for diagnosis.
@@ -365,6 +459,10 @@ pub enum CoreError {
         reason: &'static str,
         last_error: String,
     },
+    /// A provider that stayed down for the whole `mesh.outage_wait_secs` allowance. The turn
+    /// ends with [`StopReason::ProviderDown`] rather than as an ordinary failure.
+    #[error("{message}")]
+    ProviderDown { model: String, message: String },
     /// The auto-review gate found findings at/above the configured severity and `gate_mode =
     /// "block"` is set — the turn is aborted so the model can fix them before proceeding.
     #[error("auto-review gate blocked: {0}")]
@@ -374,6 +472,16 @@ pub enum CoreError {
     /// aborting the whole process mid-turn.
     #[error("internal invariant violated: {0}")]
     Internal(String),
+}
+
+impl CoreError {
+    /// How a turn that ended in this error is recorded.
+    pub fn stop_reason(&self) -> StopReason {
+        match self {
+            Self::ProviderDown { .. } => StopReason::ProviderDown,
+            _ => StopReason::NoOutput,
+        }
+    }
 }
 
 /// Result of a [`Session::rewind_to`] / [`Session::undo`]: what the file-restore did, plus the
@@ -478,6 +586,16 @@ const PINNED_RL_DELAY_CAP_SECS: u64 = 60;
 /// or `Retry-After` that would exceed the remaining budget fails the turn with the real error
 /// instead of blocking indefinitely.
 const PINNED_RL_TOTAL_WAIT_SECS: u64 = 180;
+
+/// Cheap jitter in [0,1) without a rand dependency: sub-second wall-clock nanos.
+fn wall_clock_jitter() -> f64 {
+    f64::from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0),
+    ) / 1e9
+}
 
 /// One pinned-backoff delay. `attempt` is 1-based. A server `Retry-After` (when the provider
 /// error carried one) is respected verbatim — the server knows its own reset better than our
@@ -586,15 +704,20 @@ const fn bridge_turn_over_budget(accumulated_input: u64, cap: u64) -> bool {
     cap != 0 && accumulated_input >= cap
 }
 
-/// Hard step ceiling for one model loop. An unattended turn treats `mesh.max_steps` as a
-/// checkpoint (nobody can type `continue`) and runs on to `mesh.max_steps_unattended`; an attended
-/// turn stops at the soft cap and asks. Never below the soft cap, so lowering the unattended
-/// ceiling can't silently shorten a turn.
-const fn effective_step_ceiling(soft_cap: usize, unattended_cap: usize, unattended: bool) -> usize {
-    if unattended && unattended_cap > soft_cap {
-        unattended_cap
+/// The explicit cap on model calls in one turn, if the user set one (`0` means none, the
+/// default). An unattended turn reads `mesh.max_steps_unattended` first, then `mesh.max_steps`;
+/// an attended turn reads only `mesh.max_steps`. The count is per turn, across every re-drive pass.
+const fn explicit_step_limit(
+    max_steps: usize,
+    max_steps_unattended: usize,
+    unattended: bool,
+) -> Option<usize> {
+    if unattended && max_steps_unattended > 0 {
+        Some(max_steps_unattended)
+    } else if max_steps > 0 {
+        Some(max_steps)
     } else {
-        soft_cap
+        None
     }
 }
 
@@ -652,7 +775,7 @@ impl EnvFightTracker {
 /// seaborn quality win) while unblocking verification.
 const MINIMAL_DIFF_BIAS: &str = "Prefer the most local fix at the failure site. Do not change \
 data-flow or filtering semantics when a value-level fallback suffices. Do not edit changelogs. \
-Hidden tests assert on unchanged surrounding behavior — keep the diff minimal. Throwaway build or \
+Callers and tests depend on the unchanged surrounding behavior — keep the diff minimal. Throwaway build or \
 verification scaffolding in /tmp, and stubbing an unrelated failing C-extension to unblock \
 verification, are fine as long as the FINAL committed diff stays minimal.";
 
@@ -671,24 +794,6 @@ pub fn reconcile_deadline_budget_secs(timeout_secs: u64, reserve_secs: u64) -> O
     (budget > 0).then_some(budget)
 }
 
-/// The existing-tests-are-spec guard turn (quality guards wave 4, fix 1): sent as a synthetic
-/// user message after the working diff was found to MODIFY existing test files and those edits
-/// were stashed. Hidden evaluation restores pristine tests, so a fix that only passes rewritten
-/// expectations is a guaranteed fail (the xarray-3364 forensic: a correct 6-line fix, then a
-/// refactor that broke 2 tests, then the tests' expectations rewritten to match).
-const TEST_EDIT_GUARD: &str = "Your change edits existing test expectations. Hidden evaluation \
-uses the ORIGINAL tests. Re-verify your core change against the pristine tests (they have been \
-restored); if they fail, shrink your fix rather than editing tests. Your test edits are stashed \
-(`git stash pop` re-applies them); re-apply only if genuinely justified by the issue text.";
-
-/// Proactive counterpart to [`TEST_EDIT_GUARD`]. When the user explicitly requires pristine
-/// existing tests, make the recoverable post-hoc guard exceptional rather than the normal path:
-/// models may still add useful coverage, but must put it in a new file so the original contract
-/// remains byte-identical and no paid restore/reverification loop is needed.
-const PRISTINE_TEST_GUIDANCE: &str = "Existing tracked test files are immutable for this session. \
-Read and run them, but do not edit, delete, or rename them—even to add coverage. Put useful new \
-coverage in a new test file, and fix production code so the original pristine tests still pass.";
-
 /// Prevent a common false-positive completion on rollback work: a model proves a hand-written test
 /// double but never checks whether the repository's actual fault-injection seam covers the sibling
 /// production path named by the task. The guidance is semantic and repository-agnostic; it is
@@ -700,85 +805,6 @@ every analogous write/save path and make that same seam behave consistently befo
 special-case test doubles. A bespoke subclass may add coverage, but it cannot replace a test of \
 the base hook. Before declaring complete, search the affected subsystem for sibling persistence \
 paths and verify that each injected failure leaves state unchanged.";
-
-/// Whether `path` looks like a test file — the small, extensible pattern list the
-/// existing-tests-are-spec guard keys on. Matches by basename (`test_*.py`, `*_test.py`,
-/// `*_tests.rs`, `*_test.rs`, `*.test.js/ts`, `*.spec.js/ts`, `test_*.rs`) or by living under a
-/// `tests/` / `test/` / `testing/` directory component. Paths use `/` (git porcelain output).
-pub fn is_test_path(path: &str) -> bool {
-    let base = path.rsplit('/').next().unwrap_or(path);
-    let by_name = (base.starts_with("test_") && (base.ends_with(".py") || base.ends_with(".rs")))
-        || base.ends_with("_test.py")
-        || base.ends_with("_test.rs")
-        || base.ends_with("_tests.rs")
-        || base.ends_with("_test.go")
-        || [
-            ".test.js",
-            ".test.ts",
-            ".test.jsx",
-            ".test.tsx",
-            ".spec.js",
-            ".spec.ts",
-        ]
-        .iter()
-        .any(|s| base.ends_with(s));
-    let by_dir = path
-        .split('/')
-        .rev()
-        .skip(1) // the basename is not a directory component
-        .any(|c| c == "tests" || c == "test" || c == "testing");
-    by_name || by_dir
-}
-
-/// "Don't change or weaken the existing tests", "never touch the tests", ... — a negation, then a
-/// modifying verb, then "test", all inside one sentence.
-fn forbids_touching_tests(prompt: &str) -> bool {
-    const NEGATIONS: [&str; 8] = [
-        "do not",
-        "don't",
-        "dont",
-        "never",
-        "must not",
-        "mustn't",
-        "should not",
-        "shouldn't",
-    ];
-    const VERBS: [&str; 7] = [
-        "modify", "change", "weaken", "edit", "touch", "alter", "rewrite",
-    ];
-    prompt
-        .replace('\u{2019}', "'")
-        .split(['.', '!', '?', '\n', ';'])
-        .any(|sentence| {
-            NEGATIONS.iter().any(|neg| {
-                let Some(at) = sentence.find(neg) else {
-                    return false;
-                };
-                let after = &sentence[at + neg.len()..];
-                VERBS.iter().any(|verb| {
-                    after
-                        .find(verb)
-                        .is_some_and(|v| after[v + verb.len()..].contains("test"))
-                })
-            })
-        })
-}
-
-fn prompt_requires_pristine_existing_tests(prompt: &str) -> bool {
-    let prompt = prompt.to_lowercase();
-    prompt.contains("test")
-        && (forbids_touching_tests(&prompt)
-            || prompt.contains("do not weaken")
-            || prompt.contains("no tests weakened")
-            || prompt.contains("do not modify existing tests")
-            || prompt.contains("keep existing tests unchanged"))
-}
-
-fn session_requires_pristine_existing_tests(messages: &[Message]) -> bool {
-    messages.iter().any(|message| {
-        message.role == Role::User && prompt_requires_pristine_existing_tests(&message.content)
-    })
-}
 
 fn prompt_requires_fault_seam_audit(prompt: &str) -> bool {
     let prompt = prompt.to_ascii_lowercase();
@@ -796,57 +822,6 @@ fn prompt_requires_fault_seam_audit(prompt: &str) -> bool {
             || prompt.contains("save"))
 }
 
-/// Parse `git status --porcelain` output into the list of MODIFIED (or deleted) existing test
-/// files. The status columns distinguish the red flag from allowed practice: `M`/`D` in either
-/// column means an existing tracked test was rewritten/removed (the guard's target), while `A`
-/// (added) and `??` (untracked) are NEW tests — writing a fresh reproduction test is normal and
-/// never trips the guard. Rename lines (`R  old -> new`) are skipped: rare here, and stashing by
-/// pathspec doesn't round-trip them cleanly. Pure so it is unit-testable.
-fn modified_test_paths(porcelain: &str) -> Vec<String> {
-    porcelain
-        .lines()
-        .filter_map(|line| {
-            if line.len() < 4 || line.contains(" -> ") {
-                return None;
-            }
-            let (status, path) = line.split_at(2);
-            let modified = status.contains('M') || status.contains('D');
-            let path = path.trim_start();
-            (modified && is_test_path(path)).then(|| path.trim_matches('"').to_string())
-        })
-        .collect()
-}
-
-/// The working diff's modified-existing-test files at `root` (`None` = process cwd). Any git
-/// failure yields an empty list so the guard can never fire outside a real repository.
-fn modified_test_files_in_tree(root: Option<&std::path::Path>) -> Vec<String> {
-    let mut cmd = std::process::Command::new("git");
-    cmd.args(["status", "--porcelain"]);
-    if let Some(r) = root {
-        cmd.current_dir(r);
-    }
-    match cmd.output() {
-        Ok(out) if out.status.success() => {
-            modified_test_paths(&String::from_utf8_lossy(&out.stdout))
-        }
-        _ => Vec::new(),
-    }
-}
-
-/// Stash the given pathspecs at `root` (`git stash push -- <paths>`), restoring those files to
-/// their committed (pristine) state while keeping the edits recoverable via `git stash pop`.
-/// Returns whether the stash actually succeeded — the guard only fires on success (a failed
-/// stash leaves the tree untouched, and claiming "tests restored" would then be a lie).
-fn stash_paths(root: Option<&std::path::Path>, paths: &[String]) -> bool {
-    let mut cmd = std::process::Command::new("git");
-    cmd.args(["stash", "push", "--quiet", "--"]);
-    cmd.args(paths);
-    if let Some(r) = root {
-        cmd.current_dir(r);
-    }
-    matches!(cmd.output(), Ok(out) if out.status.success())
-}
-
 /// Whether the working tree at `root` (`None` = process cwd) shows NO changes at all:
 /// `git status --porcelain` output empty — no staged or unstaged modifications AND no untracked
 /// files (a solution that only ADDS a file is still a change; `git diff` alone would miss it,
@@ -855,7 +830,8 @@ fn stash_paths(root: Option<&std::path::Path>, paths: &[String]) -> bool {
 /// real repository.
 fn working_tree_status(root: Option<&std::path::Path>) -> Option<Vec<u8>> {
     let mut cmd = std::process::Command::new("git");
-    cmd.args(["status", "--porcelain"]);
+    cmd.args(["status", "--porcelain"])
+        .env("GIT_OPTIONAL_LOCKS", "0");
     if let Some(r) = root {
         cmd.current_dir(r);
     }
@@ -987,20 +963,6 @@ fn validate_tool_args(schema: &serde_json::Value, args: &serde_json::Value) -> R
         missing.join(", "),
         required.join(", ")
     ))
-}
-
-/// A stable hash of a tool-call batch (each call's name + JSON arguments), used by the agent loop's
-/// doom-loop guard to detect a model repeating the *exact* same call(s) step after step. Identical
-/// args → identical result, so a repeat is a death-spiral (re-reading a file, retrying a failing
-/// edit) worth halting rather than burning steps on.
-fn tool_batch_signature(calls: &[forge_types::ToolCall]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    for c in calls {
-        c.name.hash(&mut h);
-        c.args.to_string().hash(&mut h);
-    }
-    h.finish()
 }
 
 /// Decision of the completion-verification gate for a turn that reported every tracked task Done.
@@ -1185,13 +1147,16 @@ impl TaskScope {
                 | "notebook_edit"
                 | "apply_patch"
                 | "shell"
+                | forge_tools::PYTHON_TOOL
                 | "spawn_agents"
                 | "send_to_agent"
+                | "steer_subagent"
                 | "run_workflow"
                 | "update_tasks"
                 | "remember"
                 | WORKTREE_TOOL
-        )
+        ) && !control::side_effect_of(tool)
+            .is_some_and(|effect| effect != forge_types::SideEffect::ReadOnly)
     }
 
     fn audit_digest(&self) -> String {
@@ -1449,7 +1414,8 @@ fn classify_tool_failure(result: &str) -> Option<ErrorCategory> {
     let lower = result.to_ascii_lowercase();
     let is_failure = lower.starts_with("error:")
         || lower.starts_with("permission denied")
-        || shell_command_did_fail(result);
+        || shell_command_did_fail(result)
+        || eval_kernel::cell_failed(result);
     if !is_failure {
         return None;
     }
@@ -1507,6 +1473,8 @@ fn context_fill_tokens(model: &str, transcript_est: u64, reported_input: u64) ->
 /// transient backoff before benching the model.
 fn should_retry_same_model_transient(model: &str, error: &forge_provider::ProviderError) -> bool {
     match error {
+        // A busy gateway wants a pause, not three half-second hammer retries.
+        forge_provider::ProviderError::Overloaded { .. } => false,
         forge_provider::ProviderError::Unavailable(message) => {
             model.starts_with("codex-oauth::")
                 && message
@@ -1566,6 +1534,7 @@ pub struct RoutingInspector {
     effort: Option<EffortLevel>,
     project: ProjectContext,
     routing_context: RoutingContext,
+    family_profiles: bool,
 }
 
 impl RoutingInspector {
@@ -1607,6 +1576,11 @@ impl RoutingInspector {
         } else {
             "llm".to_string()
         };
+        explanation.rationale = routing_policy::with_family_note(
+            std::mem::take(&mut explanation.rationale),
+            &explanation.pick,
+            self.family_profiles,
+        );
         explanation
     }
 }
@@ -1641,11 +1615,14 @@ pub struct Session {
     rules: Vec<PermissionRule>,
     transcript: Vec<Message>,
     seq: i64,
-    /// Where code shadow-snapshots live (RFC PR3); defaults to `.forge/checkpoints`.
+    /// Where code shadow-snapshots live (RFC PR3); defaults to the workspace's folder in Forge's
+    /// data directory (`snapshot::default_root`), never inside the project.
     checkpoint_root: std::path::PathBuf,
     checkpoint_root_custom: bool,
     /// The seq that began the current turn (its user message), keying this turn's snapshot dir.
     current_turn_seq: i64,
+    /// Id of the open `turn` row (0 = none); shared with the cancellation guard (turn_record.rs).
+    turn_row: Arc<std::sync::atomic::AtomicI64>,
     /// The discovered model catalog (auto-discovery mesh), kept so the TUI `/models` browser can
     /// classify + group what's available without re-running discovery. `None` for mock/offline.
     catalog: Option<ModelCatalog>,
@@ -1653,11 +1630,21 @@ pub struct Session {
     /// session adopted (see `catalog_feed.rs`).
     catalog_feed: Option<forge_mesh::LiveCatalog>,
     catalog_feed_seen: Option<std::sync::Arc<ModelCatalog>>,
+    /// Model ids the user was last told about, and whether the adopted catalog has drifted from
+    /// them since (announced once, at the start of the next turn).
+    catalog_announced: Vec<String>,
+    catalog_unannounced: bool,
     /// The agent's task list (the `update_tasks` tool), rehydrated from the store on resume.
     tasks: Vec<forge_types::TodoItem>,
     /// A plan proposed this turn via `present_plan` (planning mode), awaiting interactive approval
     /// at turn end. `Some` between the proposal and the approve/revise/cancel decision.
     pending_plan: Option<forge_types::PlanProposal>,
+    /// A `/goal --contract` waiting for its first turn to draft and get the contract approved.
+    pending_contract_goal: Option<String>,
+    /// The pending contract is a mission (`/goal --mission`): milestones, not one flat list.
+    pending_mission: bool,
+    /// What the contract flow decided, until the goal loop takes it.
+    contract_outcome: Option<crate::goal_contract::ContractOutcome>,
     /// Immutable authority for the active turn. Observational scopes cannot mutate state or spawn.
     task_scope: Option<TaskScope>,
     /// Connected external MCP servers (mcp-client.md). `None` when no servers are configured —
@@ -1688,6 +1675,8 @@ pub struct Session {
     /// this in — see `fleet.rs`). `None` outside `forge serve`, so `message_session` is simply
     /// not advertised there.
     fleet: Option<Arc<dyn fleet::FleetMessaging>>,
+    /// Control toolset host (see `control.rs`); `None` leaves those tools unadvertised.
+    control: Option<Arc<dyn control::ControlHost>>,
     /// Plan-and-dispatch host, wired only into coordinator sessions (see [`dispatch`]).
     dispatch: Option<Arc<dyn dispatch::SessionDispatch>>,
     /// In-session model pin set (`/model <id>`). When set, mesh routing still classifies the prompt
@@ -1697,6 +1686,8 @@ pub struct Session {
     /// as a `ReasoningEffort` hint each turn. `None` = provider default (no hint sent).
     pinned_effort: Option<EffortLevel>,
     adaptive_effort: adaptive_effort::AdaptiveEffort,
+    /// The pinned model's context-window lookup started at session build (see [`window_lookup`]).
+    window_lookup: Option<WindowLookup>,
     /// In-session EXACT rung (`/effort exact <level>`). Where `pinned_effort` is a ceiling the mesh
     /// then optimises under — using measured benchmark data, which only covers the rungs someone
     /// rated — this is an instruction: the routed model runs at this rung, resolved against that
@@ -1707,10 +1698,18 @@ pub struct Session {
     /// Deliberately session-scoped and NOT persisted: the durable form is `[model_effort]` in
     /// config, and adding a column for an ad-hoc override would mean a schema migration.
     exact_effort: Option<EffortLevel>,
+    /// The invoked skill's per-turn overrides (`allowed-tools`, `effort`, `context: fork`).
+    turn_grant: turn_grant::TurnGrantState,
     /// In-session override for subagent pin inheritance (`/subagents free|pinned`). `Some(true)`
     /// releases this session's children from the active model pin so they route the mesh on their
     /// own; `Some(false)` forces inheritance. `None` = follow `mesh.subagents.inherit_pin`.
     subagent_pin_free: Option<bool>,
+    /// Per-thread switch that withholds delegation (`/delegation off`): `spawn_agents` and its
+    /// companions are neither advertised nor run. Session-scoped, like `exact_effort`: a column
+    /// for it would mean a schema migration.
+    delegation_off: bool,
+    /// The saved crew every turn delegates to (`/crew <name>`); `None` = only `@crew:` mentions.
+    active_crew: Option<String>,
     /// Per-turn shrinking cap on the usable context window (tokens), armed only after a provider
     /// context-overflow error and reset at the start of each turn. Each overflow retry lowers it so
     /// the SENT transcript view trims harder — a non-destructive self-heal (the stored transcript is
@@ -1725,10 +1724,10 @@ pub struct Session {
     /// How hard the CURRENT turn is repeating itself (0-2), fed by the narration guard every step
     /// and consumed when the next request's sampling is chosen. Reset at turn start.
     repetition_pressure: u8,
-    /// Structural progress judgement for the direct tool loop; spans every `run_model_loop`
+    /// The per-turn progress ledger (`progress_ledger.rs`): spans every `run_model_loop`
     /// re-entry of one user turn (nudges, self-review, autofix) so a loop cannot reset its own
-    /// evidence by being re-driven.
-    progress: loop_progress::ProgressTracker,
+    /// evidence by being re-driven, and counts the turn's model calls for the explicit limit.
+    ledger: progress_ledger::ProgressLedger,
     /// Where each spooled tool output was written, by call id, so a result cut later can point at it.
     kept_outputs: std::collections::HashMap<String, String>,
     /// Whether white-hot effort's standing orchestration guidance has been injected this session
@@ -1760,6 +1759,8 @@ pub struct Session {
     /// System hints queued by side-call diagnostics (e.g. shell error interceptor) to be injected
     /// into the transcript immediately after the tool result that triggered them. Cleared each time.
     pending_hints: Vec<String>,
+    /// Shell diagnoses running off the turn (shell_diagnosis.rs).
+    shell_diagnoses: shell_diagnosis::ShellDiagnoses,
     /// Prompts queued by the surface while a turn runs; drained by the model loop (`steer.rs`).
     steer: steer::SteerInbox,
     /// Set by [`Session::run_turn_resuming`]: the next turn's prompt is already in the transcript
@@ -1774,6 +1775,11 @@ pub struct Session {
     /// Bumped whenever the transcript is rewritten from outside the model loop (rewind, uncompact,
     /// full reload) — see [`forge_provider::CheckpointContext::epoch`].
     history_epoch: u64,
+    /// Absolute position of `transcript[0]`: compaction moves it forward so a `TranscriptMark`
+    /// taken before a fold still finds the messages after it (transcript_mark.rs).
+    transcript_origin: usize,
+    /// Compactions this session has applied, to tell their `history_epoch` bumps from rewrites.
+    compactions: u64,
     /// Prompt-cache attribution: the previous request's wire fingerprint per model.
     cache: cache_instrument::CacheInstrument,
     /// Transcript index below which old tool output may be shortened; only moves forward within a
@@ -1809,6 +1815,8 @@ pub struct Session {
     /// Where the last compaction left the context, so auto-compaction waits for regrowth
     /// (compaction_budget.rs).
     compact_guard: compaction_budget::ThrashGuard,
+    /// Slices landed since the last checkpoint fold (`compaction_checkpoint.rs`).
+    checkpoint: compaction_checkpoint::CheckpointTracker,
     /// Pinned session context: recalled memories, goal, plan and the task list snapshot.
     pinned: pinned_context::PinnedState,
     /// Files this session read or edited most recently, newest first, for the restore after a
@@ -1822,12 +1830,17 @@ pub struct Session {
     /// Count of successful writes made by `invoke_tool` in the current turn. Reset at the start
     /// of each turn; used to gate the autofix stage (skip it when nothing was edited).
     edits_this_turn: u32,
+    /// The model asked the user a question this turn; their answer decides, so no empty-diff nudge.
+    asked_user_this_turn: bool,
     /// Successful state-changing tool calls (side effect Write or Shell on the direct path, a
     /// mutating tool name on the CLI-bridge stream) summed across EVERY model loop this turn.
     /// Broader than `edits_this_turn`, which only counts in-process file writes: a turn whose only
     /// product was a `git commit` still did work. Reset at the start of each turn; the turn's
     /// no-output classification reads it.
     mutations_this_turn: u64,
+    /// The uncommitted work the tree held when the current turn began, so the bridge's completeness
+    /// review measures this turn's change and not the whole session's.
+    turn_start_baseline: review_gate::TurnBaseline,
     /// Cumulative provider-reported input/output tokens for the active turn. Reset at turn start
     /// and shared across primary/re-drive model loops so safety warnings report the whole turn's
     /// spend, not just the current inner loop.
@@ -1838,6 +1851,11 @@ pub struct Session {
     /// `turn_input_tokens` — is what `mesh.max_turn_input_tokens` bounds, because that ceiling
     /// exists to stop runaway spend and a cache read is not spend at anything like full rate.
     turn_billable_input_tokens: u64,
+    /// Tool calls and model calls a bridged CLI reported while the current response streamed.
+    bridge_trace: Arc<std::sync::Mutex<bridge_trace::BridgeTrace>>,
+    /// The headline of a stop `forge mcp-serve` put on the bridged turn that just streamed. The
+    /// model loop ends the turn as stalled when it sees it.
+    bridge_stall: Option<String>,
     /// Latched when a hard guard (unattended step ceiling or per-turn input-token ceiling) ended
     /// this turn. Every later re-drive pass must return immediately: the guards exist to stop
     /// spending, and a nudge/verification re-drive would restart the model loop with fresh
@@ -1847,16 +1865,31 @@ pub struct Session {
     /// (`run_budget.rs`), and whether it ended the active turn.
     run_budget: Option<RunBudget>,
     run_budget_next: Option<RunBudget>,
-    turn_run_budget_hit: bool,
+    /// `--fallback-model`: tried in order after the routed model, before the mesh's own chain.
+    fallback_models: Vec<String>,
+    /// Why a guard ended the active turn mid-flight, when one did: a spend or run budget
+    /// (`BudgetExhausted`) or the progress supervisor (`Stalled`). Read when the turn's stop reason
+    /// is chosen, and by `hard_guard_short_circuit` so no re-drive restarts the loop.
+    turn_forced_stop: Option<StopReason>,
     /// The harness profile of the model currently driving the turn (harness_profile.rs).
     harness_profile: forge_config::HarnessProfile,
+    /// The `[harness]` loop flags for that model, after family defaults (model_family.rs).
+    harness_flags: forge_config::model_family::HarnessFlags,
+    /// The routed model driving the turn; picks the family prompt delta.
+    harness_model: String,
     /// The empty-reply nudge is spent until the model makes tool progress again (empty_reply.rs).
     empty_reply_nudged: bool,
+    /// Empty-reply retries spent in the current streak (`[harness] stop_retries`).
+    empty_reply_retries: u8,
     /// USD spend guards for the active turn and the session (`spend_guard.rs`).
     spend: spend_guard::SpendState,
     /// Tracked tasks still open when this turn ended, if any. Latched by the halt paths so the
     /// turn is recorded as `TasksUnfinished` instead of a clean final answer.
     turn_unfinished_tasks: Vec<String>,
+    /// The advisor has reviewed this turn (one shot, spent even by an error; advisor.rs).
+    advisor_reviewed: bool,
+    /// Expert-on-call consults, per turn and per session (expert.rs).
+    expert: expert::ExpertState,
     /// The latest turn was refused by a spend cap before any model call; a `/goal` driver reads
     /// it to stop instead of re-driving refused turns.
     turn_budget_refused: bool,
@@ -1882,11 +1915,13 @@ pub struct Session {
     /// One-shot latch for the deadline-reconciliation instruction; re-armed by
     /// [`Session::set_turn_deadline`].
     deadline_reconciled: bool,
+    /// The provider outage this turn is waiting out (`outage_wait.rs`). On the session, not in
+    /// the model loop's locals, so every pass of one turn shares a single horizon. Cleared when
+    /// the provider answers and at the start of each turn.
+    outage: Option<outage_wait::OutageEpisode>,
     /// Env-fight spend cap (quality guards wave 4): consecutive failed env-provisioning shell
     /// commands this turn + the once-per-turn nudge latch. Reset at each turn start.
     env_fight: EnvFightTracker,
-    /// Per-turn guard against repeated failing tools and identical-call doom loops.
-    failure_tracker: ToolFailureTracker,
     /// The current git branch (`.git/HEAD` → `refs/heads/<branch>`), cached so the hot per-request
     /// `system_preamble` reads a field instead of doing a blocking `std::fs` syscall on the async
     /// executor. Seeded at construction and refreshed once per turn (via `tokio::fs`, AFTER the
@@ -1895,14 +1930,15 @@ pub struct Session {
     cached_git_branch: Option<String>,
     /// Commit-hook install state and the model last written for it (`git_attribution`).
     attribution: git_attribution::AttributionState,
-    /// The project `AGENTS.md` body the pinned block carries on every request. Read at
-    /// construction (sync, off the async executor) and kept current by `agents_md_fingerprint`
-    /// below; `None` when no file exists.
-    cached_agents_md: Option<String>,
-    /// Fingerprint (path, modified time, length) of the `AGENTS.md` the pinned block carries, so
-    /// `refresh_project_instructions` can tell "unchanged" from "written or edited since" with one
-    /// `stat` per turn. `None` until the first check.
-    agents_md_fingerprint: Option<(std::path::PathBuf, std::time::SystemTime, u64)>,
+    /// The instruction files the pinned block carries on every request (instructions.rs). Read
+    /// at construction (sync, off the async executor) and kept current by `agents_md_fingerprint`.
+    instructions: instructions::Loaded,
+    /// The (modified time, length) of every path `instructions` looked at, so
+    /// `refresh_project_instructions` can tell "unchanged" from "created, edited or deleted since"
+    /// with one batch of `stat`s per turn. `None` makes the next turn reload.
+    agents_md_fingerprint: Option<instructions::Fingerprint>,
+    /// Directory and path-scoped instruction files delivered with a tool result so far.
+    instruction_scope: instructions::ScopeState,
     /// What project/codebase this session is operating in (project_context.rs) — read ONCE at
     /// construction, same rationale as `cached_git_branch`, and passed to the mesh router on every
     /// `route`/`route_hinted` call so it can weight self-hosting infrastructure work correctly.
@@ -1920,6 +1956,17 @@ pub struct Session {
     /// Completed turns since the last Continual Harness refinement (refinement.rs). Drives
     /// `harness.auto_refine = "turns"`; reset whenever [`Session::refine`] runs, manual or auto.
     turns_since_refine: u32,
+    /// The process exits once its turn is answered (`forge run`): post-turn side calls are skipped
+    /// (see `run_post_turn_side_calls`).
+    one_shot: bool,
+    /// What `[git] commit_policy = "auto"` resolves to (see `Session::set_default_commit_policy`).
+    default_commit_policy: forge_config::CommitPolicy,
+    /// Pinned ids no discovered catalog lists (startup warned "unknown model"). One fast provider
+    /// rejection of such an id ends the turn instead of waiting out an outage backoff.
+    pub(crate) unverified_models: Vec<String>,
+    /// The subset of those no provider can serve at all; a surface refuses to send while the whole
+    /// pin is in it (`Session::unavailable_pin`).
+    unavailable_models: Vec<String>,
     /// `(unanswered continue-nudges, tasks done)` carried across turns; see `model_loop`.
     idle_nudge_carry: (usize, usize),
     /// Stale-path guard armed when the session moved hosts (host_move.rs).
@@ -1950,62 +1997,6 @@ fn current_git_branch(root: &std::path::Path) -> Option<String> {
         .ok()
         .as_deref()
         .and_then(parse_git_head)
-}
-
-/// Instruction files in precedence order: the project's Forge files, the Claude Code
-/// `CLAUDE.md` convention, then the user-global files. The first non-empty one is injected.
-fn agents_md_candidates(root: &std::path::Path) -> Vec<std::path::PathBuf> {
-    #[allow(unused_mut)]
-    let mut paths = vec![
-        root.join(".forge/AGENTS.md"),
-        root.join("AGENTS.md"),
-        root.join("CLAUDE.md"),
-        root.join(".claude/CLAUDE.md"),
-    ];
-    // Unit tests must not read the developer's real user-global instruction files.
-    #[cfg(not(test))]
-    {
-        if let Some(config) = forge_config::config_dir() {
-            paths.push(config.join("AGENTS.md"));
-        }
-        if let Some(home) = forge_config::home_dir() {
-            paths.push(home.join(".forge/AGENTS.md"));
-            paths.push(home.join(".claude/CLAUDE.md"));
-        }
-    }
-    paths
-}
-
-/// Read the project `AGENTS.md` synchronously (`.forge/AGENTS.md`, then `AGENTS.md`), returning the
-/// first non-empty body. Used only at session construction (one-time setup, not on the async turn
-/// path) so the first-turn injection site stays await-free + syscall-free.
-fn read_project_agents_md(root: &std::path::Path) -> Option<String> {
-    for path in agents_md_candidates(root) {
-        if let Ok(body) = std::fs::read_to_string(path) {
-            if !body.trim().is_empty() {
-                return Some(body);
-            }
-        }
-    }
-    None
-}
-
-/// The winning `AGENTS.md` path for a workspace — `.forge/AGENTS.md`, else `AGENTS.md` — paired
-/// with a cheap change fingerprint (modified time + length). Mirrors [`read_project_agents_md`]'s
-/// precedence exactly, including its "non-empty wins" rule, so the file that is stat-ed is the
-/// file that would be read.
-async fn project_agents_md_stat(
-    root: &std::path::Path,
-) -> Option<(std::path::PathBuf, std::time::SystemTime, u64)> {
-    for path in agents_md_candidates(root) {
-        if let Ok(meta) = tokio::fs::metadata(&path).await {
-            if meta.len() > 0 {
-                let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-                return Some((path, modified, meta.len()));
-            }
-        }
-    }
-    None
 }
 
 /// Merge semantics for [`resolved_subscription_plans`], pulled out as a pure function so it's
@@ -2414,10 +2405,20 @@ impl Session {
     /// task's completion, not by which presenter event fired) — the gap was purely "no visible
     /// error signal", not "stuck busy forever".
     pub fn notify_error(&mut self, msg: &str) {
+        self.notify_failure(msg, StopReason::NoOutput);
+    }
+
+    /// [`Session::notify_error`] for a failed turn: ends it with the stop reason the error
+    /// carries, so a provider that stayed down is `ProviderDown` and not a turn that did nothing.
+    pub fn notify_turn_error(&mut self, msg: &str, error: &CoreError) {
+        self.notify_failure(msg, error.stop_reason());
+    }
+
+    fn notify_failure(&mut self, msg: &str, stop_reason: StopReason) {
         self.presenter.emit(PresenterEvent::Error(msg.to_string()));
         self.presenter.emit(PresenterEvent::Done {
             final_text: String::new(),
-            stop_reason: StopReason::NoOutput,
+            stop_reason,
         });
     }
 
@@ -2438,7 +2439,9 @@ impl Session {
 
     /// The surface the model is shown: lean (core + `tool_search`/`tool_call`) unless switched off.
     fn tool_specs(&self) -> Vec<ToolSpec> {
-        self.advertised_tool_specs(self.full_tool_specs())
+        let mut specs = self.full_tool_specs();
+        specs.retain(|spec| !self.turn_removes_tool(&spec.name));
+        self.advertised_tool_specs(specs)
     }
 
     /// Every tool this session can run, before the lean surface defers any of them.
@@ -2455,22 +2458,31 @@ impl Session {
                 schema: t.schema(),
             })
             .collect();
+        if self.config.harness.wait_job {
+            specs.iter_mut().for_each(droid_loop::advertise_job_wait);
+        }
         // Advertise the subagent virtual tool to the top-level model (RFC
         // subagent-orchestration). Children may receive it separately only when the explicitly
         // configured recursion depth allows another generation.
         if self.config.mesh.subagents.enabled
+            && !self.delegation_off
             && self
                 .task_scope
                 .as_ref()
                 .is_none_or(|scope| scope.permits_tool(subagent::SPAWN_AGENTS_TOOL))
         {
-            specs.push(subagent::spawn_agents_spec_for(
+            let mut spawn_spec = subagent::spawn_agents_spec_for(
                 self.config.mesh.subagents.max_agents,
                 self.workspace.root(),
                 &self.config.mesh.subagents.agents_dir,
-            ));
+            );
+            if self.config.harness.subagent_output_schema {
+                subagent::structured::advertise_output_schema(&mut spawn_spec);
+            }
+            specs.push(spawn_spec);
             // Follow-ups to already-spawned children (persistent subagents). Advertised beside
             // spawn_agents — a fresh session simply has no children yet and the tool says so.
+            specs.extend(scouts::specs(&self.config.harness));
             specs.push(subagent::send_to_agent_spec());
             specs.push(workflow::run_workflow_spec());
             // Retained async subagents (RFC retained-async-subagents): status + cancellation for
@@ -2478,6 +2490,8 @@ impl Session {
             // gate, same "empty until first use" story as send_to_agent above.
             specs.push(subagent::list_subagents_spec());
             specs.push(subagent::cancel_subagent_spec());
+            specs.push(subagent_wait::wait_for_subagents_spec());
+            specs.push(subagent_wait::steer_subagent_spec());
         }
         if self
             .task_scope
@@ -2494,15 +2508,30 @@ impl Session {
                 .as_ref()
                 .is_none_or(|scope| scope.permits_tool(codemode::RUN_CODE_TOOL))
         {
-            specs.push(codemode::run_code_spec());
+            let mut spec = codemode::run_code_spec();
+            if !self.task_tool_on() {
+                spec.description = spec
+                    .description
+                    .replace(codemode::TASKS_IN_SCRIPT_SENTENCE, "");
+            }
+            specs.push(spec);
         }
         // The task-tracking tool — always advertised so the model can keep a live todo list.
-        if self
-            .task_scope
-            .as_ref()
-            .is_none_or(|scope| scope.permits_tool(UPDATE_TASKS_TOOL))
+        if self.task_tool_on()
+            && self
+                .task_scope
+                .as_ref()
+                .is_none_or(|scope| scope.permits_tool(UPDATE_TASKS_TOOL))
         {
             specs.push(update_tasks_spec());
+        }
+        if self.expert_tool_on()
+            && self
+                .task_scope
+                .as_ref()
+                .is_none_or(|scope| scope.permits_tool(CONSULT_EXPERT_TOOL))
+        {
+            specs.push(consult_expert_spec());
         }
         // The on-demand memory tool — model calls this to persist a durable fact at any
         // point during a turn, not just via end-of-turn auto-capture.
@@ -2512,6 +2541,15 @@ impl Session {
             .is_none_or(|scope| scope.permits_tool(REMEMBER_TOOL))
         {
             specs.push(remember_spec());
+        }
+        // The folded-history reader: only once a compaction has folded something away.
+        if self
+            .task_scope
+            .as_ref()
+            .is_none_or(|scope| scope.permits_tool(RECALL_TOOL))
+            && self.recall_on()
+        {
+            specs.push(recall_spec());
         }
         // Agent-created recurring re-entry prompts — distinct from the user's own `/heartbeat`.
         if self
@@ -2540,7 +2578,12 @@ impl Session {
         // the approve→Auto-edit→build flow non-recursive (the build turn can't re-propose a plan).
         if self.mode == PermissionMode::Plan {
             specs.push(present_plan_spec());
-            specs.retain(|s| !matches!(s.name.as_str(), "append_file" | "multi_edit"));
+            specs.retain(|s| {
+                !matches!(
+                    s.name.as_str(),
+                    "append_file" | "multi_edit" | forge_tools::PYTHON_TOOL
+                )
+            });
             for spec in specs.iter_mut().filter(|s| s.name == "shell") {
                 spec.description.push_str(permission::PLAN_SHELL_NOTE);
             }
@@ -2571,6 +2614,7 @@ impl Session {
         {
             specs.push(fleet::list_sessions_spec());
         }
+        specs.extend(self.control_specs());
         // Plan and dispatch — only a coordinator session has a dispatch host, so neither an ordinary
         // session nor a dispatched worker can start a dispatch of its own.
         if let Some(host) = &self.dispatch {
@@ -2618,70 +2662,7 @@ impl Session {
     }
 
     fn should_advertise_tools(tier: TaskTier, prompt: &str) -> bool {
-        if tier != TaskTier::Trivial {
-            return true;
-        }
-        let prompt = prompt.to_ascii_lowercase();
-        [
-            "read ",
-            "inspect ",
-            "search ",
-            "find ",
-            "grep",
-            "rg ",
-            "file",
-            "directory",
-            "repo",
-            "code",
-            "test",
-            "build",
-            "compile",
-            "run ",
-            "execute",
-            "shell",
-            "command",
-            "git",
-            "commit",
-            "diff",
-            "write",
-            "edit",
-            "create",
-            "delete",
-            "implement",
-            "fix ",
-            "debug",
-            "diagnose",
-            "review",
-            "refactor",
-            "install",
-            "web",
-            "http",
-            "url",
-            "browser",
-            "fetch",
-            "download",
-            "mcp",
-            "database",
-            "query",
-            "rename",
-            "replace",
-            "add ",
-            "update",
-            "remove",
-            "change",
-            "summarize",
-            "readme",
-            "everywhere",
-            "across",
-            "subagent",
-            "sub-agent",
-            "spawn",
-            "delegate",
-            "parallel",
-            "workflow",
-        ]
-        .iter()
-        .any(|intent| prompt.contains(intent))
+        tier != TaskTier::Trivial || tool_intent::prompt_wants_tools(prompt)
     }
 
     /// Run one full turn: route -> (model -> tools)* -> final answer. Returns the outcome.
@@ -2706,16 +2687,22 @@ impl Session {
         Ok(())
     }
 
-    /// Show the CLI-bridge terms notice once per session, the first time a turn is about to run
-    /// on `claude-cli`/`codex-cli` — including when failover lands there, which is how a keyless
-    /// first run reaches a bridge. The provider layer keeps the same text at debug level for the
-    /// log; emitting it there as a `warn` printed a timestamped, module-prefixed line between the
-    /// routing line and the model's first token, unlike every other user-facing line.
+    /// Show the CLI-bridge terms notice once per installation, the first time a turn is about to
+    /// run on `claude-cli`/`codex-cli` — including when failover lands there, which is how a
+    /// keyless first run reaches a bridge. Repeating it in every session's transcript made it
+    /// noise; `/help` keeps the text for anyone who wants it again. The provider layer keeps the
+    /// same text at debug level for the log; emitting it there as a `warn` printed a timestamped,
+    /// module-prefixed line between the routing line and the model's first token, unlike every
+    /// other user-facing line.
     pub(crate) fn note_cli_bridge_once(&mut self, model: &str) {
         if self.cli_bridge_notice_shown || !forge_provider::is_cli_bridge(model) {
             return;
         }
         self.cli_bridge_notice_shown = true;
+        if forge_config::install_notice_seen(forge_config::CLI_BRIDGE_TERMS) {
+            return;
+        }
+        forge_config::mark_install_notice_seen(forge_config::CLI_BRIDGE_TERMS);
         self.presenter.emit(PresenterEvent::Warning(
             forge_provider::CLI_BRIDGE_NOTICE.to_string(),
         ));
@@ -2821,13 +2808,34 @@ impl Session {
     /// skill's methodology) as persisted system messages, and biases routing with an optional
     /// `tier_override` (the command/skill `tier:` hint). `run_turn(p)` is exactly
     /// `run_turn_with(p, &[], None)` — the agent loop, tools, permission broker, pricing and
-    /// persistence are otherwise unchanged.
-    pub async fn run_turn_with(
+    /// persistence are otherwise unchanged. A grant queued with [`Session::grant_next_turn`]
+    /// applies to this turn only, and may hand the whole turn to a subagent (`context: fork`).
+    /// Wrapped by `run_turn_with` (hooks_turn.rs).
+    async fn run_turn_body(
         &mut self,
         prompt: &str,
         guidance: &[String],
         tier_override: Option<TaskTier>,
     ) -> Result<LoopOutcome, CoreError> {
+        // Boxed: nesting the loop's future one level deeper inline pushes callers such as
+        // `forge bench` past the compiler's layout depth limit.
+        let outcome = match self.begin_turn_grant() {
+            Some(fork) => {
+                Box::pin(self.run_forked_turn(prompt, guidance, tier_override, fork)).await
+            }
+            None => Box::pin(self.run_turn_inner(prompt, guidance, tier_override)).await,
+        };
+        self.end_turn_grant();
+        outcome
+    }
+
+    async fn run_turn_inner(
+        &mut self,
+        prompt: &str,
+        guidance: &[String],
+        tier_override: Option<TaskTier>,
+    ) -> Result<LoopOutcome, CoreError> {
+        turn_trace::mark("run_turn_with start");
         let resume_absorbed = std::mem::take(&mut self.resume_absorbed);
         self.run_budget = self.run_budget_next.take();
         self.refresh_btw_asker();
@@ -2849,6 +2857,9 @@ impl Session {
         // goes through the ordinary session queue (a persisted message + transcript push), not a
         // new presenter surface.
         self.deliver_pending_detached_results()?;
+        // A new or resumed session owes a memory recall this turn; its query embedding is a
+        // provider round trip, so start it now and let it overlap routing.
+        self.prefetch_recall_embedding(prompt);
         // No reclaim here: old tool output is shortened only when the elision floor advances
         // (context_floor.rs), in blocks, so a short turn appends to the cached prompt instead of
         // rewriting the previous turn's results.
@@ -2877,7 +2888,7 @@ impl Session {
         // (the cap is never silently exceeded). Overridable per process via
         // FORGE_BUDGET_OVERRIDE=1.
         if status == BudgetStatus::Exhausted
-            && self.config.mesh.budget.hard_stop
+            && self.config.mesh.budget.hard_stop.enforces_between_turns()
             && !budget_override_active()
         {
             let msg = over_budget_message(&budget);
@@ -2887,6 +2898,7 @@ impl Session {
             self.store
                 .add_message(&self.id, seq, Role::User, prompt, None)?;
             self.transcript.push(Message::user(prompt));
+            self.open_turn_row(seq);
             // UI-only: the note ends the turn for the USER; a model resuming this session gains
             // nothing from stale budget chrome in its prompt.
             let seq = self.next_seq();
@@ -2906,6 +2918,7 @@ impl Session {
             self.store
                 .add_message(&self.id, seq, Role::User, prompt, None)?;
             self.transcript.push(Message::user(prompt));
+            self.open_turn_row(seq);
             let seq = self.next_seq();
             self.store.add_ui_note(&self.id, seq, Role::System, &msg)?;
             self.transcript.push(Message::system(&msg).ui_only());
@@ -2932,144 +2945,170 @@ impl Session {
 
         // Route around any currently-benched models (failover): the snapshot excludes models
         // whose cooldown hasn't elapsed, even across restarts (docs/features/mesh-routing.md).
-        let readiness = self.provider_readiness();
-        let health = readiness.health;
-        // Quota-aware routing (L3): demote/skip a subscription that the bridge reported is near or
-        // over its plan limit (recorded after earlier turns from the CLI's rate-limit events).
-        let quota = readiness.quota;
-        // A per-turn `tier_override` (command/skill `tier:` hint) wins; otherwise the in-session
-        // tier pin (set by the `tier_up`/`tier_down` keybinds) biases routing.
-        let effective_tier = tier_override.or(self.pinned_tier);
-        // Whether THIS turn has image attachments queued (vision input) — route around a
-        // text-only model so an image doesn't land on a provider that 404s on it.
-        let has_images = self.transcript_carries_images();
-        // Routing happens before the current user message is appended, so the transcript is
-        // exactly the bounded prior-turn context needed to interpret "continue", "fix that", etc.
-        let routing_context = RoutingContext::from_messages(&self.transcript)
-            .with_session_affinity(
-                self.route_affinity.clone(),
-                self.estimated_reusable_prefix_tokens(),
-            )
-            .with_prior_tier(self.inheritable_prior_tier(effective_tier));
-        let decision = match self.pinned_model.as_deref() {
-            // `/model <id>`/`/model a,b` override: route restricted to the pinned set. The mesh
-            // still classifies (for tier stats) but the actual call + failover chain stay within
-            // the set — a single pin is strict (no cross-model fallback), a set ranks within
-            // itself and fails over only to other set members.
-            Some(pin) => {
-                self.router
-                    .route_with_pin_set(
-                        pin,
-                        prompt,
-                        has_images,
-                        budget,
-                        &health,
-                        &quota,
-                        self.pinned_effort,
-                        &self.project,
-                    )
-                    .await
-            }
-            None => {
-                self.router
-                    .route_contextual(
-                        prompt,
-                        has_images,
-                        budget,
-                        &health,
-                        &quota,
-                        effective_tier,
-                        self.pinned_effort,
-                        &self.project,
-                        &routing_context,
-                    )
-                    .await
-            }
-        };
-        // `[mesh] min_tier`: a turn classified below the floor is routed as the floor tier. An
-        // explicit tier hint or in-session tier pin is the user's own choice and is left alone; a
-        // pinned model keeps its model and only takes the floor's tier (and so its tool surface).
-        let decision = match self.config.mesh.min_tier {
-            Some(floor) if tier_rank(decision.tier) < tier_rank(floor) => {
-                if self.pinned_model.is_none() && effective_tier.is_none() {
-                    let mut floored = self
-                        .router
+        // Routed again after a wait when the only reason nothing is routable is that every
+        // candidate was benched moments ago by an outage (`wait_out_benches`).
+        self.outage = None;
+        let mut waiting_prompt_seq: Option<i64> = None;
+        let (decision, routing_context) = loop {
+            let readiness = self.provider_readiness();
+            let health = readiness.health;
+            // Quota-aware routing (L3): demote/skip a subscription that the bridge reported is near or
+            // over its plan limit (recorded after earlier turns from the CLI's rate-limit events).
+            let quota = readiness.quota;
+            // A per-turn `tier_override` (command/skill `tier:` hint) wins; otherwise the in-session
+            // tier pin (set by the `tier_up`/`tier_down` keybinds) biases routing.
+            let effective_tier = tier_override.or(self.pinned_tier);
+            // Whether THIS turn has image attachments queued (vision input) — route around a
+            // text-only model so an image doesn't land on a provider that 404s on it.
+            let has_images = self.transcript_carries_images();
+            // Routing happens before the current user message is appended, so the transcript is
+            // exactly the bounded prior-turn context needed to interpret "continue", "fix that", etc.
+            let routing_context = RoutingContext::from_messages(&self.transcript)
+                .with_session_affinity(
+                    self.route_affinity.clone(),
+                    self.estimated_reusable_prefix_tokens(),
+                )
+                .with_prior_tier(self.inheritable_prior_tier(effective_tier));
+            let decision = match self.pinned_model.as_deref() {
+                // `/model <id>`/`/model a,b` override: route restricted to the pinned set. The mesh
+                // still classifies (for tier stats) but the actual call + failover chain stay within
+                // the set — a single pin is strict (no cross-model fallback), a set ranks within
+                // itself and fails over only to other set members.
+                Some(pin) => {
+                    self.router
+                        .route_with_pin_set(
+                            pin,
+                            prompt,
+                            has_images,
+                            budget,
+                            &health,
+                            &quota,
+                            self.pinned_effort,
+                            &self.project,
+                        )
+                        .await
+                }
+                None => {
+                    self.router
                         .route_contextual(
                             prompt,
                             has_images,
                             budget,
                             &health,
                             &quota,
-                            Some(floor),
+                            effective_tier,
                             self.pinned_effort,
                             &self.project,
                             &routing_context,
                         )
-                        .await;
-                    floored.tier = floor;
-                    floored
-                } else {
-                    let mut floored = decision;
-                    floored.tier = floor;
-                    floored
+                        .await
                 }
+            };
+            // `[mesh] min_tier`: a turn classified below the floor is routed as the floor tier. An
+            // explicit tier hint or in-session tier pin is the user's own choice and is left alone; a
+            // pinned model keeps its model and only takes the floor's tier (and so its tool surface).
+            let decision = match self.config.mesh.min_tier {
+                Some(floor) if tier_rank(decision.tier) < tier_rank(floor) => {
+                    if self.pinned_model.is_none() && effective_tier.is_none() {
+                        let mut floored = self
+                            .router
+                            .route_contextual(
+                                prompt,
+                                has_images,
+                                budget,
+                                &health,
+                                &quota,
+                                Some(floor),
+                                self.pinned_effort,
+                                &self.project,
+                                &routing_context,
+                            )
+                            .await;
+                        floored.tier = floor;
+                        floored
+                    } else {
+                        let mut floored = decision;
+                        floored.tier = floor;
+                        floored
+                    }
+                }
+                _ => decision,
+            };
+            // BACKSTOP: a pin is a contract, and it was being honoured per-call-site rather than in one
+            // place — so any routing path that forgot it (the architect plan phase builds its failover
+            // chain from an unpinned Complex-tier route; last-resort filtered on keys but not the pin)
+            // could dispatch a model the user never asked for. Reported live twice: a session pinned to
+            // a local model answered from `gpt-5.6-luna`, and another died on an OpenRouter model it was
+            // never pinned to. Clamp the decision here, after every routing path has produced it, so
+            // escaping the pin is structurally impossible rather than a property each site must
+            // remember. Fallbacks are confined to the pin set for the same reason.
+            let (decision, left_pin_for_vision) = self
+                .vision_switch(
+                    decision,
+                    prompt,
+                    budget,
+                    &health,
+                    &quota,
+                    effective_tier,
+                    &routing_context,
+                )
+                .await;
+            let mut decision = decision;
+            if let Some(pin) = self.effective_pin().filter(|_| !left_pin_for_vision) {
+                if !pin.iter().any(|m| m == &decision.model) {
+                    let forced = pin[0].clone();
+                    self.presenter.emit(PresenterEvent::Warning(format!(
+                        "routing tried {} while pinned to {forced} — honouring the pin",
+                        decision.model
+                    )));
+                    decision.model = forced;
+                    decision.pinned = true;
+                }
+                decision.fallbacks.retain(|m| pin.iter().any(|p| p == m));
             }
-            _ => decision,
+            self.apply_fallback_models(&mut decision);
+            // Same reasoning as the pin backstop above, for the same reason: `decision.effort` is read
+            // at six call sites, so honouring an exact rung at each one is a bug waiting to happen.
+            // Clamp it once, here, after every routing path has produced a decision.
+            //
+            // Resolved against the ROUTED model's provider ladder — the pin may have just changed which
+            // model this is — so an exact rung can never name something the provider does not offer.
+            // An invoked skill's `effort:` outranks the session rung for its one turn.
+            if let Some(exact) = self.turn_effort().or(self.exact_effort) {
+                decision.effort =
+                    forge_types::effort::resolve_id(&decision.model, Some(exact)).sent;
+            }
+            // After every pin backstop: a session pin the router never saw must not reach a retaining
+            // provider either.
+            forge_mesh::privacy::enforce_on_decision(&self.config, &mut decision);
+            let decision = decision;
+            if decision.unroutable
+                && self
+                    .wait_out_benches(
+                        &decision.model,
+                        (!resume_absorbed).then_some(prompt),
+                        &mut waiting_prompt_seq,
+                    )
+                    .await
+            {
+                continue;
+            }
+            break (decision, routing_context);
         };
-        // BACKSTOP: a pin is a contract, and it was being honoured per-call-site rather than in one
-        // place — so any routing path that forgot it (the architect plan phase builds its failover
-        // chain from an unpinned Complex-tier route; last-resort filtered on keys but not the pin)
-        // could dispatch a model the user never asked for. Reported live twice: a session pinned to
-        // a local model answered from `gpt-5.6-luna`, and another died on an OpenRouter model it was
-        // never pinned to. Clamp the decision here, after every routing path has produced it, so
-        // escaping the pin is structurally impossible rather than a property each site must
-        // remember. Fallbacks are confined to the pin set for the same reason.
-        let (decision, left_pin_for_vision) = self
-            .vision_switch(
-                decision,
-                prompt,
-                budget,
-                &health,
-                &quota,
-                effective_tier,
-                &routing_context,
-            )
-            .await;
-        let mut decision = decision;
-        if let Some(pin) = self.effective_pin().filter(|_| !left_pin_for_vision) {
-            if !pin.iter().any(|m| m == &decision.model) {
-                let forced = pin[0].clone();
-                self.presenter.emit(PresenterEvent::Warning(format!(
-                    "routing tried {} while pinned to {forced} — honouring the pin",
-                    decision.model
-                )));
-                decision.model = forced;
-                decision.pinned = true;
-            }
-            decision.fallbacks.retain(|m| pin.iter().any(|p| p == m));
-        }
-        // Same reasoning as the pin backstop above, for the same reason: `decision.effort` is read
-        // at six call sites, so honouring an exact rung at each one is a bug waiting to happen.
-        // Clamp it once, here, after every routing path has produced a decision.
-        //
-        // Resolved against the ROUTED model's provider ladder — the pin may have just changed which
-        // model this is — so an exact rung can never name something the provider does not offer.
-        if let Some(exact) = self.exact_effort {
-            decision.effort = forge_types::effort::resolve_id(&decision.model, Some(exact)).sent;
-        }
-        // After every pin backstop: a session pin the router never saw must not reach a retaining
-        // provider either.
-        forge_mesh::privacy::enforce_on_decision(&self.config, &mut decision);
-        let decision = decision;
         if decision.unroutable {
+            // Gave up waiting for the benches, or never waited: the episode ends with the turn.
+            self.outage = None;
             let has_credentials = forge_config::known_key_providers()
                 .any(forge_config::has_api_key)
                 || forge_provider::CliKind::all().iter().any(|k| k.available());
             let msg = unroutable_message(&decision.rationale, has_credentials);
             self.presenter.emit(PresenterEvent::Error(msg.clone()));
-            let seq = self.next_seq();
-            self.store
-                .add_message(&self.id, seq, Role::User, prompt, None)?;
+            if waiting_prompt_seq.is_none() {
+                let seq = self.next_seq();
+                self.store
+                    .add_message(&self.id, seq, Role::User, prompt, None)?;
+                self.open_turn_row(seq);
+            }
             self.transcript.push(Message::user(prompt));
             let seq = self.next_seq();
             self.store.add_ui_note(&self.id, seq, Role::System, &msg)?;
@@ -3080,6 +3119,7 @@ impl Session {
             });
             return Ok(LoopOutcome::no_output(msg));
         }
+        turn_trace::mark("routed");
         let routed_model = decision.model.clone();
         self.note_harness_model(&routed_model);
         let reuse_response_chain = should_reuse_response_chain(
@@ -3103,6 +3143,7 @@ impl Session {
             self.store
                 .add_message(&self.id, seq, Role::User, prompt, None)?;
             self.transcript.push(Message::user(prompt));
+            self.open_turn_row(seq);
             // UI-only, same reasoning as the budget-stop note above.
             let seq = self.next_seq();
             self.store.add_ui_note(&self.id, seq, Role::System, &msg)?;
@@ -3212,19 +3253,25 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
         // Reset the per-turn edit counter so the autofix stage only fires when THIS turn wrote
         // something (not a carry-over from a prior turn).
         self.edits_this_turn = 0;
+        self.asked_user_this_turn = false;
         self.repetition_pressure = 0;
-        self.progress.begin_turn();
+        self.ledger.begin_turn();
         self.mutations_this_turn = 0;
         self.turn_input_tokens = 0;
         self.turn_output_tokens = 0;
         self.turn_billable_input_tokens = 0;
+        *self.bridge_trace.lock().unwrap() = Default::default();
         self.turn_hard_guard_abort = false;
-        self.turn_run_budget_hit = false;
+        self.turn_forced_stop = None;
+        self.bridge_stall = None;
         self.empty_reply_nudged = false;
+        self.empty_reply_retries = 0;
         self.trim_watch.begin_turn();
         self.spend.begin_turn();
         self.turn_unfinished_tasks.clear();
-        self.failure_tracker.reset_turn();
+        self.advisor_reviewed = false;
+        self.expert.begin_turn();
+        self.note_expert_problem();
         self.env_fight = EnvFightTracker::default();
 
         // 2. Persist + record the user message. Its seq keys this turn's code-snapshot dir
@@ -3240,18 +3287,19 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
                 guidance,
             )?;
         }
-        let pristine_tests_required = prompt_requires_pristine_existing_tests(prompt)
-            || session_requires_pristine_existing_tests(&self.transcript);
-        let pristine_guidance_present = self.transcript.iter().any(|message| {
-            message.role == Role::System && message.content == PRISTINE_TEST_GUIDANCE
-        });
-        if pristine_tests_required && !pristine_guidance_present {
-            self.inject_context(
-                &mut context_pack,
-                context_pack::ContextSource::TurnContract,
-                "pristine existing-test contract",
-                PRISTINE_TEST_GUIDANCE,
-            )?;
+        if let Some((label, text)) = test_guard::guidance(prompt, &self.transcript) {
+            let present = self
+                .transcript
+                .iter()
+                .any(|message| message.role == Role::System && message.content == text);
+            if !present {
+                self.inject_context(
+                    &mut context_pack,
+                    context_pack::ContextSource::TurnContract,
+                    label,
+                    text,
+                )?;
+            }
         }
         let fault_seam_required = prompt_requires_fault_seam_audit(prompt);
         let fault_seam_guidance_present = self
@@ -3291,8 +3339,13 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
                 }
             }
         }
-        let mut seq = self.next_seq();
-        if !resume_absorbed {
+        // A prompt that waited out benches at turn start was saved, with its turn row, before the
+        // wait (`wait_out_benches`).
+        let mut seq = match waiting_prompt_seq {
+            Some(saved) => saved,
+            None => self.next_seq(),
+        };
+        if !resume_absorbed && waiting_prompt_seq.is_none() {
             // The row can land past `seq` (a side-call usage anchor took it, or another writer
             // raced us). Rewind checkpoints and snapshot dirs are keyed by the row's REAL seq.
             let (_, landed) =
@@ -3304,13 +3357,24 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
             seq = landed;
         }
         self.current_turn_seq = seq;
+        if waiting_prompt_seq.is_none() {
+            self.open_turn_row(seq);
+        }
+        let turn_start_head = git_head(Some(self.workspace.root()));
+        self.turn_start_baseline = if self.config.mesh.verify_completeness
+            && forge_provider::is_cli_bridge(&routed_model)
+        {
+            review_gate::TurnBaseline::capture(self.workspace.root(), turn_start_head.as_deref())
+        } else {
+            review_gate::TurnBaseline::default()
+        };
         self.task_scope = Some(TaskScope::for_turn(
             prompt,
             contract,
             self.mode,
             seq,
             Some(self.workspace.root().to_path_buf()),
-            git_head(Some(self.workspace.root())),
+            turn_start_head.clone(),
             self.id.clone(),
             seq as u64,
         ));
@@ -3369,6 +3433,8 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
         // prefix on every request (clock.rs explains the trade-off).
         self.inject_turn_clock(&mut context_pack)?;
         self.inject_git_branch_if_changed(&mut context_pack)?;
+        self.pre_scout(&mut context_pack, prompt, seq, &routed_model)
+            .await?;
 
         // Commit discipline (git_hygiene.rs): while files this session edited are still
         // uncommitted, say so once per turn; when the branch is well ahead of its upstream, ask
@@ -3503,6 +3569,7 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
 
         let specs = if self.tools_advertised_once
             || self.mid_task()
+            || !guidance.is_empty()
             || Self::should_advertise_tools(decision.tier, prompt)
         {
             self.tools_advertised_once = true;
@@ -3514,12 +3581,10 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
 
         // 3. Model <-> tool loop. The cap is a runaway guard, not a functional limit — the loop
         // ends naturally when the model stops calling tools.
-        let max_steps = self.config.mesh.max_steps.max(1);
-        let unattended = !self.presenter.is_attended() || self.mode == PermissionMode::Bypass;
-        let effective_max_steps = effective_step_ceiling(
-            max_steps,
-            self.config.mesh.max_steps_unattended.max(1),
-            unattended,
+        let step_limit = explicit_step_limit(
+            self.config.mesh.max_steps,
+            self.config.mesh.max_steps_unattended,
+            self.turn_is_unattended(),
         );
 
         // Primary turn: pass the routing decision so failover, step-0 routing record, and quota
@@ -3533,14 +3598,14 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
         } else {
             None
         };
-        let primary_transcript_start = self.transcript.len();
+        let primary_transcript_start = self.transcript_mark();
         let outcome = self
             .run_model_loop(
                 edit_model,
                 &specs,
                 primary_decision,
                 reuse_response_chain,
-                effective_max_steps,
+                step_limit,
                 stream_idle,
             )
             .await?;
@@ -3568,8 +3633,9 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
         // so the user can resume by sending `continue`.
         if outcome.hit_step_cap && !outcome.hard_guard_abort {
             self.presenter.emit(PresenterEvent::Warning(format!(
-                "reached the {max_steps}-step limit — turn paused mid-task; send `continue` to keep going \
-                 (raise `mesh.max_steps` in config to allow longer turns)"
+                "reached the {}-step limit you set — turn paused mid-task; send `continue` to keep \
+                 going (raise or remove `mesh.max_steps` in config to allow longer turns)",
+                step_limit.unwrap_or_default()
             )));
         }
 
@@ -3645,6 +3711,7 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
             && self.edits_this_turn == 0
             && !halted_by_loop_guard
             && !pure_answer_turn
+            && !self.asked_user_this_turn
         {
             let mut continuation_count = 0usize;
             loop {
@@ -3687,7 +3754,7 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
                                 &nudge_specs,
                                 primary_decision,
                                 reuse_response_chain,
-                                effective_max_steps,
+                                step_limit,
                                 stream_idle,
                             )
                             .await?;
@@ -3710,35 +3777,57 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
             }
         }
 
-        // ── Existing-tests-are-spec guard (quality guards wave 4, fix 1) ──────────────────────
-        // A headless code-change turn whose working diff MODIFIES existing test files is the
-        // xarray-3364 failure shape: the model rewrites test expectations to match its own
-        // behavior, the evaluator restores the pristine tests, and the run fails. Before the turn
-        // completes: stash exactly the test-file modifications (restoring the pristine tests) and
-        // push back ONCE — re-verify against the originals, shrink the fix rather than editing
-        // tests, `git stash pop` only if the issue text genuinely demands a test change. NEW test
-        // files (git status `A`/`??`) never trip it — writing a reproduction test is normal.
+        // ── Existing-tests guard (quality guards wave 4, fix 1; policy in `test_guard`) ───────
+        // A turn that edits existing tests is either following a behavior change the request asked
+        // for or making a failure disappear (the xarray-3364 shape). Edits that hide a failure
+        // (deleted test file, removed assertions, added skip/xfail, an assertion that cannot fail,
+        // changed expectations with no code change behind them, or any change when a person said to
+        // leave the tests alone) are put back (kept as a patch outside the repo, never stashed).
+        // Changed lines of an existing test with a code change behind them stay, and the model is
+        // asked once whether the request changes what they pin down. The diff is taken against the
+        // commit the turn started on, because the harness has the model commit each verified unit
+        // and `git status` is then clean. Armed by `expect_code_change`, an explicit "don't edit
+        // the tests", or "keep the existing tests green" in an unattended run.
         // One-shot by construction (straight-line code, like the empty-diff nudge above); runs
         // BEFORE self-review/autofix so whatever state the model settles on is still checked.
         // Skipped past the soft deadline: no budget for a guard turn (same rationale as the
         // empty-diff nudge gate above).
-        let preserve_existing_tests =
-            self.expect_code_change || session_requires_pristine_existing_tests(&self.transcript);
+        let test_guard_level = test_guard::level(
+            self.expect_code_change,
+            &self.transcript,
+            self.presenter.is_attended(),
+        );
         if self.config.mesh.guard_test_edits
-            && preserve_existing_tests
+            && test_guard_level != test_guard::Level::Off
             && !self.past_turn_deadline()
             && !halted_by_loop_guard
         {
-            let test_edits = modified_test_files_in_tree(Some(self.workspace.root()));
-            if !test_edits.is_empty() && stash_paths(Some(self.workspace.root()), &test_edits) {
-                self.presenter.emit(PresenterEvent::Warning(format!(
-                    "code-change turn modified {} existing test file(s) — stashed the test edits \
-                     and pushing back once: existing tests must keep their original assertions",
-                    test_edits.len()
-                )));
-                let guard = format!(
-                    "{TEST_EDIT_GUARD}\n\nStashed test-file edits:\n- {}",
-                    test_edits.join("\n- ")
+            let root = self.workspace.root();
+            let mut test_edits =
+                test_guard::assess(Some(root), turn_start_head.as_deref(), test_guard_level);
+            let restored = (!test_edits.restore.is_empty())
+                .then(|| {
+                    test_guard::restore_originals(
+                        Some(root),
+                        turn_start_head.as_deref(),
+                        &test_edits.restore_paths(),
+                    )
+                })
+                .flatten();
+            if restored.is_none() {
+                test_edits.restore.clear();
+            }
+            if !test_edits.is_empty() {
+                self.presenter
+                    .emit(PresenterEvent::Warning(test_guard::warning(
+                        test_guard_level,
+                        &test_edits,
+                    )));
+                let guard = test_guard::push_back(
+                    test_guard_level,
+                    &test_edits,
+                    restored.as_deref(),
+                    turn_start_head.as_deref(),
                 );
                 self.push_nudge(guard)?;
                 let guard_specs = self.tool_specs();
@@ -3748,7 +3837,7 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
                         &guard_specs,
                         primary_decision,
                         reuse_response_chain,
-                        effective_max_steps,
+                        step_limit,
                         stream_idle,
                     )
                     .await?;
@@ -3788,14 +3877,10 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
                     || self.last_turn_contract.requires_changed_artifact()));
         let primary_changed_paths =
             changed_paths_from_status(working_tree_status(Some(self.workspace.root())).as_deref());
-        // Overflow compaction can replace the transcript with a shorter summary while the
-        // primary model loop is running. In that case the old start offset is no longer a
-        // valid boundary, and the safe result is "no proof that the migration sweep was
-        // complete" so the bounded audit remains eligible.
-        let primary_turn_messages = self
-            .transcript
-            .get(primary_transcript_start..)
-            .unwrap_or_default();
+        // Compaction inside the primary loop folds part of it into a summary; only what survived
+        // counts as evidence, so a folded sweep reads as "no proof that the migration sweep was
+        // complete" and the bounded audit remains eligible.
+        let primary_turn_messages = self.transcript_since(primary_transcript_start);
         let primary_identifier_matches = completeness_production_identifier_search_matches(
             primary_turn_messages,
             self.workspace.root(),
@@ -3840,7 +3925,7 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
             )?;
             self.transcript
                 .push(Message::system(DIRECT_COMPLETENESS_PROMPT));
-            let audit_transcript_start = self.transcript.len();
+            let audit_transcript_start = self.transcript_mark();
             let review_specs = self.tool_specs();
             let review = self
                 .run_model_loop(
@@ -3848,7 +3933,7 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
                     &review_specs,
                     None,
                     reuse_response_chain,
-                    effective_max_steps,
+                    step_limit,
                     stream_idle,
                 )
                 .await?;
@@ -3859,7 +3944,7 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
             halted_by_loop_guard = review.halted_by_loop_guard;
             hard_guard_abort |= review.hard_guard_abort;
 
-            let audit_messages = &self.transcript[audit_transcript_start..];
+            let audit_messages = self.transcript_since(audit_transcript_start);
             let repository_search_ran = completeness_repository_search_ran(audit_messages);
             let empty_search = completeness_search_reported_no_matches(audit_messages);
             if !repository_search_ran
@@ -3890,7 +3975,7 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
                         &retry_specs,
                         None,
                         reuse_response_chain,
-                        effective_max_steps,
+                        step_limit,
                         stream_idle,
                     )
                     .await?;
@@ -3928,7 +4013,7 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
                         &retry_specs,
                         None,
                         reuse_response_chain,
-                        effective_max_steps,
+                        step_limit,
                         stream_idle,
                     )
                     .await?;
@@ -3945,7 +4030,7 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
             );
             let unresolved_paths = unresolved_completeness_production_paths(
                 &primary_opened_identifier_paths,
-                &self.transcript[audit_transcript_start..],
+                self.transcript_since(audit_transcript_start),
                 self.workspace.root(),
                 &changed_paths,
             );
@@ -3975,7 +4060,7 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
                         &path_specs,
                         None,
                         reuse_response_chain,
-                        effective_max_steps,
+                        step_limit,
                         stream_idle,
                     )
                     .await?;
@@ -4020,7 +4105,7 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
                             &retry_specs,
                             None,
                             reuse_response_chain,
-                            effective_max_steps,
+                            step_limit,
                             stream_idle,
                         )
                         .await?;
@@ -4033,17 +4118,26 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
             }
 
             // The existing-tests guard runs before this audit, but a weaker reviewer can ignore
-            // the audit prompt's "do not modify tests" rule and introduce fresh expectation edits.
-            // There is no later model pass that needs those changes, so restore the original tests
-            // deterministically before patch capture. New tests remain allowed by
-            // `modified_test_files_in_tree`, matching the main guard's contract.
-            if self.config.mesh.guard_test_edits && preserve_existing_tests {
-                let test_edits = modified_test_files_in_tree(Some(self.workspace.root()));
-                if !test_edits.is_empty() && stash_paths(Some(self.workspace.root()), &test_edits) {
+            // the audit prompt's rule against hiding failures in tests and do it anyway. There is
+            // no later model pass that needs those changes, so put the hiding edits back
+            // deterministically before patch capture. Appended tests and expectation edits with a
+            // code change behind them stay, matching the main guard's contract.
+            if self.config.mesh.guard_test_edits && test_guard_level != test_guard::Level::Off {
+                let root = self.workspace.root();
+                let test_edits =
+                    test_guard::assess(Some(root), turn_start_head.as_deref(), test_guard_level);
+                if !test_edits.restore.is_empty()
+                    && test_guard::restore_originals(
+                        Some(root),
+                        turn_start_head.as_deref(),
+                        &test_edits.restore_paths(),
+                    )
+                    .is_some()
+                {
                     self.presenter.emit(PresenterEvent::Warning(format!(
-                        "completeness audit modified {} existing test file(s) — stashed those \
-                         edits so evaluation keeps the original specification",
-                        test_edits.len()
+                        "completeness audit changed {} existing test file(s) in a way that hides \
+                         a failure — restored the originals",
+                        test_edits.restore.len()
                     )));
                 }
             }
@@ -4099,7 +4193,7 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
                     &rv_specs,
                     None,
                     reuse_response_chain,
-                    effective_max_steps,
+                    step_limit,
                     stream_idle,
                 )
                 .await?;
@@ -4190,7 +4284,7 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
                                 &fix_specs,
                                 None,
                                 reuse_response_chain,
-                                effective_max_steps,
+                                step_limit,
                                 stream_idle,
                             )
                             .await?;
@@ -4205,7 +4299,8 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
                         }
                         if fix_outcome.hit_step_cap {
                             self.presenter.emit(PresenterEvent::Warning(format!(
-                                "autofix: inner model loop hit the {max_steps}-step limit"
+                                "autofix: inner model loop hit the {}-step limit",
+                                step_limit.unwrap_or_default()
                             )));
                         }
                     }
@@ -4306,7 +4401,7 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
                     &cont_specs,
                     None,
                     reuse_response_chain,
-                    effective_max_steps,
+                    step_limit,
                     stream_idle,
                 )
                 .await?;
@@ -4343,8 +4438,8 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
             && self.mutations_this_turn == 0
             && !presented_plan
             && !hard_guard_abort;
-        let stop_reason = if self.turn_run_budget_hit {
-            StopReason::BudgetExhausted
+        let stop_reason = if let Some(forced) = self.turn_forced_stop {
+            forced
         } else if produced_nothing {
             // A loop-guard halt has already told the user what happened and that nothing is lost;
             // a second, crash-sounding Error on top of it would bury that. The recorded outcome
@@ -4374,45 +4469,14 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
             tier: decision.tier,
             code_heavy: RouteHints::from_context(prompt, &routing_context).code_heavy,
         });
-        // A channel-backed interactive surface can keep receiving detached auxiliary results after
-        // the main turn is done. Remember that capability before launching the side calls so the
-        // input is never held hostage by recap/suggestion/memory provider latency.
-        let detach_post_turn_work = self.presenter.recap_sink().is_some();
-        if detach_post_turn_work {
-            self.emit_terminal_events(&final_text, stop_reason, context_tokens, &active_model)?;
-        }
-        // A tripped session spend cap ends the turn; optional side calls must not keep spending.
-        let spend_ok = self.session_spend_refusal().is_none();
-        if spend_ok {
-            self.generate_recap(prompt, &final_text, &recap_tasks_before)
-                .await;
-            self.generate_suggestion(prompt, &final_text).await;
-        }
-        // Continual Harness auto-refine gate (`harness.auto_refine = "turns"`, refinement.rs).
-        // Runs inline (unlike recap/suggestion) rather than detaching onto the presenter's sink:
-        // it mutates durable harness state and its own presenter note should land in order with
-        // the turn it concluded, not race a later turn's output.
-        self.auto_refine_after_turns().await;
-        // One-shot/headless mode must await memory persistence before the process exits. In the
-        // interactive TUI, dropping a Tokio JoinHandle detaches (does not cancel) the capture, so
-        // the completed answer and input become usable immediately while persistence finishes.
-        if let Some(handle) = if spend_ok {
-            self.capture_memories(prompt, &final_text).await
-        } else {
-            None
-        } {
-            if detach_post_turn_work {
-                drop(handle);
-            } else {
-                let _ = handle.await;
-            }
-        }
-        if !detach_post_turn_work {
-            // Headless callers await auxiliary memory persistence, so emit their terminal usage
-            // only after those provider calls are in the Store ledger. Keep Done last: JSONL
-            // consumers commonly stop reading at the result event.
-            self.emit_terminal_events(&final_text, stop_reason, context_tokens, &active_model)?;
-        }
+        // The answer is final: every surface gets its result before any optional side call, so a
+        // recap/suggestion/memory provider round-trip never delays the user, a JSONL consumer
+        // reading up to `result`, or a one-shot process exit.
+        self.emit_terminal_events(&final_text, stop_reason, context_tokens, &active_model)?;
+        turn_trace::mark("post-turn side calls: start");
+        self.run_post_turn_side_calls(prompt, &final_text, &recap_tasks_before)
+            .await;
+        turn_trace::mark("post-turn side calls: done");
         // The returned outcome carries the SAME `stop_reason` the presenter was told, so a headless
         // caller (`forge run`, the MCP `forge_chat` tool, a subagent) cannot read a no-output turn
         // as a final answer while the TUI shows it as failed.
@@ -4474,6 +4538,10 @@ fn ask_user_spec() -> ToolSpec {
                             "allow_note": {
                                 "type": "boolean",
                                 "description": "let the user attach an optional note (default true)"
+                            },
+                            "requires_human": {
+                                "type": "boolean",
+                                "description": "only the user may answer this (a secret, money, a destructive or irreversible choice, a matter of taste): it is never delegated to an expert when the user is away (default false)"
                             }
                         },
                         "required": ["question"]
@@ -4519,7 +4587,12 @@ pub fn use_skill_spec(catalog: &forge_skills::Catalog, allow_project: bool) -> T
         .into_iter()
         .map(|(name, desc)| {
             let desc = forge_skills::summarize_description(&desc, SKILL_SUMMARY_CHARS);
-            format!("- {name}: {desc}")
+            // A `paths:` skill is for matching files; say so, since the listing is all the model
+            // sees before it decides to load one.
+            match catalog.skill_paths(&name) {
+                [] => format!("- {name}: {desc}"),
+                paths => format!("- {name}: {desc} (for files: {})", paths.join(", ")),
+            }
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -4542,6 +4615,18 @@ pub fn use_skill_spec(catalog: &forge_skills::Catalog, allow_project: bool) -> T
 
 /// The task-tracking virtual tool name.
 pub const UPDATE_TASKS_TOOL: &str = "update_tasks";
+
+/// `FORGE_SYSTEM` without its task-list bullet, for `[harness] task_tool = false`.
+pub(crate) fn strip_task_bullet(system: &str) -> String {
+    const START: &str = "- For any non-trivial task, make a short plan";
+    const NEXT: &str = "\n- Make the smallest change";
+    match (system.find(START), system.find(NEXT)) {
+        (Some(start), Some(next)) if start < next => {
+            format!("{}{}", &system[..start], &system[next + 1..])
+        }
+        _ => system.to_string(),
+    }
+}
 
 /// Parse the `update_tasks` arguments into a task list (tolerant of missing/loose fields).
 /// Shared by the in-process intercept and the CLI-bridge `mcp-serve` handler.
@@ -4844,6 +4929,25 @@ where
     stream_with_first_event_timeout(fut, activity, active_tools, idle, idle).await
 }
 
+/// The first-event deadline for a call: the configured one (clamped to the idle window, as
+/// `stream_with_first_event_timeout` documents), raised to the provider's prefill allowance for a
+/// prompt of `prompt_tokens`. Only a model that prefills multi-million-token prompts silently has
+/// an allowance; for every other model this is the configured deadline unchanged.
+pub(crate) fn first_event_deadline(
+    model: &str,
+    idle: std::time::Duration,
+    configured_secs: u64,
+    prompt_tokens: u64,
+) -> std::time::Duration {
+    let configured = std::time::Duration::from_secs(configured_secs);
+    let base = if configured.is_zero() || configured >= idle {
+        idle
+    } else {
+        configured
+    };
+    forge_provider::prefill_allowance(model, prompt_tokens).map_or(base, |a| base.max(a))
+}
+
 /// [`stream_with_idle_timeout`] with a separate, tighter deadline for the *first* event. A model
 /// that never starts (dead gateway, queued request) otherwise burns the whole idle window — 180s
 /// by default — before failover; an established stream keeps the longer `idle` tolerance. Any
@@ -4866,7 +4970,9 @@ where
     if idle.is_zero() {
         return fut.await;
     }
-    let first_event = if first_event.is_zero() || first_event >= idle {
+    // A first-event window longer than `idle` is deliberate (a multi-million-token prefill, see
+    // `first_event_deadline`); only zero falls back to the idle window.
+    let first_event = if first_event.is_zero() {
         idle
     } else {
         first_event
@@ -4904,10 +5010,7 @@ where
                     } else {
                         "stream stalled"
                     };
-                    return Err(forge_provider::ProviderError::Unavailable(format!(
-                        "{what} — no data for {}s",
-                        effective_idle.as_secs()
-                    )));
+                    return Err(crate::droid_loop::stall_error(what, effective_idle.as_secs()));
                 }
             }
         }
@@ -5078,17 +5181,42 @@ pub fn test_cwd_guard(target: &std::path::Path) -> TestCwdGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_guard::{
+        prompt_requires_pristine_existing_tests, session_requires_pristine_existing_tests,
+        PRISTINE_TEST_GUIDANCE,
+    };
     use forge_mesh::HeuristicRouter;
     use forge_provider::MockProvider;
     use forge_tui::HeadlessPresenter;
     use forge_types::SideEffect;
     use std::sync::{Arc, Mutex};
 
+    #[path = "ask_user_no_nudge.rs"]
+    mod ask_user_no_nudge_tests;
+    #[path = "expert_question.rs"]
+    mod expert_question_tests;
     #[path = "mid_intent.rs"]
     mod mid_intent_tests;
 
+    #[path = "bridge_trace.rs"]
+    mod bridge_trace_tests;
+    #[path = "session_slash_controls.rs"]
+    mod session_slash_controls_tests;
+    #[cfg(unix)]
+    #[path = "shell_diagnosis.rs"]
+    mod shell_diagnosis_tests;
+
     #[path = "compaction_summary.rs"]
     mod compaction_summary_tests;
+
+    #[path = "recall.rs"]
+    mod recall_tests;
+
+    #[path = "checkpoint.rs"]
+    mod checkpoint_tests;
+
+    #[path = "transcript_mark.rs"]
+    mod transcript_mark_tests;
 
     #[path = "pinned_context.rs"]
     mod pinned_context_tests;
@@ -5108,8 +5236,31 @@ mod tests {
     #[path = "deferred_dispatch.rs"]
     mod deferred_dispatch_tests;
 
+    #[path = "control_tools.rs"]
+    mod control_tools_tests;
+
+    #[path = "detached_agents.rs"]
+    mod detached_agents_tests;
+    #[path = "mcp_elicitation.rs"]
+    mod mcp_elicitation_tests;
+    #[path = "placeholder_args.rs"]
+    mod placeholder_args_tests;
+    #[path = "scouts.rs"]
+    mod scouts_tests;
+    #[path = "subagent_schema.rs"]
+    mod subagent_schema_tests;
+
     #[path = "completeness_gate.rs"]
     mod completeness_gate_tests;
+
+    #[path = "test_guard.rs"]
+    mod test_guard_tests;
+
+    #[path = "migration_guidance.rs"]
+    mod migration_guidance_tests;
+
+    #[path = "batched_read_denial.rs"]
+    mod batched_read_denial_tests;
 
     #[path = "phantom_edit.rs"]
     mod phantom_edit_tests;
@@ -5117,11 +5268,19 @@ mod tests {
     #[path = "no_op_turn.rs"]
     mod no_op_turn_tests;
 
+    #[path = "outage_drill.rs"]
+    mod outage_drill_tests;
+    #[path = "turn_end_reason.rs"]
+    mod turn_end_reason_tests;
+
     #[path = "bridge_stall.rs"]
     mod bridge_stall_tests;
 
     #[path = "bridge_context.rs"]
     mod bridge_context_tests;
+
+    #[path = "startup_overlap.rs"]
+    mod startup_overlap_tests;
 
     #[path = "stream_idle_hint.rs"]
     mod stream_idle_hint_tests;
@@ -5144,6 +5303,15 @@ mod tests {
     #[path = "rewind_seq_space.rs"]
     mod rewind_seq_space_tests;
 
+    #[path = "rewind_menu.rs"]
+    mod rewind_menu_tests;
+
+    #[path = "prompt_answers.rs"]
+    mod prompt_answers_tests;
+
+    #[path = "approvals_learn.rs"]
+    mod approvals_learn_tests;
+
     #[path = "tool_marks.rs"]
     mod tool_marks_tests;
 
@@ -5156,11 +5324,20 @@ mod tests {
     #[path = "stall_guard.rs"]
     mod stall_guard_tests;
 
+    #[path = "progress_supervision.rs"]
+    mod progress_supervision_tests;
+
+    #[path = "text_tool_call.rs"]
+    mod text_tool_call_tests;
+
     #[path = "silence_guard.rs"]
     mod silence_guard_tests;
 
     #[path = "shell_batching.rs"]
     mod shell_batching_tests;
+
+    #[path = "shell_live_tail.rs"]
+    mod shell_live_tail_tests;
 
     #[path = "live_cost.rs"]
     mod live_cost_tests;
@@ -5168,8 +5345,20 @@ mod tests {
     #[path = "plan_shell.rs"]
     mod plan_shell_tests;
 
+    #[path = "ask_read_only_shell.rs"]
+    mod ask_read_only_shell_tests;
+
+    #[path = "turn_grant.rs"]
+    mod turn_grant_tests;
+
     #[path = "security_floor.rs"]
     mod security_floor_tests;
+
+    #[path = "eval_kernel.rs"]
+    mod eval_kernel_tests;
+
+    #[path = "user_shell.rs"]
+    mod user_shell_tests;
 
     #[path = "worktree_scope.rs"]
     mod worktree_scope_tests;
@@ -5195,14 +5384,40 @@ mod tests {
     #[path = "hooks_parity.rs"]
     mod hooks_parity_tests;
 
+    #[path = "hooks_events.rs"]
+    mod hooks_events_tests;
+
     #[path = "spend_guard.rs"]
     mod spend_guard_tests;
 
     #[path = "harness_profile.rs"]
     mod harness_profile_tests;
 
+    #[path = "stop_integrity.rs"]
+    mod stop_integrity_tests;
+
+    #[path = "droid_loop.rs"]
+    mod droid_loop_tests;
+    #[path = "hashline_edit.rs"]
+    mod hashline_edit_tests;
+
     #[path = "goal_evaluator.rs"]
     mod goal_evaluator_tests;
+
+    #[path = "goal_contract.rs"]
+    mod goal_contract_tests;
+
+    #[path = "goal_qa.rs"]
+    mod goal_qa_tests;
+
+    #[path = "goal_relay.rs"]
+    mod goal_relay_session_tests;
+
+    #[path = "advisor.rs"]
+    mod advisor_tests;
+
+    #[path = "expert.rs"]
+    mod expert_tests;
 
     #[test]
     fn inheritable_prior_tier_reads_latest_active_routing_decision() {
@@ -5708,97 +5923,6 @@ mod tests {
     }
 
     #[test]
-    fn polling_with_changing_output_is_not_a_doom_loop() {
-        let mut t = ToolFailureTracker::new();
-        for i in 0..6 {
-            assert!(
-                t.record_call("shell", "{\"cmd\":\"poll\"}").is_none(),
-                "call {i}"
-            );
-            t.note_result("shell", "{\"cmd\":\"poll\"}", &format!("state {i}"));
-        }
-        let mut same = ToolFailureTracker::new();
-        let mut tripped = false;
-        for _ in 0..4 {
-            tripped |= same.record_call("shell", "{}").is_some();
-            same.note_result("shell", "{}", "unchanged");
-        }
-        assert!(tripped, "identical results still trip the guard");
-    }
-
-    #[test]
-    fn tool_failure_tracker_trips_at_threshold() {
-        let mut tracker = ToolFailureTracker::new();
-
-        assert!(tracker
-            .record_failure("read_file", "permission denied")
-            .is_none());
-        assert!(tracker
-            .record_failure("read_file", "permission denied")
-            .is_none());
-        let warning = tracker
-            .record_failure("read_file", "permission denied")
-            .expect("third matching failure should trip");
-
-        assert!(warning.contains("stuck: `read_file` failed 3 times"));
-        assert!(warning.contains("Permission"));
-    }
-
-    #[test]
-    fn tool_failure_tracker_resets_on_success() {
-        let mut tracker = ToolFailureTracker::new();
-
-        assert!(tracker
-            .record_failure("edit_file", "invalid patch")
-            .is_none());
-        assert!(tracker
-            .record_failure("edit_file", "invalid patch")
-            .is_none());
-        tracker.record_success("edit_file");
-        assert!(tracker
-            .record_failure("edit_file", "invalid patch")
-            .is_none());
-        assert!(tracker
-            .record_failure("edit_file", "invalid patch")
-            .is_none());
-    }
-
-    #[test]
-    fn doom_loop_tracker_trips_consecutive() {
-        let mut tracker = ToolFailureTracker::new();
-
-        assert!(tracker
-            .record_call("shell", r#"{"command":"cargo check"}"#)
-            .is_none());
-        assert!(tracker
-            .record_call("shell", r#"{"command":"cargo check"}"#)
-            .is_none());
-        let warning = tracker
-            .record_call("shell", r#"{"command":"cargo check"}"#)
-            .expect("third identical call should trip");
-
-        assert!(warning.contains("doom-loop: `shell` called identically 3 times"));
-    }
-
-    #[test]
-    fn doom_loop_resets_on_different_call() {
-        let mut tracker = ToolFailureTracker::new();
-
-        assert!(tracker
-            .record_call("read_file", r#"{"path":"a"}"#)
-            .is_none());
-        assert!(tracker
-            .record_call("read_file", r#"{"path":"b"}"#)
-            .is_none());
-        assert!(tracker
-            .record_call("read_file", r#"{"path":"a"}"#)
-            .is_none());
-        assert!(tracker
-            .record_call("read_file", r#"{"path":"a"}"#)
-            .is_none());
-    }
-
-    #[test]
     fn fit_messages_keeps_everything_when_it_fits() {
         let msgs = vec![
             Message::system("rules"),
@@ -5997,6 +6121,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_wildcard_system_prompt_replaces_the_base_prompt_for_every_provider() {
+        let provider = Arc::new(FlakyProvider {
+            bad: std::collections::HashSet::new(),
+            err: rate_limited,
+        });
+        let router = Arc::new(FixedRouter {
+            model: "kimi::k3".into(),
+            fallbacks: vec![],
+        });
+        let mut config = Config::default();
+        config
+            .system_prompt_overrides
+            .insert("*".to_string(), "YOU ARE A PYTHON EXPERT".to_string());
+        config
+            .system_prompt_overrides
+            .insert("kimi".to_string(), "CUSTOM KIMI PROMPT".to_string());
+        let session = Session::start(
+            Arc::new(Store::open_in_memory().unwrap()),
+            provider,
+            router,
+            ToolRegistry::with_core_tools_in(test_workspace()),
+            Box::new(HeadlessPresenter::new(false)),
+            config,
+            test_workspace().to_str().expect("workspace path is UTF-8"),
+        )
+        .unwrap();
+
+        let msgs = session.transcript_with_preamble_and_tools("m", &[]);
+        assert_eq!(msgs[0].content, "YOU ARE A PYTHON EXPERT");
+        assert!(msgs[1].content.contains("<env>"), "env block still present");
+        let msgs = session.transcript_with_preamble_and_tools("kimi::k3", &[]);
+        assert_eq!(
+            msgs[0].content, "CUSTOM KIMI PROMPT",
+            "a provider entry wins"
+        );
+    }
+
     #[tokio::test]
     async fn readonly_batch_runs_concurrently_and_preserves_order() {
         let provider = Arc::new(FlakyProvider {
@@ -6063,10 +6225,15 @@ mod tests {
         attended: bool,
         /// What `ask` returns; empty falls back to the first option (the old deterministic default).
         ask_answer: String,
+        /// Every stored end reason the session handed to the surface.
+        end_reasons: Arc<Mutex<Vec<String>>>,
     }
     impl Presenter for CapturePresenter {
         fn emit(&mut self, event: PresenterEvent) {
             self.events.lock().unwrap().push(event);
+        }
+        fn turn_end_reason(&mut self, reason: &str) {
+            self.end_reasons.lock().unwrap().push(reason.to_string());
         }
         fn confirm(
             &mut self,
@@ -7121,6 +7288,11 @@ mod tests {
         config.hooks = vec![forge_config::HookConfig {
             event: forge_config::HookEvent::Stop,
             kind: Default::default(),
+            if_rule: None,
+            url: None,
+            headers: Default::default(),
+            allowed_env_vars: Vec::new(),
+            run_async: false,
             matcher: None,
             command: command.into(),
             prompt: None,
@@ -7211,7 +7383,8 @@ mod tests {
     }
 
     /// Always issues the exact same tool call (a fresh id each time, but identical name + args, so
-    /// `tool_batch_signature` sees a repeat). Models a stuck model re-reading the same file forever.
+    /// the progress ledger sees a repeat with identical results). Models a stuck model re-reading
+    /// the same file forever.
     struct DoomLoopProvider;
     #[async_trait::async_trait]
     impl Provider for DoomLoopProvider {
@@ -7240,11 +7413,14 @@ mod tests {
 
     #[tokio::test]
     async fn doom_loop_halts_a_model_repeating_the_same_call() {
-        // The doom-loop guard must stop a model that emits the EXACT same tool call step after step
-        // (identical args → identical result → no progress) rather than burning the whole step budget
-        // + quota. It nudges once to change approach, then halts loudly if the repeat continues.
+        // The progress ledger must stop a model that emits the EXACT same tool call step after step
+        // (identical args → identical result → no progress) rather than burning quota without
+        // bound. It nudges once to change approach, then stops cleanly if the repeat continues.
         let store = Arc::new(Store::open_in_memory().unwrap());
-        let capture = CapturePresenter::default();
+        let capture = CapturePresenter {
+            attended: true,
+            ..Default::default()
+        };
         let events = capture.events.clone();
         let mut session = Session::start(
             Arc::clone(&store),
@@ -7269,23 +7445,32 @@ mod tests {
                 _ => None,
             })
             .collect();
-        // The guard fired: first a "change approach" nudge, then a loud halt — assert the halt so we
-        // know it actually STOPPED the loop (not merely nudged and then hit the step cap).
+        // The ledger fired: first a "change approach" nudge, then a clean stop — assert the stop so
+        // we know it actually ENDED the loop (not merely nudged it).
         assert!(
             warnings
                 .iter()
-                .any(|w| w.contains("kept repeating the same tool call")),
-            "the doom-loop guard should halt a repeating model; warnings: {warnings:?}"
+                .any(|w| w.contains("progress check (cycle)")),
+            "the nudge came first; warnings: {warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("Stopped: the same calls returning the same results")),
+            "the ledger should stop a repeating model; warnings: {warnings:?}"
         );
     }
 
     #[tokio::test]
     async fn doom_loop_halt_is_not_restarted_by_empty_diff_recovery() {
-        // A hard loop halt is terminal for this turn. The outer empty-diff recovery must not treat
-        // it as an ordinary model sign-off and start fresh model loops with reset guard state.
+        // A stall stop is terminal for this turn. The outer empty-diff recovery must not treat
+        // it as an ordinary model sign-off and start fresh model loops.
         let dir = clean_git_repo();
         let store = Arc::new(Store::open_in_memory().unwrap());
-        let capture = CapturePresenter::default();
+        let capture = CapturePresenter {
+            attended: true,
+            ..Default::default()
+        };
         let events = capture.events.clone();
         let mut session = Session::start(
             Arc::clone(&store),
@@ -7319,16 +7504,16 @@ mod tests {
         assert_eq!(
             warnings
                 .iter()
-                .filter(|message| message.contains("kept repeating the same tool call"))
+                .filter(|message| message.contains("Stopped:"))
                 .count(),
             1,
-            "a hard loop halt must be surfaced once; warnings: {warnings:?}"
+            "a stall stop must be surfaced once; warnings: {warnings:?}"
         );
         assert!(
             !warnings
                 .iter()
                 .any(|message| message.contains("empty diff")),
-            "empty-diff recovery must not restart a loop-guard halt; warnings: {warnings:?}"
+            "empty-diff recovery must not restart a stall stop; warnings: {warnings:?}"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -7336,9 +7521,12 @@ mod tests {
     #[tokio::test]
     async fn doom_loop_halt_is_not_restarted_by_blocking_stop_hook() {
         // Stop hooks still run for lifecycle observation, but a blocking hook cannot override a
-        // hard model-loop halt and re-enter the same guarded turn with fresh counters.
+        // stall stop and re-enter the same guarded turn.
         let store = Arc::new(Store::open_in_memory().unwrap());
-        let capture = CapturePresenter::default();
+        let capture = CapturePresenter {
+            attended: true,
+            ..Default::default()
+        };
         let events = capture.events.clone();
         let mut config = stop_hook_config("exit 2");
         config.recap.enabled = false;
@@ -7371,24 +7559,24 @@ mod tests {
         assert_eq!(
             warnings
                 .iter()
-                .filter(|message| message.contains("kept repeating the same tool call"))
+                .filter(|message| message.contains("Stopped:"))
                 .count(),
             1,
-            "a blocking Stop hook must not restart a hard loop halt; warnings: {warnings:?}"
+            "a blocking Stop hook must not restart a stall stop; warnings: {warnings:?}"
         );
         assert!(
             !warnings
                 .iter()
                 .any(|message| message.contains("stop hook requested continuation")),
-            "a hard loop halt must override Stop-hook continuation; warnings: {warnings:?}"
+            "a stall stop must override Stop-hook continuation; warnings: {warnings:?}"
         );
     }
 
     /// Alternates two DIFFERENT calls forever: a failing read of a missing path, then a succeeding
-    /// read of a real file. Neither the consecutive doom-loop (each step differs from the one before)
-    /// NOR the failure-loop (the interleaved success clears the read_file failure streak) can see it —
-    /// only the oscillation window catches the A,B,A,B cycle. Models the real bug where a model
-    /// alternated an empty failing `shell({})` with a trivial `ls -la`, looping until timeout.
+    /// read of a real file. No two consecutive steps are alike and the interleaved success breaks
+    /// the failure streak — only the cycle window catches the A,B,A,B pattern. Models the real bug
+    /// where a model alternated an empty failing `shell({})` with a trivial `ls -la`, looping
+    /// until timeout.
     struct OscillatingProvider {
         calls: std::sync::atomic::AtomicUsize,
     }
@@ -7428,11 +7616,14 @@ mod tests {
     #[tokio::test]
     async fn doom_loop_halts_a_model_oscillating_between_two_calls() {
         // Regression for the alternation-evasion bug: a model that ping-pongs between a failing call
-        // and a succeeding one evades BOTH the consecutive doom-loop (no two steps alike) and the
-        // failure-loop (the success clears the failure streak), so without the oscillation window it
-        // runs to the step cap / timeout. The guard must still halt it.
+        // and a succeeding one evades a consecutive-repeat check (no two steps alike) and a
+        // failure streak (the success clears it), so without the cycle window it runs until
+        // something external ends it. The ledger must still stop it.
         let store = Arc::new(Store::open_in_memory().unwrap());
-        let capture = CapturePresenter::default();
+        let capture = CapturePresenter {
+            attended: true,
+            ..Default::default()
+        };
         let events = capture.events.clone();
         let mut session = Session::start(
             Arc::clone(&store),
@@ -7461,9 +7652,9 @@ mod tests {
         assert!(
             warnings
                 .iter()
-                .any(|w| w.contains("kept alternating between the same tool calls")),
-            "the oscillation guard should halt a model ping-ponging between two calls with an \
-             ALTERNATING-specific message; warnings: {warnings:?}"
+                .any(|w| w.contains("Stopped: the same calls returning the same results")),
+            "the cycle window should stop a model ping-ponging between two calls; warnings: \
+             {warnings:?}"
         );
     }
 
@@ -7514,8 +7705,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_identical_observation_between_differing_actions_is_progress_not_a_loop() {
-        // Regression: the oscillation guard counted only how often ONE signature recurred in the
-        // window, so a productive tap/ui/tap/ui flow tripped it on the repeated `ui` alone — the
+        // Regression: a cycle check that counted only how often ONE call recurred in the window
+        // tripped a productive tap/ui/tap/ui flow on the repeated `ui` alone — the
         // observation is necessarily identical, while every tap differed. Driving a device or a
         // browser cannot be done without looking between actions, so this must not fire.
         let store = Arc::new(Store::open_in_memory().unwrap());
@@ -7544,17 +7735,17 @@ mod tests {
                 PresenterEvent::Warning(w) | PresenterEvent::Error(w) => Some(w.clone()),
                 _ => None,
             })
-            .filter(|w| w.contains("alternating") || w.contains("repeated the same tool call"))
+            .filter(|w| w.contains("(cycle)") || w.contains("the same calls returning"))
             .collect();
         assert!(
             complaints.is_empty(),
-            "an act-observe workflow was flagged as a loop: {complaints:?}"
+            "an act-observe workflow was flagged as a cycle: {complaints:?}"
         );
     }
 
-    /// Reads a UNIQUE non-existent path each call. Every call fails the same WAY (`NotFound`) but with
-    /// DIFFERENT args, so the identical-call doom-loop never fires — only the failure-loop guard,
-    /// which tracks failures by (tool, error-kind) across the turn, can catch it.
+    /// Reads a UNIQUE non-existent path each call. Every call fails the same WAY (`NotFound`) but
+    /// with DIFFERENT args, so no call repeats — only the failure lane, which counts consecutive
+    /// steps in which every call failed, can catch it.
     struct FailureLoopProvider {
         calls: std::sync::atomic::AtomicUsize,
     }
@@ -7586,11 +7777,14 @@ mod tests {
 
     #[tokio::test]
     async fn failure_loop_halts_a_model_failing_the_same_way() {
-        // The failure-loop guard must stop a model that keeps hitting the same KIND of error with
-        // different arguments (edits that never match, reads of paths that don't exist) — which the
-        // identical-call doom-loop can't see, because the call signature keeps changing.
+        // The failure lane must stop a model that keeps hitting errors with different arguments
+        // (edits that never match, reads of paths that don't exist), which an identical-call
+        // check can't see, because the call signature keeps changing.
         let store = Arc::new(Store::open_in_memory().unwrap());
-        let capture = CapturePresenter::default();
+        let capture = CapturePresenter {
+            attended: true,
+            ..Default::default()
+        };
         let events = capture.events.clone();
         let mut session = Session::start(
             Arc::clone(&store),
@@ -7612,18 +7806,26 @@ mod tests {
             .unwrap()
             .iter()
             .filter_map(|e| match e {
-                PresenterEvent::Warning(w) => Some(w.clone()),
+                PresenterEvent::Warning(w) | PresenterEvent::Error(w) => Some(w.clone()),
                 _ => None,
             })
             .collect();
         assert!(
-            warnings.iter().any(|w| w.contains("kept failing") && w.contains("after a nudge")),
-            "the failure-loop guard should halt a model failing the same way; warnings: {warnings:?}"
+            warnings
+                .iter()
+                .any(|w| w.contains("progress check (failure)")),
+            "the nudge came first; warnings: {warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("Stopped: the same calls failing")),
+            "the failure lane should stop a model failing the same way; warnings: {warnings:?}"
         );
     }
 
     #[test]
-    fn auxiliary_calls_escape_explicit_subscription_pin() {
+    fn auxiliary_calls_stay_on_an_explicit_pin() {
         let mut config = Config::default();
         config.mesh.models.insert(
             TaskTier::Trivial.as_str().to_string(),
@@ -7640,8 +7842,74 @@ mod tests {
             test_workspace().to_str().expect("workspace path is UTF-8"),
         )
         .unwrap();
-        let mut live_catalog = ModelCatalog::new(vec!["ollama::qwen3:4b".into()]);
-        session.set_catalog(Some(live_catalog.clone()));
+        session.set_catalog(Some(ModelCatalog::new(vec!["ollama::qwen3:4b".into()])));
+        let pinned = forge_mesh::RoutingDecision {
+            effort: None,
+            tier: TaskTier::Trivial,
+            model: "inferhub::cb/deepseek-v4.1-flash".into(),
+            rationale: "explicit pin".into(),
+            fallbacks: vec![],
+            pinned: true,
+            unroutable: false,
+        };
+        let routed = forge_mesh::RoutingDecision {
+            pinned: false,
+            model: "codex-oauth::gpt-5.6-sol".into(),
+            ..pinned.clone()
+        };
+        assert_eq!(
+            session.auxiliary_model(&pinned),
+            "inferhub::cb/deepseek-v4.1-flash",
+            "a pinned run's side calls (shell diagnosis, recap, memory) stay on the pin"
+        );
+        assert_eq!(
+            session.post_turn_auxiliary_model(&pinned).as_deref(),
+            Some("inferhub::cb/deepseek-v4.1-flash")
+        );
+        assert_eq!(session.auxiliary_model(&routed), "codex-oauth::gpt-5.6-sol");
+
+        session.pin_model(Some("inferhub::glm-5.3-flash".into()));
+        assert_eq!(
+            session.auxiliary_model(&routed),
+            "inferhub::glm-5.3-flash",
+            "the in-session /model pin is a pin too, even though the router does not see it"
+        );
+        session.pin_model(None);
+
+        for subscription in ["claude-cli::sonnet", "codex-oauth::gpt-5.6-sol"] {
+            let pinned_subscription = forge_mesh::RoutingDecision {
+                model: subscription.into(),
+                ..pinned.clone()
+            };
+            assert_eq!(
+                session.post_turn_auxiliary_model(&pinned_subscription),
+                None,
+                "a subscription pin skips optional side work rather than spend its plan, launch \
+                 another CLI agent or leave its pin ({subscription})"
+            );
+        }
+    }
+
+    #[test]
+    fn pin_failover_lets_side_calls_escape_the_pin_as_before() {
+        let mut config = Config::default();
+        config.mesh.pin_failover = true;
+        config.mesh.models.insert(
+            TaskTier::Trivial.as_str().to_string(),
+            forge_config::OneOrMany::Many(vec!["ollama::qwen3:4b".into()]),
+        );
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mut session = Session::start(
+            store,
+            Arc::new(MockProvider),
+            Arc::new(HeuristicRouter::new(config.clone())),
+            ToolRegistry::with_core_tools_in(test_workspace()),
+            Box::new(HeadlessPresenter::new(false)),
+            config,
+            test_workspace().to_str().expect("workspace path is UTF-8"),
+        )
+        .unwrap();
+        session.set_catalog(Some(ModelCatalog::new(vec!["ollama::qwen3:4b".into()])));
         let pinned = forge_mesh::RoutingDecision {
             effort: None,
             tier: TaskTier::Trivial,
@@ -7651,36 +7919,12 @@ mod tests {
             pinned: true,
             unroutable: false,
         };
-        let routed = forge_mesh::RoutingDecision {
-            effort: None,
-            pinned: false,
-            ..pinned.clone()
-        };
         assert_eq!(session.auxiliary_model(&pinned), "ollama::qwen3:4b");
-        assert_eq!(session.auxiliary_model(&routed), "codex-oauth::gpt-5.6-sol");
+        session.set_catalog(Some(ModelCatalog::new(vec![
+            "groq::llama-3.1-8b-instant".into()
+        ])));
         assert_eq!(
-            session.post_turn_auxiliary_model(&pinned).as_deref(),
-            Some("ollama::qwen3:4b"),
-            "a lightweight configured model remains suitable for optional side calls"
-        );
-
-        let pinned_again = pinned.clone();
-        let claude_bridge = forge_mesh::RoutingDecision {
-            effort: None,
-            model: "claude-cli::sonnet".into(),
-            pinned: false,
-            ..pinned
-        };
-        assert_eq!(
-            session.post_turn_auxiliary_model(&claude_bridge),
-            None,
-            "a completed turn must not launch another full CLI agent for optional side work"
-        );
-
-        live_catalog = ModelCatalog::new(vec!["groq::llama-3.1-8b-instant".into()]);
-        session.set_catalog(Some(live_catalog));
-        assert_eq!(
-            session.auxiliary_model(&pinned_again),
+            session.auxiliary_model(&pinned),
             "codex-oauth::gpt-5.6-sol",
             "a local server absent from the discovered catalog is not used; fall back to the pin"
         );
@@ -7890,9 +8134,8 @@ mod tests {
     }
 
     /// Yields TWO read_file calls (a concurrent read-only batch) with DIFFERENT missing paths every
-    /// step — so the identical-call doom-loop never fires (signature changes) and, before the fix,
-    /// the concurrent batch path didn't feed the failure-loop guard either, letting it burn to the
-    /// step cap. The failure-loop guard must now catch it.
+    /// step — so no call repeats (the signature changes). The concurrent batch path must feed the
+    /// ledger exactly as the serial path does, or this burns until something external stops it.
     struct ConcurrentFailureProvider {
         calls: std::sync::atomic::AtomicUsize,
     }
@@ -7926,10 +8169,13 @@ mod tests {
     #[tokio::test]
     async fn concurrent_batch_failure_loop_is_caught() {
         // Regression for the concurrent-batch failure-tracking gap: two read_file calls run as a
-        // concurrent read-only batch, both NotFound, different paths each step. Must halt via the
-        // failure-loop guard, not run to the step cap.
+        // concurrent read-only batch, both NotFound, different paths each step. Must stop via the
+        // failure lane, not run on.
         let store = Arc::new(Store::open_in_memory().unwrap());
-        let capture = CapturePresenter::default();
+        let capture = CapturePresenter {
+            attended: true,
+            ..Default::default()
+        };
         let events = capture.events.clone();
         let mut session = Session::start(
             Arc::clone(&store),
@@ -7951,20 +8197,20 @@ mod tests {
             .unwrap()
             .iter()
             .filter_map(|e| match e {
-                PresenterEvent::Warning(w) => Some(w.clone()),
+                PresenterEvent::Warning(w) | PresenterEvent::Error(w) => Some(w.clone()),
                 _ => None,
             })
             .collect();
         assert!(
             warnings
                 .iter()
-                .any(|w| w.contains("kept failing") && w.contains("after a nudge")),
-            "the failure-loop guard must catch a concurrent batch failing the same way; warnings: {warnings:?}"
+                .any(|w| w.contains("Stopped: the same calls failing")),
+            "the failure lane must catch a concurrent batch failing the same way; warnings: {warnings:?}"
         );
     }
 
     /// Yields the SAME two successful read-only calls every step (a concurrent batch with a constant
-    /// signature) — trips the doom-loop, not the failure-loop. Used to prove the nudge is delivered.
+    /// signature) — trips the cycle lane, not the failure lane. Used to prove the nudge is delivered.
     struct ConcurrentRepeatProvider;
     #[async_trait::async_trait]
     impl Provider for ConcurrentRepeatProvider {
@@ -7994,16 +8240,18 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_batch_doom_nudge_is_delivered_to_the_model() {
-        // Regression: the doom-loop nudge is pushed to pending_hints, but the concurrent read-only
-        // batch path didn't drain them — so the model was halted "after a nudge" it never saw. The
-        // nudge must reach the transcript.
+        // Regression: a concurrent read-only batch must feed the ledger like any other step, and the
+        // nudge it earns must reach the transcript so the model sees it before being stopped.
         let store = Arc::new(Store::open_in_memory().unwrap());
         let mut session = Session::start(
             Arc::clone(&store),
             Arc::new(ConcurrentRepeatProvider),
             Arc::new(HeuristicRouter::new(Config::default())),
             ToolRegistry::with_core_tools_in(test_workspace()),
-            Box::new(HeadlessPresenter::new(false)),
+            Box::new(CapturePresenter {
+                attended: true,
+                ..Default::default()
+            }),
             Config::default(),
             test_workspace().to_str().expect("workspace path is UTF-8"),
         )
@@ -8013,13 +8261,14 @@ mod tests {
 
         assert!(
             session.transcript.iter().any(|m| m.role == Role::System
-                && m.content.contains("cycled through the same tool calls")),
-            "the doom-loop nudge must be delivered to the transcript on the concurrent batch path"
+                && m.content.contains("Progress check from Forge")
+                && m.content.contains("ran 3 times with identical results")),
+            "the cycle nudge must be delivered to the transcript on the concurrent batch path"
         );
     }
 
-    /// Yields a tool call every single step forever (unique args so no doom/failure guard fires) —
-    /// only the step cap can stop it.
+    /// Yields a tool call every single step forever (unique args, every result new) — only an
+    /// explicit step limit, a spend ceiling or the idle stop can end it.
     struct EndlessToolProvider {
         calls: Arc<std::sync::atomic::AtomicUsize>,
         input_tokens: u64,
@@ -8079,8 +8328,8 @@ mod tests {
                 content: "still working".into(),
                 tool_calls: vec![ToolCall {
                     id: new_id(),
-                    // A real successful read each step with a UNIQUE range → no doom/failure guard,
-                    // forcing the step cap to be the thing that stops the turn.
+                    // A real successful read each step with a UNIQUE range whose result is new, so
+                    // nothing structural fires and only a limit can stop the turn.
                     name: "read_file".into(),
                     args: serde_json::json!({"path": "Cargo.toml", "start_line": n + 1, "end_line": n + 1}),
                 }],
@@ -8088,50 +8337,6 @@ mod tests {
                     input_tokens: self.input_tokens,
                     output_tokens: self.output_tokens,
                     cached_input_tokens: self.cached_input_tokens,
-                    ..Usage::default()
-                },
-                quotas: Vec::new(),
-            })
-        }
-    }
-
-    /// Wants a tool call for the first `tool_steps` responses, then answers with plain text —
-    /// so a turn that is allowed to run past the soft cap finishes on its own.
-    struct FiniteToolProvider {
-        calls: Arc<std::sync::atomic::AtomicUsize>,
-        tool_steps: usize,
-    }
-
-    #[async_trait::async_trait]
-    impl Provider for FiniteToolProvider {
-        async fn complete(
-            &self,
-            _model: &str,
-            _messages: &[Message],
-            _tools: &[ToolSpec],
-            _on_event: &mut forge_provider::EventSink<'_>,
-        ) -> Result<forge_provider::ModelResponse, forge_provider::ProviderError> {
-            use forge_types::{new_id, ToolCall, Usage};
-            let n = self
-                .calls
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let tool_calls = if n < self.tool_steps {
-                vec![ToolCall {
-                    id: new_id(),
-                    name: "read_file".into(),
-                    args: serde_json::json!({"path": "Cargo.toml", "start_line": 1, "end_line": 1}),
-                }]
-            } else {
-                Vec::new()
-            };
-            Ok(forge_provider::ModelResponse {
-                reasoning: String::new(),
-                reasoning_items: Vec::new(),
-                content: "all done".into(),
-                tool_calls,
-                usage: Usage {
-                    input_tokens: 3,
-                    output_tokens: 1,
                     ..Usage::default()
                 },
                 quotas: Vec::new(),
@@ -8150,50 +8355,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn headless_continues_past_the_soft_cap_and_finishes() {
-        // An unattended turn must NOT die at the soft cap: it warns once and runs to completion
-        // well inside the hard ceiling.
-        let store = Arc::new(Store::open_in_memory().unwrap());
-        let capture = CapturePresenter::default();
-        let events = capture.events.clone();
-        let mut config = Config::default();
-        config.mesh.max_steps = 2;
-        config.mesh.max_steps_unattended = 50;
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut session = Session::start(
-            Arc::clone(&store),
-            Arc::new(FiniteToolProvider {
-                calls: Arc::clone(&calls),
-                tool_steps: 4,
-            }),
-            Arc::new(HeuristicRouter::new(Config::default())),
-            ToolRegistry::with_core_tools_in(test_workspace()),
-            Box::new(capture),
-            config,
-            test_workspace().to_str().expect("workspace path is UTF-8"),
-        )
-        .unwrap();
-
-        session.run_turn("keep reading").await.unwrap();
-
-        assert!(
-            calls.load(std::sync::atomic::Ordering::Relaxed) > 2,
-            "the unattended turn must run past the soft cap"
-        );
-        let events = events.lock().unwrap();
-        assert!(events
-            .iter()
-            .any(|e| matches!(e, PresenterEvent::Warning(w) if w.contains("soft step cap 2"))));
-        assert!(
-            !events.iter().any(|e| matches!(
-                e,
-                PresenterEvent::Warning(w) if w.contains("send `continue`")
-            )),
-            "unattended turns must never be told to send `continue`"
-        );
-    }
-
-    #[tokio::test]
     async fn interactive_step_cap_pauses_a_runaway_turn() {
         let store = Arc::new(Store::open_in_memory().unwrap());
         let capture = CapturePresenter {
@@ -8203,7 +8364,6 @@ mod tests {
         let events = capture.events.clone();
         let mut config = Config::default();
         config.mesh.max_steps = 2;
-        config.mesh.max_steps_unattended = 5;
         let (provider, calls) = EndlessToolProvider::new(7);
         let mut session = Session::start(
             Arc::clone(&store),
@@ -8229,17 +8389,18 @@ mod tests {
             !events
                 .iter()
                 .any(|e| matches!(e, PresenterEvent::Error(w) if w.contains("step ceiling"))),
-            "an attended turn pauses at the soft cap; it must not hit the unattended hard ceiling"
+            "an attended turn pauses at its limit; it must not take the unattended error path"
         );
     }
 
     #[tokio::test]
-    async fn headless_step_cap_warns_and_continues_to_hard_ceiling() {
+    async fn an_explicit_unattended_limit_ends_the_turn_with_an_error() {
+        // `mesh.max_steps_unattended` (or `--max-turns`) is an explicit limit the user chose: the
+        // turn ends there with an error naming the uncommitted work, and says so by its stop reason.
         let store = Arc::new(Store::open_in_memory().unwrap());
         let capture = CapturePresenter::default();
         let events = capture.events.clone();
         let mut config = Config::default();
-        config.mesh.max_steps = 2;
         config.mesh.max_steps_unattended = 5;
         let (provider, _calls) = EndlessToolProvider::new(7);
         let mut session = Session::start(
@@ -8259,20 +8420,21 @@ mod tests {
         assert_eq!(
             loop_steps(&events),
             5,
-            "the unattended turn runs from the soft cap up to the hard ceiling"
+            "the unattended turn runs to its explicit limit"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                PresenterEvent::Warning(w) if w.contains("soft step cap")
+            )),
+            "there is no soft cap any more"
         );
         assert!(events.iter().any(|e| matches!(
             e,
-            PresenterEvent::Warning(w)
-                if w.contains("soft step cap 2")
-                    && w.contains("hard cap 5")
-                    && w.contains("input=14")
-                    && w.contains("output=2")
-        )));
-        assert!(events.iter().any(|e| matches!(
-            e,
             PresenterEvent::Error(w)
-                if w.contains("hard step ceiling 5") && w.contains("work is uncommitted")
+                if w.contains("5-step limit")
+                    && w.contains("input=")
+                    && w.contains("work is uncommitted")
         )));
         assert!(events.iter().any(|e| matches!(
             e,
@@ -8333,7 +8495,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn token_ceiling_errors_on_every_surface() {
+    async fn token_ceiling_errors_on_every_surface_when_hard_stop_is_true() {
         let store = Arc::new(Store::open_in_memory().unwrap());
         let capture = CapturePresenter {
             attended: true,
@@ -8341,9 +8503,8 @@ mod tests {
         };
         let events = capture.events.clone();
         let mut config = Config::default();
-        config.mesh.max_steps = 5;
-        config.mesh.max_steps_unattended = 5;
         config.mesh.max_turn_input_tokens = 10;
+        config.mesh.budget.hard_stop = forge_config::HardStop::Always;
         let (provider, _calls) = EndlessToolProvider::new(6);
         let mut session = Session::start(
             Arc::clone(&store),
@@ -8362,7 +8523,7 @@ mod tests {
         assert_eq!(
             loop_steps(&events),
             2,
-            "the token ceiling ends the turn well before the step cap"
+            "the token ceiling ends the turn on the second call"
         );
         assert!(events.iter().any(|e| matches!(
             e,
@@ -8373,13 +8534,16 @@ mod tests {
                 && w.contains("output 2")
                 && w.contains("work is uncommitted")
         )));
-        assert!(events.iter().any(|e| matches!(
-            e,
-            PresenterEvent::Done {
-                stop_reason: StopReason::FinalAnswer,
-                ..
-            }
-        )));
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                PresenterEvent::Done {
+                    stop_reason: StopReason::BudgetExhausted,
+                    ..
+                }
+            )),
+            "a spend ceiling is a failed turn, never a success"
+        );
     }
 
     /// Stalls on the 2nd call (text, no tool call) while a task is still in_progress, then — once
@@ -9481,10 +9645,32 @@ mod tests {
         assert!(pattern_diagnose("bash: docker: command not found").is_some());
         assert!(pattern_diagnose("ls: /tmp/missing: No such file or directory").is_some());
         assert!(pattern_diagnose("chmod: cannot access 'x.sh': Permission denied").is_some());
+        assert!(pattern_diagnose("sh: ./run.sh: Operation not permitted").is_some());
         assert!(pattern_diagnose("bind: address already in use").is_some());
         assert!(pattern_diagnose("curl: (7) Failed to connect: Connection refused").is_some());
         assert!(pattern_diagnose("cp: error writing 'x': No space left on device").is_some());
         assert!(pattern_diagnose("Cannot allocate memory").is_some());
+    }
+
+    /// d06: a Forge run was told to `chmod +x` or `sudo` its way past a read-only config file.
+    #[test]
+    fn permission_denied_diagnosis_never_offers_sudo_or_blanket_chmod() {
+        for result in [
+            "bash: ./deploy.sh: Permission denied",
+            "cp: cannot create regular file 'config/limits.conf': Permission denied",
+            "sed: couldn't open temporary file ./sedX: Operation not permitted",
+            "Permission denied (os error 13)",
+        ] {
+            let said = pattern_diagnose(result).unwrap();
+            assert!(said.contains("ls -ld"), "{said}");
+            assert!(said.contains("Do not use `sudo`"), "{said}");
+            assert!(!said.contains("try `chmod +x"), "{said}");
+            assert!(!said.contains("prefix with"), "{said}");
+        }
+        assert!(
+            SHELL_DIAGNOSE_SYSTEM.contains("Never suggest sudo"),
+            "the model-written diagnosis is held to the same rule"
+        );
     }
 
     #[test]
@@ -9503,207 +9689,6 @@ mod tests {
     fn pattern_diagnose_is_case_insensitive() {
         assert!(pattern_diagnose("COMMAND NOT FOUND").is_some());
         assert!(pattern_diagnose("PERMISSION DENIED").is_some());
-    }
-
-    /// First call emits a failing `shell` command; the diagnosis call (identified by its system
-    /// prompt) returns a fix; after the tool result it answers `done`. Unix-only: the `shell`
-    /// tool shells out to `sh`, so the e2e tests using it are gated to Unix.
-    #[cfg(unix)]
-    struct ShellFailProvider;
-    #[cfg(unix)]
-    #[async_trait::async_trait]
-    impl Provider for ShellFailProvider {
-        async fn complete(
-            &self,
-            _model: &str,
-            messages: &[Message],
-            _tools: &[ToolSpec],
-            _on_event: &mut forge_provider::EventSink<'_>,
-        ) -> Result<forge_provider::ModelResponse, forge_provider::ProviderError> {
-            use forge_provider::ModelResponse;
-            use forge_types::{new_id, ToolCall, Usage};
-            let usage = Usage::default();
-            if messages
-                .iter()
-                .any(|m| m.role == Role::System && m.content.starts_with("A shell command run by"))
-            {
-                return Ok(ModelResponse {
-                    reasoning: String::new(),
-                    reasoning_items: Vec::new(),
-                    content: "The command is not installed. Fix: install it first.".into(),
-                    tool_calls: vec![],
-                    usage,
-                    quotas: Vec::new(),
-                });
-            }
-            if messages.iter().any(|m| m.role == Role::Tool) {
-                return Ok(ModelResponse {
-                    reasoning: String::new(),
-                    reasoning_items: Vec::new(),
-                    content: "done".into(),
-                    tool_calls: vec![],
-                    usage,
-                    quotas: Vec::new(),
-                });
-            }
-            Ok(ModelResponse {
-                reasoning: String::new(),
-                reasoning_items: Vec::new(),
-                content: String::new(),
-                tool_calls: vec![ToolCall {
-                    id: new_id(),
-                    name: "shell".into(),
-                    args: serde_json::json!({
-                        "command": "printf opaque_failure_xyz >&2; exit 9"
-                    }),
-                }],
-                usage,
-                quotas: Vec::new(),
-            })
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn failed_shell_command_is_auto_diagnosed() {
-        let store = Arc::new(Store::open_in_memory().unwrap());
-        // Bypass auto-allows the shell call so the interceptor path is reached.
-        let config = Config {
-            permission_mode: forge_types::PermissionMode::Bypass,
-            ..Config::default()
-        };
-        let presenter = CapturePresenter::default();
-        let events = presenter.events.clone();
-        let mut session = Session::start(
-            Arc::clone(&store),
-            Arc::new(ShellFailProvider),
-            Arc::new(HeuristicRouter::new(config.clone())),
-            ToolRegistry::with_core_tools_in(test_workspace()),
-            Box::new(presenter),
-            config,
-            test_workspace().to_str().expect("workspace path is UTF-8"),
-        )
-        .unwrap();
-
-        session.run_turn("build the project").await.unwrap();
-
-        let events = events.lock().unwrap();
-        let started = events.iter().position(|event| {
-            matches!(event, PresenterEvent::AuxiliaryRequest { purpose, .. }
-                if purpose.contains("diagnosing"))
-        });
-        let diagnosed = events.iter().position(|e| {
-            matches!(e, PresenterEvent::ShellDiagnosis { command, diagnosis, .. }
-                if command.contains("opaque_failure_xyz") && diagnosis.contains("install"))
-        });
-        assert!(
-            started.is_some(),
-            "the UI is told why an internal model call started"
-        );
-        assert!(
-            diagnosed.is_some(),
-            "a ShellDiagnosis event was emitted for the failed command"
-        );
-        assert!(
-            started < diagnosed,
-            "the start event precedes the completed diagnosis"
-        );
-    }
-
-    /// The main loop responds normally, but the optional shell-diagnosis request never emits an
-    /// event and never returns. This reproduces a real TUI run that remained stuck in
-    /// "auxiliary model work" for more than six minutes after a failing test command.
-    #[cfg(unix)]
-    struct StallingShellDiagnosisProvider;
-    #[cfg(unix)]
-    #[async_trait::async_trait]
-    impl Provider for StallingShellDiagnosisProvider {
-        async fn complete(
-            &self,
-            _model: &str,
-            messages: &[Message],
-            _tools: &[ToolSpec],
-            _on_event: &mut forge_provider::EventSink<'_>,
-        ) -> Result<forge_provider::ModelResponse, forge_provider::ProviderError> {
-            use forge_provider::ModelResponse;
-            use forge_types::{new_id, ToolCall, Usage};
-            if messages
-                .iter()
-                .any(|m| m.role == Role::System && m.content.starts_with("A shell command run by"))
-            {
-                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
-                unreachable!("the auxiliary watchdog must abort this request")
-            }
-            if messages.iter().any(|m| m.role == Role::Tool) {
-                return Ok(ModelResponse {
-                    reasoning: String::new(),
-                    reasoning_items: Vec::new(),
-                    content: "done".into(),
-                    tool_calls: vec![],
-                    usage: Usage::default(),
-                    quotas: Vec::new(),
-                });
-            }
-            Ok(ModelResponse {
-                reasoning: String::new(),
-                reasoning_items: Vec::new(),
-                content: String::new(),
-                tool_calls: vec![ToolCall {
-                    id: new_id(),
-                    name: "shell".into(),
-                    args: serde_json::json!({
-                        "command": "printf opaque_auxiliary_stall >&2; exit 23"
-                    }),
-                }],
-                usage: Usage::default(),
-                quotas: Vec::new(),
-            })
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn stalled_shell_diagnosis_times_out_and_main_turn_continues() {
-        let store = Arc::new(Store::open_in_memory().unwrap());
-        let mut config = Config {
-            permission_mode: forge_types::PermissionMode::Bypass,
-            ..Config::default()
-        };
-        config.mesh.stream_idle_timeout_secs = 1;
-        let presenter = CapturePresenter::default();
-        let events = presenter.events.clone();
-        let mut session = Session::start(
-            Arc::clone(&store),
-            Arc::new(StallingShellDiagnosisProvider),
-            Arc::new(HeuristicRouter::new(config.clone())),
-            ToolRegistry::with_core_tools_in(test_workspace()),
-            Box::new(presenter),
-            config,
-            test_workspace().to_str().expect("workspace path is UTF-8"),
-        )
-        .unwrap();
-
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            session.run_turn("run the failing test and repair it"),
-        )
-        .await;
-        assert!(
-            result.is_ok(),
-            "the optional diagnosis held the turn hostage"
-        );
-        assert_eq!(result.unwrap().unwrap(), "done");
-
-        let events = events.lock().unwrap();
-        assert!(events.iter().any(|event| {
-            matches!(event, PresenterEvent::AuxiliaryRequest { purpose, .. }
-                if purpose.contains("diagnosing"))
-        }));
-        assert!(events.iter().any(|event| {
-            matches!(event, PresenterEvent::Warning(message)
-                if message.contains("optional shell diagnosis")
-                    && message.contains("continuing without it"))
-        }));
     }
 
     #[cfg(unix)]
@@ -10232,6 +10217,66 @@ mod tests {
         assert_eq!(result, "buffered stream completed");
     }
 
+    #[test]
+    fn a_cold_multi_million_token_prompt_gets_a_longer_first_event_window() {
+        let idle = std::time::Duration::from_secs(180);
+        let cfg = 120;
+        let secs = |d: std::time::Duration| d.as_secs();
+        // Everyone else keeps the configured deadline, however large the prompt.
+        assert_eq!(
+            secs(first_event_deadline("kimi::k3", idle, cfg, 4_000_000)),
+            120
+        );
+        assert_eq!(
+            secs(first_event_deadline("openai::gpt-5.6", idle, cfg, 0)),
+            120
+        );
+        // SubQ scales with the prompt: never below the configured window, and well past it at 2M.
+        assert_eq!(
+            secs(first_event_deadline(
+                "subq::subq-savant-1.4",
+                idle,
+                cfg,
+                1_000
+            )),
+            120
+        );
+        assert!(
+            secs(first_event_deadline(
+                "subq::subq-savant-1.4",
+                idle,
+                cfg,
+                2_000_000
+            )) >= 600
+        );
+        assert!(
+            secs(first_event_deadline(
+                "subq::subq-savant-1.4",
+                idle,
+                cfg,
+                4_000_000
+            )) >= 1_000
+        );
+    }
+
+    #[tokio::test]
+    async fn first_event_window_longer_than_idle_is_honoured_until_the_first_event() {
+        let activity = std::sync::atomic::AtomicU64::new(0);
+        let started = std::time::Instant::now();
+        // idle 1s but first-event 5s: a silent stream is cut at ~5s, not at 1s.
+        let err = stream_with_first_event_timeout(
+            std::future::pending(),
+            &activity,
+            None,
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(started.elapsed() >= std::time::Duration::from_secs(4));
+        assert!(err.to_string().contains("no response"), "{err}");
+    }
+
     #[tokio::test]
     async fn first_event_deadline_fires_on_a_stream_that_never_yields() {
         let activity = std::sync::atomic::AtomicU64::new(0);
@@ -10543,6 +10588,13 @@ mod tests {
         assert!(fitted.starts_with("line 0 "));
         assert!(fitted.ends_with(&"z".repeat(40)) && fitted.contains("line 4999 "));
         assert!(fitted.contains("/tmp/out.log") && fitted.contains("sed -n '"));
+        // A file holding a different (uncut) text than this copy gets no line range.
+        let other = tool_output::fit_for_model_of(body, Some("/tmp/out.log"), false);
+        assert!(other.contains("/tmp/out.log") && other.contains("grep it"));
+        assert!(
+            !other.contains("lines 1") && !other.contains("sed -n '1"),
+            "{other}"
+        );
         // Small results pass through untouched.
         assert_eq!(tool_output::fit_for_model("ok".into(), None), "ok");
     }
@@ -11055,6 +11107,11 @@ mod tests {
             hooks: vec![forge_config::HookConfig {
                 event: forge_config::HookEvent::PreToolUse,
                 kind: Default::default(),
+                if_rule: None,
+                url: None,
+                headers: Default::default(),
+                allowed_env_vars: Vec::new(),
+                run_async: false,
                 matcher: Some("list_dir".into()),
                 #[cfg(not(windows))]
                 command: "echo blocked-by-test 1>&2; exit 1".into(),
@@ -11444,18 +11501,18 @@ mod tests {
         assert_eq!((tokens_in, tokens_out), (120, 30));
     }
 
-    #[tokio::test]
-    async fn headless_terminal_cost_includes_awaited_memory_and_done_is_last() {
-        let store = Arc::new(Store::open_in_memory().unwrap());
+    fn terminal_usage_session(
+        store: &Arc<Store>,
+        provider: &Arc<TerminalUsageProvider>,
+    ) -> (Session, Arc<Mutex<Vec<PresenterEvent>>>) {
         let mut config = Config::default();
         config.recap.enabled = false;
         config.suggest.enabled = false;
         config.mesh.auto_memory = true;
         let capture = CapturePresenter::default();
-        let captured_events = Arc::clone(&capture.events);
-        let provider = Arc::new(TerminalUsageProvider::default());
-        let mut session = Session::start(
-            Arc::clone(&store),
+        let events = Arc::clone(&capture.events);
+        let session = Session::start(
+            Arc::clone(store),
             provider.clone(),
             Arc::new(FixedRouter {
                 model: "mock::terminal-usage".to_string(),
@@ -11467,6 +11524,17 @@ mod tests {
             test_workspace().to_str().expect("workspace path is UTF-8"),
         )
         .unwrap();
+        (session, events)
+    }
+
+    /// The result reaches a synchronous surface before the memory side call runs, so a JSONL
+    /// consumer reading up to `result` never waits on it; the capture is still awaited before the
+    /// turn returns, so its usage is in the ledger afterwards.
+    #[tokio::test]
+    async fn headless_result_precedes_the_awaited_memory_side_call() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let provider = Arc::new(TerminalUsageProvider::default());
+        let (mut session, captured_events) = terminal_usage_session(&store, &provider);
 
         let outcome = session
             .run_turn("check the project manifest")
@@ -11478,18 +11546,8 @@ mod tests {
             2,
             "one main completion plus one awaited memory completion"
         );
-
-        // The provider spends 72/30 tokens on the main turn and 30/12 on the awaited memory
-        // extraction side call. The terminal event must reflect the complete Store ledger.
-        assert_eq!(
-            store.session_tokens(session.id()).unwrap(),
-            (72, 30),
-            "active-transcript usage intentionally excludes synthetic side calls"
-        );
         let consumed = store.session_token_usage(session.id()).unwrap();
         assert_eq!((consumed.input_tokens, consumed.output_tokens), (102, 42));
-        assert_eq!(consumed.cached_input_tokens, Some(30));
-        assert_eq!(session.session_usage_db(), (102, 42, 0.0));
         let events = captured_events.lock().unwrap();
         let done_index = events
             .iter()
@@ -11501,20 +11559,52 @@ mod tests {
             .filter_map(|(index, event)| match event {
                 PresenterEvent::Cost {
                     session_in,
-                    session_cached_in,
                     session_out,
                     ..
-                } => Some((index, (*session_in, *session_cached_in, *session_out))),
+                } => Some((index, (*session_in, *session_out))),
                 _ => None,
             })
             .next_back()
             .expect("turn emits Cost");
-        assert_eq!(event_tokens, (102, Some(30), 42));
-        assert!(cost_index < done_index, "terminal Cost must precede Done");
         assert_eq!(
-            done_index,
-            events.len() - 1,
-            "Done must remain the final headless event"
+            event_tokens,
+            (72, 30),
+            "the result reports the answered turn"
+        );
+        assert!(cost_index < done_index, "terminal Cost must precede Done");
+    }
+
+    /// A one-shot run (`forge run`) makes no post-turn side call: its process exits once the
+    /// result is out, so a memory capture would only hold the exit for a model round-trip.
+    #[tokio::test]
+    async fn a_one_shot_turn_makes_no_side_calls_unless_memory_is_opted_in() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let provider = Arc::new(TerminalUsageProvider::default());
+        let (mut session, captured_events) = terminal_usage_session(&store, &provider);
+        session.config.recap.enabled = true;
+        session.set_one_shot(true);
+        session
+            .run_turn("check the project manifest")
+            .await
+            .unwrap();
+        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(matches!(
+            captured_events.lock().unwrap().last(),
+            Some(PresenterEvent::Done { .. })
+        ));
+
+        let provider = Arc::new(TerminalUsageProvider::default());
+        let (mut session, _) = terminal_usage_session(&store, &provider);
+        session.config.mesh.auto_memory_one_shot = true;
+        session.set_one_shot(true);
+        session
+            .run_turn("check the project manifest")
+            .await
+            .unwrap();
+        assert_eq!(
+            provider.calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the opted-in capture still runs, after the result"
         );
     }
 
@@ -12238,7 +12328,7 @@ mod tests {
                         id: new_id(),
                         name: "spawn_agents".into(),
                         args: serde_json::json!({
-                            "agents": [ { "agent": "scout", "task": "scan the auth module" } ]
+                            "agents": [ { "agent": "surveyor", "task": "scan the auth module" } ]
                         }),
                     }],
                 ),
@@ -12248,7 +12338,7 @@ mod tests {
                         id: new_id(),
                         name: "send_to_agent".into(),
                         args: serde_json::json!({
-                            "agent": "scout",
+                            "agent": "surveyor",
                             "message": "dig deeper on that finding"
                         }),
                     }],
@@ -12297,7 +12387,7 @@ mod tests {
         assert_eq!(children.len(), 1, "follow-up must not create a new child");
         let (child_id, title) = &children[0];
         // Named at spawn — the send_to_agent address book works by this title.
-        assert_eq!(title.as_deref(), Some("scout"));
+        assert_eq!(title.as_deref(), Some("surveyor"));
 
         // The child transcript holds BOTH exchanges: task + first answer, follow-up + deeper
         // answer (the provider itself asserts the follow-up turn saw the first finding).
@@ -12307,6 +12397,60 @@ mod tests {
         assert!(msgs
             .iter()
             .any(|m| m.role == Role::Assistant && m.content.contains("deeper: confirmed")));
+    }
+
+    #[tokio::test]
+    async fn a_user_message_to_a_child_runs_it_in_the_childs_own_session() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let config = tiered_config();
+        let mut session = Session::start(
+            Arc::clone(&store),
+            Arc::new(SpawnThenFollowUpProvider),
+            Arc::new(HeuristicRouter::new(config.clone())),
+            ToolRegistry::with_core_tools_in(test_workspace()),
+            Box::new(HeadlessPresenter::new(false)),
+            config,
+            test_workspace().to_str().expect("workspace path is UTF-8"),
+        )
+        .unwrap();
+        let parent_id = session.id().to_string();
+        let child_id = store
+            .create_child_session(".", "default", &parent_id)
+            .unwrap();
+        store.set_session_title(&child_id, "surveyor").unwrap();
+        store
+            .add_message(&child_id, 0, Role::User, "scan the auth module", None)
+            .unwrap();
+        store
+            .add_message(
+                &child_id,
+                1,
+                Role::Assistant,
+                "first finding: suspicious module",
+                None,
+            )
+            .unwrap();
+        let before = store.load_messages(&child_id).unwrap().len();
+
+        let outcome = session
+            .message_child(&child_id, "and the session module?")
+            .await
+            .unwrap();
+        assert!(outcome.ok);
+        let msgs = store.load_messages(&child_id).unwrap();
+        assert!(
+            msgs.len() > before,
+            "the exchange is persisted on the child"
+        );
+        assert!(msgs
+            .iter()
+            .any(|m| m.role == Role::User && m.content == "and the session module?"));
+        assert_eq!(
+            store.named_child_sessions(&parent_id).unwrap().len(),
+            1,
+            "no second child"
+        );
+        assert!(session.message_child("not-a-child", "hi").await.is_err());
     }
 
     #[test]
@@ -13467,6 +13611,306 @@ mod tests {
         }
     }
 
+    /// Answers `Overloaded` with the SAME text every time, instantly, `fail_first` times, then
+    /// succeeds: the shape of a gateway shedding load (`503 gateway_overloaded`).
+    struct OverloadedThenOkProvider {
+        calls: std::sync::atomic::AtomicUsize,
+        fail_first: usize,
+        retry_after: Option<std::time::Duration>,
+        error: fn(Option<std::time::Duration>) -> forge_provider::ProviderError,
+    }
+    fn gateway_overloaded(
+        retry_after: Option<std::time::Duration>,
+    ) -> forge_provider::ProviderError {
+        forge_provider::ProviderError::Overloaded {
+            status: 503,
+            reason: "gateway_overloaded".into(),
+            message: "Gateway is temporarily busy.".into(),
+            retry_after,
+        }
+    }
+    fn no_provider_route(
+        retry_after: Option<std::time::Duration>,
+    ) -> forge_provider::ProviderError {
+        forge_provider::ProviderError::Overloaded {
+            status: 503,
+            reason: "no provider route".into(),
+            message: "No provider route is available. The gateway could not find an available provider route for this model and request. Try again shortly".into(),
+            retry_after,
+        }
+    }
+    fn stalled_stream(_: Option<std::time::Duration>) -> forge_provider::ProviderError {
+        // A real stall takes the whole watchdog window, so two never look like an instant
+        // identical rejection; vary the text to stand in for that.
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        forge_provider::ProviderError::Unavailable(format!(
+            "no response from the model — no data for {}s",
+            120 + n
+        ))
+    }
+    #[async_trait::async_trait]
+    impl Provider for OverloadedThenOkProvider {
+        async fn complete(
+            &self,
+            model: &str,
+            _messages: &[Message],
+            _tools: &[ToolSpec],
+            on_event: &mut forge_provider::EventSink<'_>,
+        ) -> Result<forge_provider::ModelResponse, forge_provider::ProviderError> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n < self.fail_first {
+                return Err((self.error)(self.retry_after));
+            }
+            on_event(StreamEvent::Text(model.into()));
+            Ok(forge_provider::ModelResponse {
+                reasoning: String::new(),
+                reasoning_items: Vec::new(),
+                content: model.into(),
+                tool_calls: vec![],
+                usage: forge_types::Usage::default(),
+                quotas: Vec::new(),
+            })
+        }
+    }
+
+    async fn overload_run(
+        fail_first: usize,
+        retry_after_ms: u64,
+        budget_secs: u64,
+        attended: bool,
+    ) -> (
+        Result<String, CoreError>,
+        Vec<PresenterEvent>,
+        std::time::Duration,
+    ) {
+        overload_run_with(
+            gateway_overloaded,
+            fail_first,
+            retry_after_ms,
+            budget_secs,
+            attended,
+        )
+        .await
+    }
+
+    async fn overload_run_with(
+        error: fn(Option<std::time::Duration>) -> forge_provider::ProviderError,
+        fail_first: usize,
+        retry_after_ms: u64,
+        budget_secs: u64,
+        attended: bool,
+    ) -> (
+        Result<String, CoreError>,
+        Vec<PresenterEvent>,
+        std::time::Duration,
+    ) {
+        let provider = Arc::new(OverloadedThenOkProvider {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            fail_first,
+            retry_after: Some(std::time::Duration::from_millis(retry_after_ms)),
+            error,
+        });
+        let router = Arc::new(PinnedRouter {
+            model: "pin::model".into(),
+            fallbacks: vec![],
+        });
+        let (_store, mut session) = fixed_session(provider, router);
+        session.config.mesh.pin_outage_wait_secs = budget_secs;
+        let capture = CapturePresenter {
+            attended,
+            ..CapturePresenter::default()
+        };
+        let events = capture.events.clone();
+        session.presenter = Box::new(capture);
+        let started = std::time::Instant::now();
+        let result = session.run_turn("fix the bug").await.map(|o| o.text);
+        let elapsed = started.elapsed();
+        let events = events.lock().unwrap().clone();
+        (result, events, elapsed)
+    }
+
+    #[tokio::test]
+    async fn repeated_instant_overload_is_retried_not_rejected() {
+        // Terminal-Bench: a gateway answered an identical, instant 503 overload and the turn died
+        // as "its provider rejected it twice". Busy is not refused: retry until it clears.
+        for attended in [true, false] {
+            let (result, events, _) = overload_run(3, 1000, 600, attended).await;
+            assert_eq!(result.unwrap(), "pin::model", "attended={attended}");
+            assert!(
+                events.iter().any(|e| matches!(e, PresenterEvent::Warning(w)
+                    if w.contains("provider busy (503 gateway_overloaded), retrying in"))),
+                "the warning names the real provider reason: {events:?}"
+            );
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, PresenterEvent::Warning(w) if w.contains("rejected"))),
+                "never described as a rejection"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_no_provider_route_is_waited_out_and_announced() {
+        // Terminal-Bench on ModelGateway: `503 No provider route` ended 17 of 63 trials on the
+        // first answer as "model not available on this account".
+        for attended in [true, false] {
+            let (result, events, _) =
+                overload_run_with(no_provider_route, 4, 3000, 600, attended).await;
+            assert_eq!(result.unwrap(), "pin::model", "attended={attended}");
+            let warnings: Vec<&String> = events
+                .iter()
+                .filter_map(|e| match e {
+                    PresenterEvent::Warning(w) if w.contains("no provider route") => Some(w),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                warnings.len(),
+                4,
+                "every wait of 3s or more is announced: {warnings:?}"
+            );
+            assert!(
+                warnings[2].contains(
+                    "provider busy (503 no provider route), retrying in 3s \
+                     (attempt 3, 9s of 10m budget used)"
+                ),
+                "{}",
+                warnings[2]
+            );
+            assert!(!warnings.iter().any(|w| w.contains("isn't available")));
+        }
+    }
+
+    #[tokio::test]
+    async fn exhausted_route_budget_fails_with_the_real_gateway_text() {
+        let (result, _, _) = overload_run_with(no_provider_route, 100, 600, 1, false).await;
+        let text = result.unwrap_err().to_string();
+        assert!(
+            text.contains("provider busy (503 no provider route)")
+                && text.contains("No provider route is available"),
+            "{text}"
+        );
+        assert!(!text.contains("isn't available"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_stalled_provider_announces_every_wait_not_just_the_halfway_point() {
+        let (result, events, _) = overload_run_with(stalled_stream, 2, 0, 600, false).await;
+        assert!(result.is_ok());
+        let first = events
+            .iter()
+            .find_map(|e| match e {
+                PresenterEvent::Warning(w) if w.contains("unreachable") => Some(w.clone()),
+                _ => None,
+            })
+            .expect("the first wait is announced");
+        assert!(
+            first.contains("provider unreachable (no response from the model — no data for 12")
+                && first.contains("(attempt 1, ")
+                && first.contains("s of 10m budget used)"),
+            "{first}"
+        );
+    }
+
+    #[tokio::test]
+    async fn overload_retry_after_sets_the_wait() {
+        let (result, _, elapsed) = overload_run(2, 1500, 600, true).await;
+        assert!(result.is_ok());
+        assert!(
+            elapsed >= std::time::Duration::from_millis(3000),
+            "two Retry-After waits of 1.5s must both be honoured, took {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(8),
+            "Retry-After replaces the 5s blind schedule, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_after_zero_cannot_spin_and_the_warning_is_rate_limited() {
+        let (result, events, elapsed) = overload_run(1000, 0, 4, true).await;
+        let text = result.unwrap_err().to_string();
+        assert!(
+            text.contains("provider busy (503 gateway_overloaded)"),
+            "{text}"
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_secs(3),
+            "a Retry-After of 0 is floored at 1s, took {elapsed:?}"
+        );
+        let busy_warnings = events
+            .iter()
+            .filter(|e| matches!(e, PresenterEvent::Warning(w) if w.contains("provider busy")))
+            .count();
+        assert!(
+            busy_warnings <= 1,
+            "one warning for the first four retries: {busy_warnings}"
+        );
+    }
+
+    #[tokio::test]
+    async fn exhausted_overload_budget_fails_with_the_real_provider_text() {
+        let (result, _, _) = overload_run(100, 600, 1, true).await;
+        let text = result.unwrap_err().to_string();
+        assert!(
+            text.contains("provider busy (503 gateway_overloaded)")
+                && text.contains("Gateway is temporarily busy"),
+            "{text}"
+        );
+        assert!(!text.contains("isn't available"), "{text}");
+    }
+
+    fn connection_refused(_m: &str) -> forge_provider::ProviderError {
+        forge_provider::ProviderError::Unavailable(
+            "could not connect: error sending request for url \
+             (http://127.0.0.1:1/v1/chat/completions): tcp connect error: Connection refused \
+             (os error 111)"
+                .into(),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_connection_is_backed_off_not_called_a_rejection() {
+        // An unreachable provider answers instantly with the same text every time, which is the
+        // shape of a rejection. It failed the turn after one 5s backoff as "its provider rejected
+        // it twice" and told the user to pick another model; nothing had answered at all.
+        let provider = Arc::new(EchoProvider {
+            bad: ["pin::model".to_string()].into_iter().collect(),
+            err: connection_refused,
+        });
+        let router = Arc::new(PinnedRouter {
+            model: "pin::model".into(),
+            fallbacks: vec![],
+        });
+        let (_store, mut session) = fixed_session(provider, router);
+        session.config.mesh.pin_outage_wait_secs = 120;
+        let capture = CapturePresenter {
+            attended: true,
+            ..CapturePresenter::default()
+        };
+        let events = capture.events.clone();
+        session.presenter = Box::new(capture);
+        let started = tokio::time::Instant::now();
+        let err = session
+            .run_turn("fix the bug")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("rejected"), "{err}");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(60),
+            "the pinned budget is spent before the turn gives up, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            events.lock().unwrap().iter().any(|e| matches!(e,
+                PresenterEvent::Warning(w) if w.contains("provider unreachable (could not connect"))),
+            "the wait is announced as an unreachable provider"
+        );
+    }
+
     #[tokio::test]
     async fn pinned_model_fails_fast_on_an_identical_instant_rejection() {
         // Live case (OpenCode Go, 2026-09-02): a model served on a different endpoint answered
@@ -13484,7 +13928,10 @@ mod tests {
         });
         let (_store, mut session) = fixed_session(provider, router);
         session.config.mesh.pin_outage_wait_secs = 600; // the default budget: must NOT be spent
-        let capture = CapturePresenter::default();
+        let capture = CapturePresenter {
+            attended: true,
+            ..CapturePresenter::default()
+        };
         let events = capture.events.clone();
         session.presenter = Box::new(capture);
         let started = std::time::Instant::now();
@@ -13494,14 +13941,17 @@ mod tests {
             "an identical instant rejection must fail inside the first backoff step, took {:?}",
             started.elapsed()
         );
-        assert!(
-            err.to_string().contains("502"),
-            "the REAL provider error must surface, got: {err}"
+        assert_eq!(
+            err.to_string(),
+            "model 'pin::model' isn't available (its provider rejected it twice). Run /model to pick another.",
+            "one plain line names the model and the way out; the provider text is in the log"
         );
         let events = events.lock().unwrap();
         assert!(
-            events.iter().any(|e| matches!(e, PresenterEvent::Warning(w) if w.contains("rejected this model twice") && w.contains("502"))),
-            "the warning must say the provider rejected the model and quote the error"
+            !events
+                .iter()
+                .any(|e| matches!(e, PresenterEvent::Warning(w) if w.contains("pin_failover"))),
+            "no config jargon stacked above the error"
         );
         assert!(
             !events.iter().any(
@@ -13509,6 +13959,100 @@ mod tests {
             ),
             "must not run to outage-budget exhaustion"
         );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_pin_fails_on_its_first_instant_rejection() {
+        // `forge chat --model nonexistent-model-xyz`: startup already warned that no catalog lists
+        // the id, so one instant refusal is the answer. Waiting the first outage backoff step
+        // (~5 s) for a second identical refusal was the whole delay before the error.
+        let provider = Arc::new(EchoProvider {
+            bad: ["pin::model".to_string()].into_iter().collect(),
+            err: unavailable,
+        });
+        let router = Arc::new(PinnedRouter {
+            model: "pin::model".into(),
+            fallbacks: vec![],
+        });
+        let (_store, mut session) = fixed_session(provider, router);
+        session.config.mesh.pin_outage_wait_secs = 600;
+        session.set_unverified_models(vec!["pin::model".to_string()]);
+        let capture = CapturePresenter {
+            attended: true,
+            ..CapturePresenter::default()
+        };
+        let events = capture.events.clone();
+        session.presenter = Box::new(capture);
+        let started = std::time::Instant::now();
+        let err = session.run_turn("fix the bug").await.unwrap_err();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "must not wait for a second refusal, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            err.to_string(),
+            "model 'pin::model' isn't available (its provider rejected it and no catalog lists it). Run /model to pick another.",
+            "the plain line says why one refusal was enough"
+        );
+        let events = events.lock().unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, PresenterEvent::Warning(_))),
+            "nothing stacks above the one line: {events:?}"
+        );
+    }
+
+    fn no_model_access(model: &str) -> forge_provider::ProviderError {
+        forge_provider::ProviderError::NoModelAccess(format!("the model `{model}` does not exist"))
+    }
+
+    /// The S11 defect: a pinned id the provider has never heard of took 5 to 6 s to fail (one
+    /// silent outage backoff, then a second identical refusal) and then showed three stacked
+    /// messages in provider and config jargon. A permanent "no such model" answer fails the turn
+    /// on the first call, with one line that names the model and says `/model`.
+    #[tokio::test]
+    async fn a_pinned_model_nobody_serves_fails_at_once_in_one_plain_line() {
+        for (model, why) in [
+            ("ollama::llama-9", "not available on this account"),
+            ("nonexistent-model-xyz", "no provider knows this id"),
+        ] {
+            let provider = Arc::new(EchoProvider {
+                bad: [model.to_string()].into_iter().collect(),
+                err: no_model_access,
+            });
+            let router = Arc::new(PinnedRouter {
+                model: model.into(),
+                fallbacks: vec![],
+            });
+            let (_store, mut session) = fixed_session(provider, router);
+            session.config.mesh.pin_outage_wait_secs = 600;
+            let capture = CapturePresenter {
+                attended: true,
+                ..CapturePresenter::default()
+            };
+            let events = capture.events.clone();
+            session.presenter = Box::new(capture);
+            let started = std::time::Instant::now();
+            let err = session.run_turn("fix the bug").await.unwrap_err();
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(2),
+                "no retry and no backoff for a model that does not exist, took {:?}",
+                started.elapsed()
+            );
+            assert_eq!(
+                err.to_string(),
+                format!("model '{model}' isn't available ({why}). Run /model to pick another.")
+            );
+            let events = events.lock().unwrap();
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, PresenterEvent::Warning(_))),
+                "nothing stacks above the one line: {events:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -13547,8 +14091,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pinned_outage_backoff_warns_once_at_halfway_then_fails_on_exhaustion() {
-        // A small budget (6s) so the halfway warning and exhaustion are both reachable without a
+    async fn pinned_outage_backoff_announces_the_wait_then_fails_on_exhaustion() {
+        // A small budget (6s) so the announced wait and exhaustion are both reachable without a
         // long real-time sleep: attempt 1's delay (jittered 4-6s off the 5s base) already exceeds
         // 50% of a 6s budget regardless of jitter, and attempt 2's delay (jittered 12-18s off the
         // 15s base) always exceeds whatever budget remains, so exhaustion follows without needing
@@ -13577,10 +14121,13 @@ mod tests {
         let halfway = events
             .iter()
             .filter(|e| {
-                matches!(e, PresenterEvent::Warning(w) if w.contains("provider unreachable") && w.contains("retrying pinned model"))
+                matches!(e, PresenterEvent::Warning(w) if w.contains("provider unreachable") && w.contains("retrying in"))
             })
             .count();
-        assert_eq!(halfway, 1, "the 50%-budget warning must fire exactly once");
+        assert_eq!(
+            halfway, 1,
+            "the one wait that fits the budget is announced once"
+        );
         let exhausted = events
             .iter()
             .filter(|e| matches!(e, PresenterEvent::Warning(w) if w.contains("still unreachable")))
@@ -13847,7 +14394,7 @@ mod tests {
         git(&["init", "-q"]);
         // Pin line-ending handling so the repo is byte-deterministic regardless of the host's
         // global git config. Windows CI images default to `core.autocrlf=true`, which rewrites
-        // LF→CRLF on checkout — so a `git stash push` restore of a file this test wrote with LF
+        // LF→CRLF on checkout — so a restore of a file this test wrote with LF
         // would come back with CRLF and fail the byte-equality asserts. Disabling autocrlf keeps
         // the on-disk bytes exactly what the test committed on every platform.
         git(&["config", "core.autocrlf", "false"]);
@@ -13921,7 +14468,6 @@ mod tests {
         std::fs::write(dir.join(".cargo/config.toml"), "[build]\n").unwrap();
         let baseline = working_tree_marker(Some(&dir)).unwrap();
 
-        assert!(String::from_utf8_lossy(&baseline).contains(".cargo/"));
         assert!(!working_tree_changed_since(Some(&dir), Some(&baseline)));
 
         std::fs::write(dir.join("f.txt"), "task edit").unwrap();
@@ -14653,27 +15199,6 @@ mod tests {
     }
 
     #[test]
-    fn modified_test_paths_flags_m_and_d_but_never_new_files() {
-        // The red flag is a MODIFIED (or deleted) existing test; a NEW test file (`A` staged or
-        // `??` untracked) is normal practice and must never trip the guard.
-        let porcelain = " M xarray/tests/test_concat.py\n\
-                         M  tests/test_merge.py\n\
-                         D  tests/test_old.py\n\
-                         A  tests/test_new.py\n\
-                         ?? tests/test_scratch.py\n\
-                         M  xarray/core/concat.py\n\
-                         R  tests/test_a.py -> tests/test_b.py\n";
-        assert_eq!(
-            modified_test_paths(porcelain),
-            vec![
-                "xarray/tests/test_concat.py".to_string(),
-                "tests/test_merge.py".to_string(),
-                "tests/test_old.py".to_string(),
-            ]
-        );
-    }
-
-    #[test]
     fn explicit_no_weaken_contract_persists_across_session_transcript() {
         let messages = vec![
             Message::user(
@@ -14718,12 +15243,19 @@ mod tests {
         session.config.recap.enabled = false;
         session.config.suggest.enabled = false;
         session.config.mesh.auto_memory = false;
+        // This prompt arms the existing-tests guard, which restores modified test files in the
+        // session's workspace. Left on the checkout the tests run in, it reverted whoever had
+        // uncommitted edits to a `tests/` file (and stashed them before that); a scratch repo it
+        // can only ever look at keeps `cargo test` from touching the developer's work.
+        let scratch = clean_git_repo();
+        session.workspace = WorkspaceContext::new(&scratch).unwrap();
 
         session
             .run_turn("Review the suite and keep existing tests unchanged.")
             .await
             .unwrap();
         session.run_turn("Continue the same review.").await.unwrap();
+        let _ = std::fs::remove_dir_all(&scratch);
 
         let guidance_positions = session
             .transcript
@@ -14830,7 +15362,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn modified_existing_tests_are_stashed_and_the_model_pushed_back_once() {
+    async fn modified_existing_tests_are_restored_and_the_model_pushed_back_once() {
         let dir = repo_with_modified_test();
         let provider = Arc::new(DescribeOnlyProvider {
             calls: std::sync::atomic::AtomicUsize::new(0),
@@ -14854,22 +15386,14 @@ mod tests {
              pristine-test guard re-drive"
         );
         assert_eq!(answer, "still only describing");
-        // The pristine test was restored (the stash took the rewritten expectations with it)…
+        // The pristine test was restored (the rewritten expectations were taken out of the tree)…
         assert_eq!(
             std::fs::read_to_string(dir.join("tests/test_foo.py")).unwrap(),
             "assert fix() == 1\n",
             "the test file must be back at its committed content"
         );
         // …and the edits are recoverable, not destroyed.
-        let stashes = std::process::Command::new("git")
-            .args(["stash", "list"])
-            .current_dir(&dir)
-            .output()
-            .unwrap();
-        assert!(
-            !stashes.stdout.is_empty(),
-            "the test edits must be stashed, not discarded"
-        );
+        crate::test_state::assert_test_edits_kept_as_patch(&dir);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -14899,17 +15423,12 @@ mod tests {
             "assert fix() == 1\n",
             "explicit session contract must restore committed tests without bench mode"
         );
-        let stashes = std::process::Command::new("git")
-            .args(["stash", "list"])
-            .current_dir(&dir)
-            .output()
-            .unwrap();
-        assert!(!stashes.stdout.is_empty());
+        crate::test_state::assert_test_edits_kept_as_patch(&dir);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
-    async fn bridge_modified_tests_are_stashed_and_pushed_back_once() {
+    async fn bridge_modified_tests_are_restored_and_pushed_back_once() {
         // Wave 6: the pristine-test guard is git-tree-based (it inspects the working tree, not
         // `resp.tool_calls`), so it already covers a CLI-BRIDGE turn — whose file edits happen in
         // the `forge mcp-serve` subprocess and only ever show up as a tree change. Proven here: a
@@ -15155,6 +15674,9 @@ mod tests {
     #[test]
     fn base_prompt_requires_evidence_without_redundant_verification() {
         assert!(FORGE_SYSTEM.contains("one final complete"));
+        assert!(FORGE_SYSTEM.contains("when the task names the checks to use or says building"));
+        assert!(FORGE_SYSTEM.contains("run only the checks it names"));
+        assert!(FORGE_SYSTEM.contains("once it passes, finish"));
         assert!(FORGE_SYSTEM.contains("Reuse still-current successful evidence"));
         assert!(FORGE_SYSTEM.contains("do not rerun an unchanged check"));
         assert!(FORGE_SYSTEM.contains("Fix failures before"));
@@ -15820,6 +16342,177 @@ mod tests {
         );
     }
 
+    /// A bridge that closes one more tracked task on every invocation, running a tool each time.
+    struct TaskClosingBridge {
+        calls: std::sync::atomic::AtomicUsize,
+        total: usize,
+        session: std::sync::Mutex<Option<(Arc<Store>, String)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for TaskClosingBridge {
+        async fn complete(
+            &self,
+            _model: &str,
+            _messages: &[Message],
+            _tools: &[ToolSpec],
+            on_event: &mut forge_provider::EventSink<'_>,
+        ) -> Result<forge_provider::ModelResponse, forge_provider::ProviderError> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            on_event(StreamEvent::ToolStarted {
+                name: "shell".into(),
+                args: "git status".into(),
+            });
+            on_event(StreamEvent::ToolFinished {
+                name: "shell".into(),
+                ok: true,
+                summary: "clean".into(),
+            });
+            if let Some((store, id)) = self.session.lock().unwrap().as_ref() {
+                let titles: Vec<String> = (0..self.total).map(|i| format!("step {i}")).collect();
+                let rows: Vec<(&str, bool)> = titles
+                    .iter()
+                    .enumerate()
+                    .map(|(i, title)| (title.as_str(), i <= n))
+                    .collect();
+                seed_tasks(store, id, &rows);
+            }
+            let finished = n + 1 >= self.total;
+            Ok(forge_provider::ModelResponse {
+                reasoning: String::new(),
+                reasoning_items: Vec::new(),
+                content: if finished {
+                    "finished and verified"
+                } else {
+                    ""
+                }
+                .into(),
+                tool_calls: Vec::new(),
+                usage: forge_types::Usage::default(),
+                quotas: Vec::new(),
+            })
+        }
+    }
+
+    /// A bridge whose `mcp-serve` stopped the turn: it reports the stall through the sink while
+    /// tools are still running, and the model's last words are the summary it was told to give.
+    struct StalledBridge {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for StalledBridge {
+        async fn complete(
+            &self,
+            _model: &str,
+            _messages: &[Message],
+            _tools: &[ToolSpec],
+            on_event: &mut forge_provider::EventSink<'_>,
+        ) -> Result<forge_provider::ModelResponse, forge_provider::ProviderError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            on_event(StreamEvent::ToolStarted {
+                name: "shell".into(),
+                args: "cargo test".into(),
+            });
+            on_event(StreamEvent::ToolFinished {
+                name: "shell".into(),
+                ok: true,
+                summary: "same output".into(),
+            });
+            on_event(StreamEvent::Stall {
+                headline: "Stopped: the same calls returning the same results for 5 steps. \
+                           Your edits are kept."
+                    .into(),
+            });
+            Ok(forge_provider::ModelResponse {
+                reasoning: String::new(),
+                reasoning_items: Vec::new(),
+                content: "I ran the same test five times; it fails on the date parser.".into(),
+                tool_calls: Vec::new(),
+                usage: forge_types::Usage::default(),
+                quotas: Vec::new(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bridge_stall_ends_an_attended_turn_as_stalled_without_re_driving_the_plan() {
+        let provider = Arc::new(StalledBridge {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let (store, mut session) = bridge_session(provider.clone());
+        let capture = CapturePresenter {
+            attended: true,
+            ..CapturePresenter::default()
+        };
+        let events = capture.events.clone();
+        session.presenter = Box::new(capture);
+        // An open task is what would normally have the bridge re-driven.
+        seed_tasks(&store, &session.id, &[("make the tests pass", false)]);
+
+        let answer = session.run_turn("fix it").await.unwrap();
+
+        assert_eq!(answer.stop_reason, StopReason::Stalled);
+        assert_eq!(
+            answer.text,
+            "I ran the same test five times; it fails on the date parser."
+        );
+        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let events = events.lock().unwrap();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            PresenterEvent::Warning(w) if w.contains("Stopped: the same calls") && w.contains("`continue`")
+        )));
+        assert!(session
+            .transcript
+            .iter()
+            .any(|m| m.role == Role::System
+                && m.content.contains("Forge stopped your previous turn")));
+    }
+
+    #[tokio::test]
+    async fn a_bridge_stall_fails_an_unattended_turn_with_the_way_to_resume() {
+        let provider = Arc::new(StalledBridge {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let (store, mut session) = bridge_session(provider.clone());
+        seed_tasks(&store, &session.id, &[("make the tests pass", false)]);
+
+        let answer = session.run_turn("fix it").await.unwrap();
+
+        assert_eq!(answer.stop_reason, StopReason::Stalled);
+        assert!(
+            answer.text.starts_with("ERROR: Stopped:"),
+            "{}",
+            answer.text
+        );
+        assert!(answer.text.contains("Resume: forge run --continue"));
+        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn the_bridge_re_drive_budget_resets_whenever_a_task_closes() {
+        // The continue budget bounds re-drives that close NOTHING. A plan of twelve tasks that
+        // finishes one per invocation needs twelve re-drives, more than the eight a plan that
+        // makes no headway gets.
+        let provider = Arc::new(TaskClosingBridge {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            total: 12,
+            session: std::sync::Mutex::new(None),
+        });
+        let (store, mut session) = bridge_session(provider.clone());
+        *provider.session.lock().unwrap() = Some((Arc::clone(&store), session.id.clone()));
+        seed_tasks(&store, &session.id, &[("step 0", false)]);
+        session.config.mesh.verify_completeness = false;
+        let answer = session.run_turn("carry out the plan").await.unwrap();
+        assert_eq!(answer, "finished and verified");
+        assert_eq!(
+            provider.calls.load(std::sync::atomic::Ordering::SeqCst),
+            12,
+            "every re-drive closed a task, so none was refused for the budget"
+        );
+    }
+
     #[tokio::test]
     async fn bridge_completion_accepts_fresh_inspection_without_a_redundant_turn() {
         // "All tasks Done" must have fresh tool-grounded evidence. Here the bridge runs an
@@ -15870,10 +16563,43 @@ mod tests {
         // The over-fire fix: a pure reasoning/analysis plan does NO inspectable work (the answer is
         // the deliverable). Demanding a tool inspection would wrongly flag it. Forge runs ONE
         // verification pass, sees there's nothing external to check, and ACCEPTS with a calm note —
-        // it does NOT loop to the cap or shout UNVERIFIED. `inspect_calls: 0` = never inspects.
-        let provider = Arc::new(BridgeProvider {
+        // it does NOT loop to the cap or shout UNVERIFIED. The plan is the turn's only tool use
+        // (`update_tasks`), never an inspection: a turn with no tool call at all has not touched
+        // the list, so the leftover all-Done list of an earlier turn is not its claim to verify.
+        struct PlanOnlyBridge {
+            calls: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl Provider for PlanOnlyBridge {
+            async fn complete(
+                &self,
+                _model: &str,
+                _messages: &[Message],
+                _tools: &[ToolSpec],
+                on_event: &mut forge_provider::EventSink<'_>,
+            ) -> Result<forge_provider::ModelResponse, forge_provider::ProviderError> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                on_event(StreamEvent::ToolStarted {
+                    name: "update_tasks".into(),
+                    args: "{}".into(),
+                });
+                on_event(StreamEvent::ToolFinished {
+                    name: "update_tasks".into(),
+                    ok: true,
+                    summary: "task list updated".into(),
+                });
+                Ok(forge_provider::ModelResponse {
+                    reasoning: String::new(),
+                    reasoning_items: Vec::new(),
+                    content: "working".into(),
+                    tool_calls: vec![],
+                    usage: forge_types::Usage::default(),
+                    quotas: Vec::new(),
+                })
+            }
+        }
+        let provider = Arc::new(PlanOnlyBridge {
             calls: std::sync::atomic::AtomicUsize::new(0),
-            inspect_calls: 0,
         });
         let (store, mut session) = bridge_session(provider.clone());
         let capture = CapturePresenter::default();
@@ -15994,6 +16720,9 @@ mod tests {
         // server `retry_after`; the wait path has its own test that re-enables it with a tiny reset.
         let mut config = Config::default();
         config.mesh.rate_limit_wait_secs = 0;
+        // The hours-long outage wait is opt-in per test: leaving it on would turn every test that
+        // exhausts a pinned budget into an eight hour sleep.
+        config.mesh.outage_wait_secs = 0;
         Session::start(
             store,
             provider,
@@ -17685,6 +18414,7 @@ mod tests {
             "The db keyword is deprecated; use database instead.",
             "Rename old_widget to widget throughout the parser.",
             "Keep foo as a compatibility alias for bar.",
+            "We renamed flags; the file is renamed into place too. Update the docs.",
         ] {
             assert!(
                 direct_completeness_is_identifier_migration(prompt),
@@ -17699,6 +18429,8 @@ mod tests {
             "[Bug]: wspace and hspace in subfigures not working",
             "Regression in 5.2.3: pytest tries to collect random __init__.py files",
             "Subclassed SkyCoord gives misleading attribute access message",
+            "Which temporary file are the bytes written to before they are renamed into place?",
+            "Write the config atomically: a temp file, then os.rename over the old one.",
         ] {
             assert!(
                 !direct_completeness_is_identifier_migration(prompt),
@@ -18341,6 +19073,11 @@ mod tests {
                 forge_config::HookConfig {
                     event: forge_config::HookEvent::PreToolUse,
                     kind: Default::default(),
+                    if_rule: None,
+                    url: None,
+                    headers: Default::default(),
+                    allowed_env_vars: Vec::new(),
+                    run_async: false,
                     matcher: Some("list_dir".into()),
                     command: command.clone(),
                     prompt: None,
@@ -18351,6 +19088,11 @@ mod tests {
                 forge_config::HookConfig {
                     event: forge_config::HookEvent::PostToolUse,
                     kind: Default::default(),
+                    if_rule: None,
+                    url: None,
+                    headers: Default::default(),
+                    allowed_env_vars: Vec::new(),
+                    run_async: false,
                     matcher: Some("list_dir".into()),
                     command,
                     prompt: None,
@@ -18471,24 +19213,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(allowed);
         let _ = std::fs::remove_dir_all(sibling);
-    }
-
-    #[test]
-    fn tool_batch_signature_distinguishes_calls() {
-        use forge_types::ToolCall;
-        let mk = |name: &str, args: serde_json::Value| ToolCall {
-            id: "x".into(),
-            name: name.into(),
-            args,
-        };
-        let a = vec![mk("read_file", serde_json::json!({"path": "a.rs"}))];
-        let a2 = vec![mk("read_file", serde_json::json!({"path": "a.rs"}))];
-        let b = vec![mk("read_file", serde_json::json!({"path": "b.rs"}))];
-        let c = vec![mk("edit_file", serde_json::json!({"path": "a.rs"}))];
-        // Identical batches hash equal (drives doom-loop detection); different args or tool differ.
-        assert_eq!(tool_batch_signature(&a), tool_batch_signature(&a2));
-        assert_ne!(tool_batch_signature(&a), tool_batch_signature(&b));
-        assert_ne!(tool_batch_signature(&a), tool_batch_signature(&c));
     }
 
     #[test]

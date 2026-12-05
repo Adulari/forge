@@ -30,12 +30,17 @@ pub(crate) fn action_desc(action: &str) -> &'static str {
         "tier_up" => "Escalate to next tier (mid-turn)",
         "tier_down" => "De-escalate tier (mid-turn)",
         "toggle_reasoning" => "Show/hide reasoning blocks",
+        "toggle_tool_groups" => "Open or fold every tool group",
+        "prev_tool_group" => "Focus the previous tool group (Enter toggles)",
+        "next_tool_group" => "Focus the next tool group (Enter toggles)",
         "undo" => "Undo last file write",
         "compact" => "Compact/summarize conversation",
+        "redraw" => "Repaint the screen",
         "model_picker" => "Open model picker overlay",
         "effort_cycle" => "Cycle effort level (low→max)",
         "temper_cycle" => "Cycle temper (default→bypass)",
         "keybind_config" => "Open this keybind configurator",
+        "ide" => "Open IDE mode: review what agents changed",
         "new_session" => "Start a fresh session",
         "copy_last" => "Copy last response to clipboard",
         "scroll_up" => "Scroll transcript up",
@@ -45,6 +50,8 @@ pub(crate) fn action_desc(action: &str) -> &'static str {
         "reload" => "Hot-reload config",
         "voice" => "Open /voice recording overlay",
         "kill_line_forward" => "Delete from cursor to end of line",
+        "suspend" => "Suspend Forge to the shell (fg returns)",
+        "verbosity_cycle" => "Cycle transcript detail: quiet, default, everything",
         _ => "",
     }
 }
@@ -64,12 +71,17 @@ pub(crate) fn all_actions() -> Vec<&'static str> {
         "tier_up",
         "tier_down",
         "toggle_reasoning",
+        "toggle_tool_groups",
+        "prev_tool_group",
+        "next_tool_group",
         "undo",
         "compact",
+        "redraw",
         "model_picker",
         "effort_cycle",
         "temper_cycle",
         "keybind_config",
+        "ide",
         "new_session",
         "copy_last",
         "scroll_up",
@@ -79,6 +91,8 @@ pub(crate) fn all_actions() -> Vec<&'static str> {
         "reload",
         "voice",
         "kill_line_forward",
+        "suspend",
+        "verbosity_cycle",
     ]
 }
 
@@ -97,7 +111,7 @@ pub fn run_keybind_configurator(keybinds: &mut KeybindsConfig) -> io::Result<boo
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
-    let defaults = KeybindsConfig::default();
+    let defaults = KeybindsConfig::defaults_for(keybinds.preset);
     let mut working = keybinds.clone();
     let actions = all_actions();
     let mut selected: usize = 0;
@@ -153,6 +167,7 @@ pub fn run_keybind_configurator(keybinds: &mut KeybindsConfig) -> io::Result<boo
                 OverlayMode::Browse => vec![
                     hint("↑↓", "move"),
                     hint("Enter", "rebind"),
+                    hint("u", "unbind"),
                     hint("r", "reset"),
                     hint("R", "reset all"),
                     hint("s", "save"),
@@ -271,6 +286,14 @@ pub fn run_keybind_configurator(keybinds: &mut KeybindsConfig) -> io::Result<boo
                             working = defaults.clone();
                             changes += 1;
                             status = Some(("✓ all keybinds reset to defaults".to_string(), true));
+                        }
+                        KeyCode::Char('u') | KeyCode::Delete => {
+                            let action = actions[selected];
+                            working
+                                .binds
+                                .insert(action.to_string(), forge_config::KeyCombo::unbound());
+                            changes += 1;
+                            status = Some((format!("✓ {action} unbound"), true));
                         }
                         KeyCode::Char('r') => {
                             let action = actions[selected];

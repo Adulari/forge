@@ -23,8 +23,15 @@ const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_SEARCH_FILE_BYTES: u64 = 512 * 1024;
 const MAX_SEARCH_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SEARCH_FILES: usize = 20_000;
+/// How many of the newest user messages and tool calls can vouch for a path outside the workspace.
+const PATH_EVIDENCE_MESSAGES: usize = 400;
 const DEFAULT_SEARCH_RESULTS: usize = 50;
 const MAX_SEARCH_RESULTS: usize = 100;
+
+mod edit;
+mod locate;
+mod sensitive;
+pub(crate) use edit::routes as edit_routes;
 
 #[derive(Debug)]
 struct WorkspaceFailure {
@@ -133,6 +140,10 @@ pub(crate) struct WorkspaceFileResponse {
     modified_ms: Option<u64>,
     hash: String,
     extension: Option<String>,
+    /// A file outside the workspace, opened because the session's transcript names it. Saving it
+    /// is refused, so the editor shows it read-only.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    read_only: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -158,15 +169,9 @@ async fn session_root(state: &DaemonState, session: &str) -> Result<PathBuf, Wor
     if session.trim().is_empty() {
         return Err(WorkspaceFailure::bad("session is required"));
     }
-    let handle = state
-        .registry
-        .get(session)
+    let raw = crate::serve_git::session_dir(state, session)
         .await
         .ok_or_else(|| WorkspaceFailure::not_found("no such session"))?;
-    let raw = handle
-        .worktree
-        .clone()
-        .unwrap_or_else(|| handle.cwd.clone());
     let root = fs::canonicalize(&raw).map_err(|_| {
         WorkspaceFailure::not_found("session has no working directory on this host")
     })?;
@@ -310,7 +315,79 @@ fn read_file(root: &Path, raw_path: &str) -> Result<WorkspaceFileResponse, Works
         extension: path
             .extension()
             .map(|extension| extension.to_string_lossy().into_owned()),
+        read_only: false,
     })
+}
+
+/// A file outside the workspace that the session's own requests name, under the same size and
+/// text limits as a workspace file.
+fn read_outside(path: &Path) -> Result<WorkspaceFileResponse, WorkspaceFailure> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| WorkspaceFailure::bad("file has no parent directory"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| WorkspaceFailure::bad("path does not name a file"))?
+        .to_string_lossy()
+        .into_owned();
+    let mut response = read_file(parent, &name)?;
+    response.root = parent.to_string_lossy().into_owned();
+    response.path = path.to_string_lossy().into_owned();
+    response.read_only = true;
+    Ok(response)
+}
+
+/// `read_file`, falling back to where the chat most likely meant (see [`locate`]) when the path
+/// is not at `<root>/<path>`.
+fn read_file_or_locate(
+    store: &forge_store::Store,
+    session: &str,
+    root: &Path,
+    raw_path: &str,
+    allow_outside: bool,
+) -> Result<WorkspaceFileResponse, WorkspaceFailure> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    // `allow_outside` is exactly "may write the workspace". A view-only device sees source and
+    // transcript, never the keys a workspace keeps next to its code.
+    let read_inside = |relative: &str| {
+        if !allow_outside && sensitive::is_sensitive(&root.join(relative), home.as_deref()) {
+            return Err(WorkspaceFailure::forbidden(
+                "this device is view-only; secret files (.env, keys, credentials) are not shown",
+            ));
+        }
+        read_file(root, relative)
+    };
+    let error = match read_inside(raw_path) {
+        Ok(response) => return Ok(response),
+        Err(error)
+            if matches!(
+                error.status,
+                StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST
+            ) =>
+        {
+            error
+        }
+        Err(error) => return Err(error),
+    };
+    let evidence = || {
+        let messages = store
+            .load_path_evidence_tail(session, PATH_EVIDENCE_MESSAGES)
+            .unwrap_or_default();
+        locate::evidence_texts(&messages)
+    };
+    match locate::locate(root, raw_path, allow_outside, evidence, home.as_deref()) {
+        Some(locate::Located::Inside(relative)) => read_inside(&relative),
+        Some(locate::Located::Outside(path)) => read_outside(&path),
+        None if error.status == StatusCode::NOT_FOUND
+            || Path::new(raw_path.trim()).is_absolute() =>
+        {
+            Err(WorkspaceFailure::not_found(format!(
+                "{} is not in this workspace, and this session never named a file at that path",
+                raw_path.trim()
+            )))
+        }
+        None => Err(error),
+    }
 }
 
 fn directory_entries(
@@ -400,7 +477,9 @@ fn search_workspace(
     raw_query: &str,
     raw_mode: &str,
     requested_limit: Option<usize>,
+    hide_secrets: bool,
 ) -> Result<WorkspaceSearchResponse, WorkspaceFailure> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
     let query = raw_query.trim();
     if query.is_empty() {
         return Err(WorkspaceFailure::bad("search query is required"));
@@ -470,6 +549,9 @@ fn search_workspace(
             continue;
         }
 
+        if hide_secrets && sensitive::is_sensitive(entry.path(), home.as_deref()) {
+            continue;
+        }
         let Ok(metadata) = entry.metadata() else {
             continue;
         };
@@ -594,13 +676,23 @@ pub(crate) async fn workspace_entries(
 
 pub(crate) async fn workspace_file(
     State(state): State<Arc<DaemonState>>,
+    auth: Option<axum::Extension<crate::serve_clients::ClientAuth>>,
     Query(params): Query<WorkspacePathQuery>,
 ) -> Response {
+    // Reading beyond the workspace needs the same trust as changing it; a view-only device sees
+    // the workspace and the transcript, nothing else on the host.
+    let allow_outside =
+        auth.is_some_and(|auth| auth.0.allows(crate::serve_clients::Scope::WorkspaceWrite));
     let root = match session_root(&state, &params.session).await {
         Ok(root) => root,
         Err(error) => return failure_response(error),
     };
-    match tokio::task::spawn_blocking(move || read_file(&root, &params.path)).await {
+    let store = state.store.clone();
+    match tokio::task::spawn_blocking(move || {
+        read_file_or_locate(&store, &params.session, &root, &params.path, allow_outside)
+    })
+    .await
+    {
         Ok(Ok(response)) => json_response(&response),
         Ok(Err(error)) => failure_response(error),
         Err(error) => failure_response(WorkspaceFailure::internal(error)),
@@ -609,14 +701,17 @@ pub(crate) async fn workspace_file(
 
 pub(crate) async fn workspace_search(
     State(state): State<Arc<DaemonState>>,
+    auth: Option<axum::Extension<crate::serve_clients::ClientAuth>>,
     Query(params): Query<WorkspaceSearchQuery>,
 ) -> Response {
+    let hide_secrets =
+        !auth.is_some_and(|auth| auth.0.allows(crate::serve_clients::Scope::WorkspaceWrite));
     let root = match session_root(&state, &params.session).await {
         Ok(root) => root,
         Err(error) => return failure_response(error),
     };
     match tokio::task::spawn_blocking(move || {
-        search_workspace(&root, &params.q, &params.mode, params.limit)
+        search_workspace(&root, &params.q, &params.mode, params.limit, hide_secrets)
     })
     .await
     {
@@ -699,11 +794,13 @@ mod tests {
         .unwrap();
         fs::write(directory.path().join("workspace.md"), "needle again\n").unwrap();
 
-        let files = search_workspace(directory.path(), "workspace", "files", Some(10)).unwrap();
+        let files =
+            search_workspace(directory.path(), "workspace", "files", Some(10), false).unwrap();
         assert_eq!(files.results.len(), 2);
         assert_eq!(files.results[0].path, "workspace.md");
 
-        let content = search_workspace(directory.path(), "needle", "content", Some(10)).unwrap();
+        let content =
+            search_workspace(directory.path(), "needle", "content", Some(10), false).unwrap();
         assert_eq!(content.results.len(), 2);
         let source_match = content
             .results
@@ -712,6 +809,27 @@ mod tests {
             .unwrap();
         assert_eq!(source_match.line, Some(2));
         assert_eq!(source_match.column, Some(10));
+    }
+
+    #[test]
+    fn view_only_callers_never_see_workspace_secrets() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join(".env"), "API_KEY=needle-secret\n").unwrap();
+        fs::write(directory.path().join("main.rs"), "// needle\n").unwrap();
+        let store = forge_store::Store::open_in_memory().unwrap();
+
+        let denied = read_file_or_locate(&store, "s", directory.path(), ".env", false).unwrap_err();
+        assert_eq!(denied.status, StatusCode::FORBIDDEN);
+        assert!(read_file_or_locate(&store, "s", directory.path(), "main.rs", false).is_ok());
+        assert!(read_file_or_locate(&store, "s", directory.path(), ".env", true).is_ok());
+
+        let viewer =
+            search_workspace(directory.path(), "needle", "content", Some(10), true).unwrap();
+        assert_eq!(viewer.results.len(), 1);
+        assert_eq!(viewer.results[0].path, "main.rs");
+        let owner =
+            search_workspace(directory.path(), "needle", "content", Some(10), false).unwrap();
+        assert_eq!(owner.results.len(), 2);
     }
 
     #[cfg(unix)]

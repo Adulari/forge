@@ -4,7 +4,7 @@ members = ["crates/*"]
 exclude = ["vendor/genai-0.6.5"]
 
 [workspace.package]
-version = "2.21.0"
+version = "2.31.0"
 edition = "2021"
 rust-version = "1.88"
 license = "AGPL-3.0-only"
@@ -26,6 +26,7 @@ forge-proxy = { package = "forge-agent-proxy", path = "crates/forge-proxy", vers
 forge-browser = { package = "forge-agent-browser", path = "crates/forge-browser", version = "2.13.6" }
 forge-device = { package = "forge-agent-device", path = "crates/forge-device", version = "2.13.6" }
 forge-config = { package = "forge-agent-config", path = "crates/forge-config", version = "2.13.6" }
+forge-reporting = { package = "forge-agent-reporting", path = "crates/forge-reporting", version = "2.13.6" }
 forge-core = { package = "forge-agent-core", path = "crates/forge-core", version = "2.13.6" }
 forge-index = { package = "forge-agent-index", path = "crates/forge-index", version = "2.13.6" }
 forge-lsp = { package = "forge-agent-lsp", path = "crates/forge-lsp", version = "2.13.6" }
@@ -35,6 +36,7 @@ forge-provider = { package = "forge-agent-provider", path = "crates/forge-provid
 forge-skills = { package = "forge-agent-skills", path = "crates/forge-skills", version = "2.13.6" }
 forge-store = { package = "forge-agent-store", path = "crates/forge-store", version = "2.13.6" }
 forge-tools = { package = "forge-agent-tools", path = "crates/forge-tools", version = "2.13.6" }
+forge-onboarding = { package = "forge-agent-onboarding", path = "crates/forge-onboarding", version = "2.13.6" }
 forge-tui = { package = "forge-agent-tui", path = "crates/forge-tui", version = "2.13.6" }
 forge-voice = { package = "forge-agent-voice", path = "crates/forge-voice", version = "2.13.6" }
 forge-workflow = { package = "forge-agent-workflow", path = "crates/forge-workflow", version = "2.13.6" }
@@ -44,7 +46,7 @@ forge-anywhere-protocol = { package = "forge-agent-anywhere-protocol", path = "c
 tokio = { version = "1.52", features = ["rt-multi-thread", "macros", "sync", "fs", "process", "io-util", "time", "net", "signal"] }
 async-trait = "0.1"
 # MCP protocol SDK; exact pin required for SSE stream compatibility.
-rmcp = { version = "=3.5.1", default-features = false }
+rmcp = { version = "=3.12.0", default-features = false }
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -53,7 +55,7 @@ anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4.6", features = ["derive"] }
-rusqlite = { version = "0.40", features = ["bundled", "trace"] }
+rusqlite = { version = "0.41", features = ["bundled", "trace", "backup"] }
 uuid = { version = "1", features = ["v4"] }
 genai = { package = "forge-agent-genai", version = "=0.6.5-forge.1", path = "vendor/genai-0.6.5" }
 # unstable-rendered-line-info: Paragraph::line_count, used to size insert_before so
@@ -70,11 +72,11 @@ crossterm = "0.29"
 globset = "0.4"
 shell-words = "1"
 libc = "0.2"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
 pulldown-cmark = { version = "0.13", default-features = false }
-# default-fancy = bundled syntaxes/themes with the pure-Rust fancy-regex backend
-# (no oniguruma C dep → clean cross-compile, smaller footprint).
-syntect = { version = "5", default-features = false, features = ["default-fancy"] }
+# Bundled syntaxes/themes with the pure-Rust fancy-regex backend (default-fancy minus the plist/yaml/html loaders, which Forge never calls)
+# (no oniguruma C dep: clean cross-compile, smaller footprint).
+syntect = { version = "5", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
 similar = "3"
 regex = "1"
 # Real BPE token counting for precise context accounting (not a chars/token estimate). Bundles the
@@ -88,7 +90,7 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "que
 # file/image uploads on POST /api/upload. qrcode renders a scan-to-connect matrix into the TUI.
 axum = { version = "0.8", features = ["ws", "multipart"] }
 tokio-tungstenite = "0.30"
-qrcode = "0.14"
+qrcode = { version = "0.14", default-features = false }
 # Cross-platform hardware probe (total RAM, CPU cores) to recommend a local-LLM size. default
 # off + only the components we read, to keep the dep light.
 sysinfo = { version = "0.39", default-features = false, features = ["system"] }

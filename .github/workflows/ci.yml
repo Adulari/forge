@@ -84,6 +84,8 @@ jobs:
         run: bash scripts/ci/test-mobile-android-workflow.sh
       - name: Test runner resource budgets
         run: bash scripts/ci/test-runner-resource-budget.sh
+      - name: Test bounded command runner
+        run: bash scripts/ci/test-run-bounded.sh
       - name: Test stale CI run cancellation safeguards
         run: bash scripts/ci/test-unstick-stale-run-cancellation.sh
       - name: Test AppImage Wayland backend fix
@@ -141,6 +143,8 @@ jobs:
         run: bash scripts/ci/test-desktop-updater-guard.sh
       - name: Enforce desktop updater artifacts
         run: bash scripts/ci/desktop-updater-guard.sh
+      - name: Test desktop OTA bundle packer
+        run: python3 scripts/ci/test_desktop_ota_pack.py
 
   anywhere-policy:
     name: anywhere plaintext-canary harness
@@ -187,7 +191,9 @@ jobs:
       # that forgets to refresh the lock (e.g. `cargo update -p forge` — a no-op, the root crate is
       # forge-cli) otherwise blows up only at release time, where the build DOES use `--locked`
       # (cost us a failed v0.4.42 release). Catch the drift on every affected Rust PR.
+      # Kept as the literal command: the ci_parity tests locate this step by its `run` text.
       - run: bash scripts/ci/rust-checks.sh
+        timeout-minutes: 42
       - name: Bound persistent build cache
         if: always()
         run: bash scripts/ci/trim-runner-cache.sh
@@ -217,17 +223,55 @@ jobs:
       # 2026-08-07: the runner store reached v26 while main was still v25, failing nine
       # `run::driver` tests on an unrelated docs PR. A per-job path also keeps concurrent jobs from
       # racing each other on one file.
-      - run: cargo test --locked --all --all-features
+      # run-bounded.sh kills the whole descendant tree on cancel or deadline: the runner service's
+      # KillMode=process otherwise lets a cancelled job's cargo/rustc keep the heavy slot busy.
+      - run: bash scripts/ci/run-bounded.sh 4800 cargo test --locked --all --all-features
+        timeout-minutes: 82
         env:
           FORGE_DB: ${{ runner.temp }}/forge-ci-test.db
       - run: |
           CARGO_TARGET_DIR="${FORGE_VENDOR_TARGET_DIR:-${CARGO_TARGET_DIR:-$PWD/vendor/genai-0.6.5/target}}" \
-            cargo test --locked --manifest-path vendor/genai-0.6.5/Cargo.toml
+            bash scripts/ci/run-bounded.sh 1500 cargo test --locked --manifest-path vendor/genai-0.6.5/Cargo.toml
+        timeout-minutes: 26
         env:
           FORGE_DB: ${{ runner.temp }}/forge-ci-vendor.db
       - name: Bound persistent build cache
         if: always()
         run: bash scripts/ci/trim-runner-cache.sh
+
+  # Linux-only CI let a dependency under `[target.'cfg(unix)'.dependencies]` that every platform
+  # uses (chrono in forge-tui) reach a release, where only release.yml's Windows leg caught it and
+  # cost days. `cargo check` of the shipped binary for the Windows target catches that class of
+  # break at PR time without linking anything. GitHub-hosted, so it never queues behind the single
+  # heavy self-hosted runner.
+  windows-check:
+    name: check (windows)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      # dtolnay/rust-toolchain ignores rust-toolchain.toml; resolve the pinned channel like
+      # release.yml so the installed target matches what cargo will actually use.
+      - name: Resolve the pinned toolchain
+        id: toolchain
+        shell: bash
+        run: sed -n 's/^ *channel *= *"\(.*\)"/channel=\1/p' rust-toolchain.toml >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16
+        with:
+          key: check-x86_64-pc-windows-msvc-${{ steps.toolchain.outputs.channel }}
+          add-job-id-key: false
+      # Errors only: the workflow-wide `-D warnings` would fail on dead-code warnings that exist
+      # today in Windows-only builds (fs_write.rs, proc_tree.rs, refresh_lock.rs), and release.yml
+      # does not deny warnings either. The goal is "does it compile", not lint parity.
+      - run: cargo check --locked --bin forge --target x86_64-pc-windows-msvc
+        env:
+          RUSTFLAGS: ""
 
   # Release-profile + `--locked` smoke on one platform. The release workflow builds with
   # `--release --locked`, and breakages there (LTO-only failures, a Cargo.lock that drifted from
@@ -235,14 +279,16 @@ jobs:
   # Catch it on every affected Rust PR. One platform keeps it cheap; the `lto = "thin"` link runs once.
   release-build:
     needs: changes
-    # Not a PR gate. The release build plus its upgrade/reconnect/rollback e2e is the single
-    # longest job in the pipeline (~12 min) and every heavy job in the repo serializes on one
-    # runner, so running it per PR set the merge throughput of the whole project. It runs on the
-    # post-merge push to main, on the weekly schedule, and on the manual dispatch release.yml
-    # fires — i.e. before anything ships — which is where a packaging break has to be caught.
+    # Not a PR gate and, since 2026-10-28, not a push gate either. The release build plus its
+    # upgrade/reconnect/rollback e2e was the single longest job in the pipeline (~9 min) and sits on
+    # the one heavy runner, so on every merge to main it ran BEFORE `test` and pushed main's CI from
+    # ~8 to ~16 minutes. The same checks now run where they protect a release: release.yml compiles
+    # the real release artifacts and runs scripts/release-upgrade-e2e.sh against the x86_64 binary
+    # before anything is published. This copy remains for the weekly schedule (catches drift between
+    # releases) and for manual dispatch (a maintainer who wants the answer on a branch now).
     if: >-
       needs.changes.outputs.release_build == 'true'
-      && github.event_name != 'pull_request'
+      && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     # See `test` above: heavy jobs serialize on the one heavy runner.
     runs-on: [self-hosted, linux, x64, heavy]
     timeout-minutes: 90
@@ -263,7 +309,7 @@ jobs:
         run: bash scripts/ci/trim-runner-cache.sh
 
   CI:
-    needs: [changes, anywhere-policy, fmt, clippy, test, release-build]
+    needs: [changes, anywhere-policy, fmt, clippy, test, windows-check, release-build]
     if: always()
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 5
@@ -286,6 +332,7 @@ jobs:
             "fmt=${{ needs.fmt.result }}" \
             "clippy=${{ needs.clippy.result }}" \
             "test=${{ needs.test.result }}" \
+            "windows-check=${{ needs.windows-check.result }}" \
             "release-build=${{ needs.release-build.result }}"; do
             name="${entry%%=*}"
             result="${entry#*=}"

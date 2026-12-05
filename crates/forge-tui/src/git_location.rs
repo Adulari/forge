@@ -112,6 +112,28 @@ impl App {
         self.refresh_git_location(Instant::now());
     }
 
+    /// The session workspace the statusline follows (`/diff` runs git here without the session).
+    pub fn workspace_path(&self) -> Option<&Path> {
+        self.git_workspace.as_deref()
+    }
+
+    /// Count a `shell` call toward the "move this session into the repo it keeps cd-ing into"
+    /// card. A no-op until the session's workspace is known.
+    pub(crate) fn observe_shell_for_project_offer(&mut self, args: &str) {
+        let (Some(cwd), Some(home)) = (
+            self.git_workspace.clone(),
+            std::env::var_os("HOME").map(PathBuf::from),
+        ) else {
+            return;
+        };
+        self.project_offer.observe_shell_args(
+            args,
+            &cwd,
+            &home,
+            &crate::project_offer::find_git_root,
+        );
+    }
+
     /// Point the statusline at `workspace` unless it already is. True when it moved.
     ///
     /// The session's workspace can change after startup: `forge chat --resume` with no id opens the
@@ -128,6 +150,31 @@ impl App {
 
     /// Re-read the location at most every two seconds. True when what the statusline shows changed.
     pub fn refresh_git_location(&mut self, now: Instant) -> bool {
+        let sync_changed = self.refresh_anywhere_sync(now);
+        self.refresh_git_location_inner(now) || sync_changed
+    }
+
+    fn refresh_anywhere_sync(&mut self, now: Instant) -> bool {
+        if self
+            .anywhere_sync_checked_at
+            .is_some_and(|at| now.duration_since(at) < Duration::from_secs(5))
+        {
+            return false;
+        }
+        self.anywhere_sync_checked_at = Some(now);
+        let wall_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let badge = forge_config::account_sync::read_sync_badge(wall_ms);
+        let changed = badge.map(|b| (b.pending, b.conflicts, b.error))
+            != self
+                .anywhere_sync
+                .map(|b| (b.pending, b.conflicts, b.error));
+        self.anywhere_sync = badge;
+        changed
+    }
+
+    fn refresh_git_location_inner(&mut self, now: Instant) -> bool {
         let Some(workspace) = &self.git_workspace else {
             return false;
         };

@@ -8,7 +8,7 @@
 //! normal dispatch at the turn boundary, in order. They are never added to the steer inbox, which
 //! feeds text to the running model turn.
 
-use forge_tui::{App, CommandAction};
+use forge_tui::{App, CommandAction, GoalControl};
 
 /// How a command behaves while a turn is active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,15 +33,51 @@ pub(crate) fn busy_policy(action: &CommandAction) -> BusyPolicy {
         | CommandAction::ListSessions
         | CommandAction::Board
         | CommandAction::Config
+        | CommandAction::Bug(_)
         | CommandAction::ClearScreen
         | CommandAction::Btw(_)
         | CommandAction::Remote { .. }
         | CommandAction::Anywhere
+        | CommandAction::Notes
+        | CommandAction::Run
+        | CommandAction::Import
+        | CommandAction::Issues
+        | CommandAction::Queue
+        | CommandAction::Ci
+        | CommandAction::Host(_)
+        | CommandAction::Control
+        | CommandAction::Turns
+        | CommandAction::Contract
+        | CommandAction::AgentClis
+        | CommandAction::Strip(_)
+        | CommandAction::Sidebar(_)
+        | CommandAction::Jobs
+        | CommandAction::History(_)
+        | CommandAction::Ide
+        | CommandAction::GoalControl(
+            GoalControl::Pause
+                | GoalControl::Clear
+                | GoalControl::Status
+                | GoalControl::Edit(_)
+                | GoalControl::Budget(_),
+        )
         | CommandAction::Thinking
         | CommandAction::ToolOutput
         | CommandAction::Image(_)
         | CommandAction::Statusline(_)
-        | CommandAction::Voice => Immediate,
+        | CommandAction::Voice
+        | CommandAction::Stash(_)
+        | CommandAction::Skills
+        | CommandAction::Theme(_)
+        // Neither takes the session lock: git and the checks run on their own thread.
+        | CommandAction::Diff(_)
+        | CommandAction::Doctor
+        // Writes the title through the session's detached store handle, never the session lock.
+        | CommandAction::Rename(_)
+        | CommandAction::Star
+        | CommandAction::Delete
+        | CommandAction::Done
+        | CommandAction::Archived(_) => Immediate,
         CommandAction::Dispatch(_)
         | CommandAction::PinModel(_)
         | CommandAction::ListModels
@@ -57,16 +93,21 @@ pub(crate) fn busy_policy(action: &CommandAction) -> BusyPolicy {
         | CommandAction::Refine(_)
         | CommandAction::Lattice(_)
         | CommandAction::Goal { .. }
+        | CommandAction::GoalControl(GoalControl::Resume)
         | CommandAction::Pr(_)
         | CommandAction::Loop { .. }
         | CommandAction::Replay(_, _)
         | CommandAction::Export(_)
         | CommandAction::Usage
+        | CommandAction::Stats(_)
         | CommandAction::Mesh(_)
         | CommandAction::Init
         | CommandAction::SetEffort(_)
         | CommandAction::SetExactEffort(_)
         | CommandAction::Subagents(_)
+        | CommandAction::Delegation(_)
+        | CommandAction::Crew(_)
+        | CommandAction::Agents
         | CommandAction::Plan(_)
         | CommandAction::Execute
         | CommandAction::Copy { .. }
@@ -76,16 +117,36 @@ pub(crate) fn busy_policy(action: &CommandAction) -> BusyPolicy {
         | CommandAction::Workflow(_)
         | CommandAction::Heartbeat(_)
         | CommandAction::Duel(_)
+        | CommandAction::Context
+        | CommandAction::Permissions(_)
+        | CommandAction::McpReconnect(_)
+        | CommandAction::AddDir(_)
+        // Move the session's workspace, so they wait for the running turn to finish.
+        | CommandAction::Worktree(_)
+        | CommandAction::Project
+        | CommandAction::Clone(_)
+        | CommandAction::Home
         // A file command/skill; `route_busy_line` refines this once the catalog says which.
         | CommandAction::Unknown(_) => Queue,
         // Resume/Undo/Checkpoints pick a different point of the conversation to return to, which
         // is meaningless once the running turn has moved on; /claude and /quit end the process.
         CommandAction::Resume(_)
+        | CommandAction::Fork(_)
         | CommandAction::Undo
         | CommandAction::ListCheckpoints
         | CommandAction::Claude
+        | CommandAction::ContinueClaude(_)
+        // Commits and pushes whatever the agent has written so far, then auto-merges it.
+        | CommandAction::Ship
         | CommandAction::Quit => Refuse,
     }
+}
+
+/// The note for a refused command that deserves its own wording; `None` for the generic one.
+pub(crate) fn refuse_note(line: &str) -> Option<&'static str> {
+    matches!(forge_tui::parse_command(line), CommandAction::Ship).then_some(
+        "⏳ ship when the turn finishes — /ship commits and merges what is written so far",
+    )
 }
 
 /// What an input surface does with a command line typed while a turn runs.
@@ -137,6 +198,9 @@ pub(crate) fn queue_command(queue: &mut Vec<String>, app: &mut App, line: &str) 
     let name = line.split_whitespace().next().unwrap_or("/").to_string();
     queue.push(line);
     app.set_queued(queue);
+    if app.queue_visible {
+        return;
+    }
     app.note(&format!(
         "⏳ queued {name} — runs when this turn finishes ({} pending)",
         queue.len()
@@ -182,7 +246,9 @@ mod tests {
             "/sessions",
             "/board",
             "/config",
-            "/clear",
+            "/cls",
+            "/diff",
+            "/doctor",
             "/btw why is the sky blue",
             "/side hi",
             "/remote",
@@ -192,14 +258,25 @@ mod tests {
             "/image a.png",
             "/statusline",
             "/voice",
+            "/rename x",
+            "/goal pause",
+            "/goal clear",
+            "/goal status",
+            "/goal edit sharper wording",
         ];
         let queued = [
+            "/goal resume",
             "/dispatch build it",
             "/model",
             "/model groq::x",
             "/models",
             "/mcp",
+            "/mcp reconnect",
             "/new",
+            "/clear",
+            "/context",
+            "/permissions",
+            "/add-dir ../lib",
             "/mode",
             "/assay",
             "/checkpoint x",
@@ -231,7 +308,15 @@ mod tests {
             "/duel x",
             "/some-file-command",
         ];
-        let refused = ["/resume abc", "/undo", "/checkpoints", "/claude", "/quit"];
+        let refused = [
+            "/resume abc",
+            "/undo",
+            "/checkpoints",
+            "/claude",
+            "/continue-claude",
+            "/quit",
+            "/ship",
+        ];
         for l in immediate {
             assert_eq!(policy(l), Immediate, "{l}");
         }
@@ -241,6 +326,17 @@ mod tests {
         for l in refused {
             assert_eq!(policy(l), Refuse, "{l}");
         }
+    }
+
+    #[test]
+    fn ship_is_refused_while_a_turn_runs_with_its_own_note() {
+        let catalog = forge_skills::Catalog::default();
+        assert_eq!(route_busy_line("/ship", &catalog, false), BusyRoute::Refuse);
+        assert_eq!(route_busy_line("/ship", &catalog, true), BusyRoute::Refuse);
+        assert!(refuse_note("/ship")
+            .unwrap()
+            .contains("ship when the turn finishes"));
+        assert!(refuse_note("/quit").is_none());
     }
 
     #[test]

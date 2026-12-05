@@ -8,14 +8,19 @@ import { Flame, Search } from "lucide-react-native";
 import React from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 
+import { SyncStatusPill } from "./anywhere/SyncStatusPill";
 import { useAuth } from "../lib/auth";
-import { modKey } from "../lib/platform";
+import { useShortcutLabel } from "../lib/shortcuts";
 import { useSessions } from "../lib/queries";
 import { usePalette } from "./overlay/CommandPalette";
+import { IdeModeControl } from "./ide/IdeModeControl";
+import { useIdeMode } from "./ide/useIdeMode";
+import { LayoutControl } from "./shell/LayoutMenu";
 import { useProviderPace, UsageRing } from "./shell/UsageRing";
 import { useTokens } from "../theme/ThemeProvider";
 import { radii, space } from "../theme/tokens";
 import { monoFamily } from "../theme/typography";
+import { isTopBarTabActive } from "../lib/topBarActive";
 
 const NAV_LINKS = [
   { label: "Fleet", href: "/" },
@@ -36,6 +41,8 @@ export interface WebTopBarProps {
 
 export function WebTopBar({ onToggleDock, dockOpen }: WebTopBarProps) {
   const tokens = useTokens();
+  const paletteHint = useShortcutLabel("command.palette");
+  const usageHint = useShortcutLabel("shell.usage");
   const router = useRouter();
   const pathname = usePathname();
   const palette = usePalette();
@@ -44,9 +51,9 @@ export function WebTopBar({ onToggleDock, dockOpen }: WebTopBarProps) {
   const waitingCount = (sessions ?? []).filter((s) => s.waiting).length;
   const activeServer = servers.find((server) => server.id === activeServerId);
   const { combinedPct } = useProviderPace();
+  const ide = useIdeMode();
 
-  const isActive = (href: string) =>
-    href === "/" ? pathname === "/" || pathname.startsWith("/session") : pathname.startsWith(href);
+  const isActive = (href: string) => isTopBarTabActive(href, pathname);
 
   return (
     <View style={[styles.bar, { backgroundColor: tokens.bg1, borderBottomColor: tokens.border }]}>
@@ -76,6 +83,7 @@ export function WebTopBar({ onToggleDock, dockOpen }: WebTopBarProps) {
         })}
       </View>
       <View style={styles.spacer} />
+      <SyncStatusPill />
       <View style={styles.server}>
         <View style={[styles.serverDot, { backgroundColor: tokens.success }]} />
         <Text style={[styles.serverLabel, { color: tokens.ink4 }]}>
@@ -88,12 +96,14 @@ export function WebTopBar({ onToggleDock, dockOpen }: WebTopBarProps) {
           disabled={!onToggleDock}
           accessibilityRole={onToggleDock ? "button" : undefined}
           accessibilityLabel={`Combined usage ${combinedPct}%${dockOpen ? ", close usage dock" : ", open usage dock"}`}
-          accessibilityHint="Command U"
+          accessibilityHint={usageHint}
           style={[styles.ringButton, dockOpen && { backgroundColor: tokens.bg3 }]}
         >
           <UsageRing pct={combinedPct} size={15} />
         </Pressable>
       ) : null}
+      <IdeModeControl />
+      {ide.visible ? null : <LayoutControl />}
       <Pressable
         onPress={() => palette.open("default")}
         accessibilityRole="button"
@@ -101,7 +111,7 @@ export function WebTopBar({ onToggleDock, dockOpen }: WebTopBarProps) {
         style={[styles.kbdChip, { borderColor: tokens.border }]}
       >
         <Search size={11} color={tokens.ink4} strokeWidth={2} />
-        <Text style={[styles.kbd, { color: tokens.ink4 }]}>{modKey}K</Text>
+        <Text style={[styles.kbd, { color: tokens.ink4 }]}>{paletteHint}</Text>
       </Pressable>
     </View>
   );

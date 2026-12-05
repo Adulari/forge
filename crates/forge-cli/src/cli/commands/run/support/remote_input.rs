@@ -4,26 +4,95 @@ use super::*;
 /// commit — cursor move + synthesized Enter — is never interleaved by local typing), then the
 /// terminal's own events. Remote keys become plain [`forge_tui::InputEvent::Key`]s here, so from
 /// this point on they are indistinguishable from local keystrokes — the ONE code path both take.
+///
+/// The bool is the event's origin: true for a remote, fleet or control channel, false for the
+/// terminal on this machine.
 pub(crate) fn next_input_event(
     remote_keys: &mut std::collections::VecDeque<forge_tui::KeyKind>,
     tui: &mut forge_tui::Tui,
-) -> Result<Option<forge_tui::InputEvent>> {
+) -> Result<Option<(forge_tui::InputEvent, bool)>> {
     if let Some(k) = remote_keys.pop_front() {
-        return Ok(Some(forge_tui::InputEvent::Key(k)));
+        return Ok(Some((forge_tui::InputEvent::Key(k), true)));
     }
-    tui.poll_event().context("reading input")
+    Ok(tui
+        .poll_event()
+        .context("reading input")?
+        .map(|ev| (ev, false)))
+}
+
+static REMOTE_ORIGIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Record where the input being handled right now came from. Set per event in the key loop and
+/// per input in the remote drain, so a host-only command is judged by who typed it, not by which
+/// code path it reached.
+pub(crate) fn set_remote_origin(remote: bool) {
+    REMOTE_ORIGIN.store(remote, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn remote_origin() -> bool {
+    REMOTE_ORIGIN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The refusal for `text` when the input being handled came from a remote channel.
+pub(crate) fn origin_refusal(text: &str) -> Option<&'static str> {
+    if remote_origin() {
+        remote_command_refusal(text)
+    } else {
+        None
+    }
 }
 
 /// True when any modal surface owns the keyboard — the same set `remote_overlay()` projects.
 pub(crate) fn any_remote_modal_open(app: &forge_tui::App) -> bool {
     app.workflow.open
         || app.config_editor.open
+        || app.anywhere_menu.open
+        || app.notes_overlay.open
+        || app.run_menu.open
+        || app.import_menu.open
+        || app.issues_menu.open
+        || app.queue_menu.open
+        || app.ship_menu.open
+        || app.workspace_menu.open
+        || app.agents_menu.open
+        || app.diff_overlay.open
+        || app.jobs_overlay.open
+        || app.history_overlay.open
         || app.command_center.open
         || app.palette.open
         || app.usage_overlay.open
         || app.mesh_overlay.open
         || app.at_picker.open
         || app.picker.open
+        || app.session_delete.is_some()
+}
+
+/// Why a command typed over a remote or fleet channel is refused, if it is. These open surfaces
+/// that change what leaves this machine, destroy data, or block the host terminal on its own
+/// stdin, so they only run from the keyboard here.
+pub(crate) fn remote_command_refusal(text: &str) -> Option<&'static str> {
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with('/') || trimmed.starts_with("//") {
+        return None;
+    }
+    match forge_tui::parse_command(text) {
+        forge_tui::CommandAction::Keys => {
+            Some("⌨ /keys is host-only (a fullscreen keybind configurator on the host terminal)")
+        }
+        forge_tui::CommandAction::Anywhere => Some(
+            "⌨ /anywhere is host-only (it switches key sync and signs in on the host terminal)",
+        ),
+        forge_tui::CommandAction::Delete => {
+            Some("⌨ /delete is host-only (a permanent delete is confirmed at the host terminal)")
+        }
+        _ => None,
+    }
+}
+
+/// Surfaces that only the host keyboard may drive. Remote keys and overlay verbs are dropped
+/// while one is open, so a menu opened at the host cannot be steered from a phone either.
+pub(crate) fn host_only_modal_open(app: &forge_tui::App) -> bool {
+    app.anywhere_menu.open || app.session_delete.is_some()
 }
 
 /// A remote overlay verb, decoded from [`remote::RemoteInput`] by the drain.
@@ -49,6 +118,12 @@ pub(crate) fn apply_overlay_input(
     op: RemoteOverlayOp,
 ) -> Vec<forge_tui::KeyKind> {
     use forge_tui::KeyKind as K;
+    if host_only_modal_open(app) {
+        return Vec::new();
+    }
+    // A phone driving an overlay has already scanned the code; leaving it up would eat the
+    // synthesized Enter meant for the picker.
+    app.polish.qr = None;
     match op {
         RemoteOverlayOp::Cancel => {
             if any_remote_modal_open(app) {
@@ -153,10 +228,19 @@ pub(crate) fn apply_overlay_input(
                 }
                 Vec::new()
             } else if app.picker.open {
+                let mut id = id.as_str();
+                if app.picker.kind == Some(forge_tui::PickerKind::Duel) {
+                    if let Some(branch) = id.strip_prefix(crate::cli::commands::run::OPEN_PR_PREFIX)
+                    {
+                        id = branch;
+                        app.picker.alt = true;
+                    }
+                }
                 if let Some(idx) = app.picker.matches().iter().position(|r| r.id == id) {
                     app.picker.selected = idx;
                     return vec![K::Enter];
                 }
+                app.picker.alt = false;
                 Vec::new()
             } else {
                 Vec::new()
@@ -184,7 +268,9 @@ pub(crate) fn prepend_attach_mentions(mentions: &mut Vec<String>, text: String) 
     }
     let m = mentions
         .drain(..)
-        .map(|p| format!("@{p}"))
+        // Braced when the path has whitespace (a workspace under "Trading Bots/"): an unbraced
+        // mention ends at the first space and the file would silently never reach the model.
+        .map(|p| crate::attach_paths::mention_for(std::path::Path::new(&p)))
         .collect::<Vec<_>>()
         .join(" ");
     format!("{m}\n{text}")
@@ -210,6 +296,23 @@ fn remote_attach_confined(path: &str, cwd: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Run `f` on the session without ever stalling the render loop. A running turn holds the session
+/// lock for its whole length, so awaiting it here would freeze the loop until the turn ends, and
+/// for good if that turn asks the UI something first. When the lock is free `f` runs now; else it
+/// runs on a task as soon as the turn lets go. The lock queues waiters in order, so `f` still runs
+/// before anything the loop starts after it (the next turn's prompt).
+fn with_session(
+    session: &Arc<tokio::sync::Mutex<Session>>,
+    f: impl FnOnce(&mut Session) + Send + 'static,
+) {
+    if let Ok(mut s) = session.try_lock() {
+        f(&mut s);
+        return;
+    }
+    let session = Arc::clone(session);
+    tokio::spawn(async move { f(&mut *session.lock().await) });
+}
+
 pub(crate) async fn handle_remote_attach(
     session: &Arc<tokio::sync::Mutex<Session>>,
     app: &mut forge_tui::App,
@@ -225,7 +328,7 @@ pub(crate) async fn handle_remote_attach(
     if image {
         match crate::image_input::load_image_file(&path) {
             Ok((att, label)) => {
-                session.lock().await.attach_images(vec![att]);
+                with_session(session, move |s| s.attach_images(vec![att]));
                 // Also record a `@path` mention, exactly like the non-image branch below: the
                 // vision attachment only rides THIS turn's provider call (`attach_images` is
                 // transient), so without a durable mention the image reference never reaches
@@ -251,35 +354,33 @@ pub(crate) async fn handle_remote_attach(
     }
 }
 
+/// Drop whatever images an earlier `Attach` left pending on the session (the session is locked
+/// by the running turn while busy, so this defers until it is free).
+pub(crate) fn discard_ambient_images(session: &Arc<tokio::sync::Mutex<Session>>) {
+    with_session(session, |s| drop(s.take_pending_images()));
+}
+
+/// A prompt's explicit attachment list, resolved: images loaded (NOT yet attached to the
+/// session) and every accepted upload path (images included) for `@path` mentions.
+pub(crate) struct ResolvedAttachments {
+    pub images: Vec<forge_types::ImageAttachment>,
+    pub mentions: Vec<String>,
+}
+
 /// Resolve a [`remote::RemoteInput::Prompt`]'s explicit, message-correlated `attachments` list
-/// (mobile-upload-race fix): when non-empty it is AUTHORITATIVE for this turn, so any stale
-/// `pending_images` left over from an unrelated `Attach` (e.g. an image already uploading for a
-/// different, adjacent message) is discarded first — it must never leak into this turn — then
-/// each listed attachment is resolved fresh with the same confinement check
-/// [`handle_remote_attach`] uses. Images ride straight onto the session; non-image files come
-/// back as plain paths (the caller prepends them onto the prompt text as `@path` mentions via
-/// [`prepend_attach_mentions`] itself, at the point where the old ambient mentions were applied —
-/// this function never touches `text`, so a `//`-escape or `/command` dispatched off the SAME
-/// prompt still parses cleanly).
-///
-/// An empty list (older client, or a plain message with genuinely no attachments) is a no-op that
-/// returns an empty `Vec` without touching any session state — callers fall back to exactly the
-/// pre-existing ambient `Attach`-then-`Prompt` behavior.
-pub(crate) async fn resolve_prompt_attachments(
-    session: &Arc<tokio::sync::Mutex<Session>>,
+/// without touching the session's images, so a busy prompt can carry them in its queue entry.
+/// Confinement and load failures are reported through `remote_notes` / `app` exactly like the
+/// ambient `Attach` leg.
+pub(crate) fn load_prompt_attachments(
     app: &mut forge_tui::App,
     remote_notes: &mut Vec<String>,
     cwd: &str,
     attachments: Vec<remote::PromptAttachment>,
-) -> Vec<String> {
-    if attachments.is_empty() {
-        return Vec::new();
-    }
-    // Drop, don't use: whatever's ambiently pending belongs to no turn now that an explicit,
-    // authoritative list has arrived for THIS one.
-    let _ = session.lock().await.take_pending_images();
-
-    let mut mentions = Vec::new();
+) -> ResolvedAttachments {
+    let mut out = ResolvedAttachments {
+        images: Vec::new(),
+        mentions: Vec::new(),
+    };
     for att in attachments {
         if !remote_attach_confined(&att.path, cwd) {
             tracing::warn!(
@@ -297,7 +398,8 @@ pub(crate) async fn resolve_prompt_attachments(
             match crate::image_input::load_image_file(&att.path) {
                 Ok((img, label)) => {
                     tracing::info!(path = %att.path, %label, "prompt image attachment resolved");
-                    session.lock().await.attach_images(vec![img]);
+                    out.images.push(img);
+                    out.mentions.push(att.path);
                     app.note(&format!("🖼 image attached ({label}) — rides this prompt"));
                 }
                 Err(e) => {
@@ -306,10 +408,40 @@ pub(crate) async fn resolve_prompt_attachments(
                 }
             }
         } else {
-            mentions.push(att.path);
+            out.mentions.push(att.path);
         }
     }
-    mentions
+    out
+}
+
+/// Resolve a [`remote::RemoteInput::Prompt`]'s explicit, message-correlated `attachments` list.
+/// `Some(list)` — even an empty one — is AUTHORITATIVE for this turn: whatever is ambiently
+/// pending (`pending_images` from an `Attach` the user may since have removed from the tray, or
+/// one uploaded for an adjacent message) is discarded first, then each listed attachment is
+/// resolved fresh with the same confinement check [`handle_remote_attach`] uses. Images ride
+/// straight onto the session; the returned paths (images too, so the stored user row records
+/// them) are prepended by the caller via [`prepend_attach_mentions`] at the point where the old
+/// ambient mentions were applied — this function never touches `text`, so a `//`-escape or
+/// `/command` dispatched off the SAME prompt still parses cleanly.
+///
+/// `None` (older client, or the local TUI) touches no session state — callers fall back to the
+/// ambient `Attach`-then-`Prompt` behavior.
+pub(crate) async fn resolve_prompt_attachments(
+    session: &Arc<tokio::sync::Mutex<Session>>,
+    app: &mut forge_tui::App,
+    remote_notes: &mut Vec<String>,
+    cwd: &str,
+    attachments: Option<Vec<remote::PromptAttachment>>,
+) -> Vec<String> {
+    let Some(attachments) = attachments else {
+        return Vec::new();
+    };
+    discard_ambient_images(session);
+    let resolved = load_prompt_attachments(app, remote_notes, cwd, attachments);
+    if !resolved.images.is_empty() {
+        with_session(session, move |s| s.attach_images(resolved.images));
+    }
+    resolved.mentions
 }
 
 /// Start or stop remote control in response to `/remote`. On: bind the server (LAN-reachable by
@@ -375,9 +507,11 @@ pub(crate) async fn toggle_remote(
                 );
             }
             app.note(&format!("  connect: {}", rc.url.url));
-            if let Some(qr) = remote::qr_lines(&rc.url.url) {
-                app.print_lines(qr);
-            }
+            app.open_qr_overlay(
+                "Remote control",
+                &rc.url.url,
+                matches!(exposure, remote::Exposure::Local),
+            );
             *remote = Some(rc);
         }
         Err(e) => {
@@ -385,4 +519,115 @@ pub(crate) async fn toggle_remote(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod host_only_tests {
+    use super::*;
+
+    #[test]
+    fn remote_channels_cannot_open_host_only_surfaces() {
+        for text in ["/anywhere", "/keys", "/delete"] {
+            assert!(remote_command_refusal(text).is_some(), "{text}");
+        }
+        assert!(remote_command_refusal("/status").is_none());
+        assert!(remote_command_refusal("fix the bug").is_none());
+    }
+
+    #[test]
+    fn plain_prompts_that_start_with_a_command_word_are_not_commands() {
+        for text in [
+            "delete the dead code",
+            "Delete the unused imports in foo.rs",
+            "anywhere we log, add the id",
+            "aw snap, it broke",
+            "keys are missing",
+            "//delete",
+        ] {
+            assert!(remote_command_refusal(text).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn remote_chars_spelling_a_host_only_command_are_refused_at_submit() {
+        use forge_tui::{InputOutcome, KeyKind};
+        for command in ["/anywhere", "/delete"] {
+            let mut app = forge_tui::App::default();
+            let mut submitted = None;
+            for ch in command.chars().map(KeyKind::Char).chain([KeyKind::Enter]) {
+                if let InputOutcome::Submit(line) = app.edit_key(ch) {
+                    submitted = Some(line);
+                }
+            }
+            let line = submitted.expect("the typed line submits");
+            set_remote_origin(true);
+            assert!(
+                origin_refusal(&line).is_some(),
+                "{command} from a remote key"
+            );
+            set_remote_origin(false);
+            assert!(origin_refusal(&line).is_none(), "{command} at the keyboard");
+            assert!(!app.anywhere_menu.open && app.session_delete.is_none());
+        }
+        set_remote_origin(false);
+    }
+
+    #[test]
+    fn remote_keys_are_dropped_while_a_host_only_menu_is_open() {
+        let mut app = forge_tui::App::default();
+        assert!(!host_only_modal_open(&app));
+        app.anywhere_menu.open = true;
+        assert!(host_only_modal_open(&app));
+    }
+
+    #[test]
+    fn remote_overlay_verbs_do_nothing_inside_a_host_only_menu() {
+        let mut app = forge_tui::App::default();
+        app.anywhere_menu.open = true;
+        for op in [
+            RemoteOverlayOp::Select("keys".into()),
+            RemoteOverlayOp::Nav(1),
+            RemoteOverlayOp::Cancel,
+        ] {
+            assert!(apply_overlay_input(&mut app, op).is_empty());
+        }
+        assert!(host_only_modal_open(&app));
+    }
+}
+
+#[cfg(test)]
+mod qr_overlay_tests {
+    use super::*;
+
+    #[test]
+    fn a_remote_overlay_verb_closes_the_qr_so_its_enter_reaches_the_picker() {
+        let mut app = forge_tui::App::default();
+        app.open_qr_overlay("Remote control", "https://x.test/a", false);
+        let keys = apply_overlay_input(&mut app, RemoteOverlayOp::Nav(1));
+        assert!(app.polish.qr.is_none());
+        assert!(
+            !app.qr_overlay_key(forge_tui::KeyKind::Enter),
+            "the QR no longer claims keys"
+        );
+        assert!(keys.len() <= 1);
+    }
+}
+
+#[cfg(test)]
+mod mention_tests {
+    use super::*;
+
+    #[test]
+    fn an_upload_under_a_path_with_spaces_is_mentioned_braced() {
+        let mut mentions = vec!["/home/f/Trading Bots/r/.forge/uploads/s/1-notes.txt".to_string()];
+        assert_eq!(
+            prepend_attach_mentions(&mut mentions, "hi".into()),
+            "@{/home/f/Trading Bots/r/.forge/uploads/s/1-notes.txt}\nhi"
+        );
+        let mut plain = vec!["/r/.forge/uploads/s/2-a.txt".to_string()];
+        assert_eq!(
+            prepend_attach_mentions(&mut plain, "x".into()),
+            "@/r/.forge/uploads/s/2-a.txt\nx"
+        );
+    }
 }

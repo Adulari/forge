@@ -15,6 +15,10 @@
 //! is printed ONCE, finished, when its result lands; the running call is shown only in the
 //! composer border.
 
+pub(crate) use super::card_text::{
+    cells, display_path, group, oneline, shorten, shorten_in, size_label, truncate_cells,
+    wrap_plain,
+};
 use super::lines::rail;
 use crate::copy_mark;
 use crate::theme::glyphs::g;
@@ -32,7 +36,7 @@ const FAILURE_TAIL_LINES: usize = 3;
 /// User-turn rows shown before the rest folds.
 pub(crate) const USER_FOLD_ROWS: usize = 6;
 /// Width of the verb column (the longest verb is six cells).
-const VERB_W: usize = 6;
+pub(crate) const VERB_W: usize = 6;
 
 /// How a card's call ended. `Running` is the state between `ToolStart` and `ToolResult`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,14 +88,40 @@ pub(crate) struct ToolCard {
     /// When the call began, and how long it took once it ended.
     pub(crate) started: Instant,
     pub(crate) ms: Option<u128>,
-    /// The file change this call made (or is about to make), shown inside the card.
+    /// The file change this call made (or is about to make), shown inside the card. Set it with
+    /// [`ToolCard::set_diff`], which also counts it.
     pub(crate) diff: Option<FileDiff>,
+    /// `(adds, dels)` of `diff`, counted once when it attached: the diff holds both whole files,
+    /// so counting it again on every redraw or summary costs a full-file diff each time.
+    pub(crate) diff_counts: (usize, usize),
     /// Earlier same-verb calls folded into this card; the fields above are the newest.
     pub(crate) group: Vec<Member>,
     /// Set on a card that stands for a folded user turn instead of a tool call.
     pub(crate) fold: Option<UserFold>,
     /// Whether the card can be expanded (full-screen). Inline cards are printed once.
     pub(crate) interactive: bool,
+    /// The tool group this call belongs to (the id of the group's first card), full-screen only.
+    pub(crate) batch: Option<u64>,
+    /// The `run_code` call this call ran inside, full-screen only.
+    pub(crate) parent: Option<u64>,
+    /// Why a failed shell command failed, from the shell-error interceptor, shown under the card
+    /// instead of as a notice repeating the command.
+    pub(crate) note: Option<CardNote>,
+    /// The rolling tail of a foreground call's output while it runs (ANSI-stripped), sampled by
+    /// the session. Dropped when the call ends: the result's `detail` takes over.
+    pub(crate) live_tail: Vec<String>,
+    /// Set once the first live sample arrived, so a running header can show a ticking clock.
+    pub(crate) live: bool,
+    /// The session's elapsed clock at the last live sample, shown to remote clients (a clock read
+    /// at snapshot time would change every frame).
+    pub(crate) live_elapsed_ms: u64,
+}
+
+/// A diagnosis attached to a failed call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CardNote {
+    pub(crate) diagnosis: String,
+    pub(crate) fix: Option<String>,
 }
 
 impl ToolCard {
@@ -110,9 +140,16 @@ impl ToolCard {
             started: Instant::now(),
             ms: None,
             diff: None,
+            diff_counts: (0, 0),
             group: Vec::new(),
             fold: None,
             interactive: true,
+            batch: None,
+            parent: None,
+            note: None,
+            live_tail: Vec::new(),
+            live: false,
+            live_elapsed_ms: 0,
         }
     }
 
@@ -137,6 +174,12 @@ impl ToolCard {
                 || !arg_rows(&self.args).is_empty())
     }
 
+    /// Give the card the file change its call makes, counted here once.
+    pub(crate) fn set_diff(&mut self, diff: FileDiff) {
+        self.diff_counts = crate::render::diff_stat(&diff);
+        self.diff = Some(diff);
+    }
+
     /// Fold the finished call this card holds into its group and start over with a new call.
     pub(crate) fn fold_in(&mut self, name: String, args: String) {
         self.group.push(Member {
@@ -149,8 +192,19 @@ impl ToolCard {
         self.detail = None;
         self.full = None;
         self.diff = None;
+        self.diff_counts = (0, 0);
         self.started = Instant::now();
+        self.live_tail.clear();
+        self.live = false;
     }
+}
+
+/// A bridged turn names Forge's own tools `mcp__forge__<tool>`. Treat those as the plain tool: the
+/// card category, headline and permission prompt all key on the bare name, and with the namespace
+/// left on, a bridged edit prompted "Allow Edit of ?" with no file and its card read as
+/// `Called forge 2 times`. Any other server's tools keep their `mcp__<server>__` name.
+pub(crate) fn bare_tool_name(name: &str) -> &str {
+    name.strip_prefix("mcp__forge__").unwrap_or(name)
 }
 
 /// `read_file` → `Read`. An unknown tool shows its own name.
@@ -168,6 +222,9 @@ pub(crate) fn verb(name: &str) -> String {
         "web_fetch" => "Fetch",
         "web_search" => "Web",
         "spawn_agents" => "Agents",
+        "submit_result" => "Result",
+        "run_code" => "Script",
+        "python" => "Python",
         other => return other.to_string(),
     }
     .to_string()
@@ -207,9 +264,12 @@ fn clean_summary(card_name: &str, summary: &str) -> String {
 pub(crate) fn outcome_text(card: &ToolCard) -> String {
     match card.status {
         CardStatus::Running => "running".to_string(),
+        // A script's summary is the first line of whatever it returned (often an inner call's
+        // `shell: exit 0`), which reads as this call's outcome when it is not.
+        CardStatus::Ok if card.name == "run_code" => "done".to_string(),
         _ => {
             if let Some(diff) = &card.diff {
-                return diff_outcome(diff);
+                return diff_outcome(diff, card.diff_counts);
             }
             let s = clean_summary(&card.name, &card.summary);
             if s.is_empty() {
@@ -225,8 +285,7 @@ pub(crate) fn outcome_text(card: &ToolCard) -> String {
     }
 }
 
-fn diff_outcome(diff: &FileDiff) -> String {
-    let (adds, dels) = crate::render::diff_stat(diff);
+fn diff_outcome(diff: &FileDiff, (adds, dels): (usize, usize)) -> String {
     let minus = g().diff_minus;
     let stat = match (adds, dels) {
         (a, 0) => format!("+{a}"),
@@ -241,9 +300,12 @@ fn diff_outcome(diff: &FileDiff) -> String {
 }
 
 /// The right-hand text of the header row: outcome, kept-output size, duration.
-fn right_text(card: &ToolCard) -> String {
+pub(crate) fn right_text(card: &ToolCard) -> String {
     let sep = format!(" {} ", g().sep);
     let mut parts = vec![outcome_text(card)];
+    if card.status == CardStatus::Running && card.live {
+        parts.push(fmt_ms(card.started.elapsed().as_millis()));
+    }
     if card.status != CardStatus::Running {
         if let Some(full) = &card.full {
             parts.push(format!("{} lines", group(full.lines)));
@@ -263,7 +325,7 @@ fn right_text(card: &ToolCard) -> String {
 }
 
 /// Status glyph and its style. `tick` animates the running spinner when given.
-fn status_mark(card: &ToolCard, tick: Option<usize>, awaiting: bool) -> (String, Style) {
+pub(crate) fn status_mark(card: &ToolCard, tick: Option<usize>, awaiting: bool) -> (String, Style) {
     let glyphs = g();
     match card.status {
         CardStatus::Running if awaiting => (glyphs.awaiting.to_string(), styles::warn()),
@@ -350,7 +412,7 @@ fn prefixed(spans: Vec<Span<'static>>, line_style: Style) -> TextLine<'static> {
     rail::with_prefix(row, line)
 }
 
-fn text_row(text: String, style: Style) -> TextLine<'static> {
+pub(crate) fn text_row(text: String, style: Style) -> TextLine<'static> {
     body_row(vec![Span::styled(text, style)])
 }
 
@@ -433,6 +495,8 @@ pub(crate) fn card_lines(card: &ToolCard, width: u16) -> Vec<TextLine<'static>> 
             }
         }
     }
+    out.extend(live_rows(card));
+    out.extend(note_rows(card));
     // The preview above is bounded; this row is the way to everything. It sits directly above the
     // collapse hint so `full_output_row` can find it without re-rendering the card.
     if let Some(full) = &card.full {
@@ -480,6 +544,7 @@ fn collapsed_body(card: &ToolCard, out: &mut Vec<TextLine<'static>>) {
         }
         return;
     }
+    out.extend(live_rows(card));
     if card.status == CardStatus::Failed {
         if let Some(detail) = &card.detail {
             let lines: Vec<&str> = detail.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -488,7 +553,39 @@ fn collapsed_body(card: &ToolCard, out: &mut Vec<TextLine<'static>>) {
                 out.push(text_row(truncate_cells(l, 200), styles::err()));
             }
         }
+        out.extend(note_rows(card));
     }
+}
+
+/// The rolling output of a call still running, dim under its header.
+fn live_rows(card: &ToolCard) -> Vec<TextLine<'static>> {
+    if card.status != CardStatus::Running {
+        return Vec::new();
+    }
+    card.live_tail
+        .iter()
+        .map(|l| text_row(truncate_cells(l, 200), styles::muted()))
+        .collect()
+}
+
+/// A failed call's diagnosis, dim under its header: the likely cause, then the fix.
+pub(crate) fn note_rows(card: &ToolCard) -> Vec<TextLine<'static>> {
+    let Some(note) = &card.note else {
+        return Vec::new();
+    };
+    let mut out: Vec<TextLine<'static>> = note
+        .diagnosis
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| text_row(l.trim().to_string(), styles::muted()))
+        .collect();
+    if let Some(fix) = note.fix.as_deref().filter(|f| !f.trim().is_empty()) {
+        out.push(body_row(vec![
+            Span::styled("fix ", styles::muted().bold()),
+            Span::styled(fix.trim().to_string(), styles::muted()),
+        ]));
+    }
+    out
 }
 
 /// The rows of a folded user turn.
@@ -543,7 +640,15 @@ fn arg_rows_for(card: &ToolCard) -> Vec<(String, String)> {
         rows.retain(|(k, _)| {
             !matches!(
                 k.as_str(),
-                "content" | "old_string" | "new_string" | "patch" | "diff" | "old" | "new"
+                "content"
+                    | "old_string"
+                    | "new_string"
+                    | "patch"
+                    | "diff"
+                    | "old"
+                    | "new"
+                    | "edits"
+                    | "tag"
             )
         });
     }
@@ -553,6 +658,16 @@ fn arg_rows_for(card: &ToolCard) -> Vec<(String, String)> {
 /// The one-line "what did this call do" text: the argument a human identifies the call BY (the
 /// shell command, the file path, the search pattern), never the raw JSON envelope.
 pub(crate) fn headline(name: &str, args: &str) -> String {
+    if name == "run_code" {
+        return super::script_row::headline(args);
+    }
+    if name == "python" {
+        return super::script_row::code(args)
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("```"))
+            .map_or_else(|| oneline(args), shorten_in);
+    }
     let Some(value) = serde_json::from_str::<Value>(args).ok() else {
         return oneline(args);
     };
@@ -560,12 +675,12 @@ pub(crate) fn headline(name: &str, args: &str) -> String {
     let cwd = get("cwd");
     let show_path = |p: String| display_path(&p, cwd.as_deref());
     let first = match name {
-        "shell" => get("command").or_else(|| {
+        "shell" => get("command").map(|c| shorten_in(&c)).or_else(|| {
             let list = value.get("commands")?.as_array()?;
             let first = list.first()?.as_str()?;
             Some(match list.len() {
-                1 => first.to_string(),
-                n => format!("{first} (+{} more)", n - 1),
+                1 => shorten_in(first),
+                n => format!("{} (+{} more)", shorten_in(first), n - 1),
             })
         }),
         "read_file" | "write_file" | "edit_file" | "list_dir" => get("path").map(show_path),
@@ -631,133 +746,6 @@ fn arg_rows(args: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// How a path is shown: relative to the call's own `cwd` when it sits under it, else with the
-/// home directory folded to `~`. A tool call's path is almost always inside the workspace, and
-/// repeating that prefix on every row costs the width the interesting tail needs.
-fn display_path(path: &str, cwd: Option<&str>) -> String {
-    if let Some(cwd) = cwd.filter(|c| !c.is_empty()) {
-        if let Some(rest) = path.strip_prefix(cwd) {
-            let rest = rest.trim_start_matches('/');
-            if !rest.is_empty() {
-                return rest.to_string();
-            }
-        }
-    }
-    shorten(path)
-}
-
-/// Replace the home directory with `~` so a path row reads as a path, not as a margin-eating
-/// absolute prefix repeated on every call.
-pub(crate) fn shorten(path: &str) -> String {
-    match std::env::var("HOME") {
-        Ok(home) if !home.is_empty() && path.starts_with(&home) => {
-            format!("~{}", &path[home.len()..])
-        }
-        _ => path.to_string(),
-    }
-}
-
-/// Collapse a multi-line value onto one line for the header row.
-fn oneline(s: &str) -> String {
-    let mut out = String::new();
-    for (i, part) in s
-        .split('\n')
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .enumerate()
-    {
-        if i > 0 {
-            out.push_str(" ⏎ ");
-        }
-        out.push_str(part);
-    }
-    out
-}
-
-/// Hard-wrap plain text to `width` cells. Never returns an empty vector, so a blank line in tool
-/// output still occupies a row (blank lines are structure in most command output).
-pub(crate) fn wrap_plain(text: &str, width: usize) -> Vec<String> {
-    use unicode_width::UnicodeWidthChar;
-    if width == 0 {
-        return vec![text.to_string()];
-    }
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut cells = 0usize;
-    for ch in text.chars() {
-        let w = UnicodeWidthChar::width(ch).unwrap_or(1);
-        if cells + w > width && !cur.is_empty() {
-            out.push(std::mem::take(&mut cur));
-            cells = 0;
-        }
-        cur.push(ch);
-        cells += w;
-    }
-    out.push(cur);
-    out
-}
-
-/// The display width of a string in terminal cells.
-pub(crate) fn cells(s: &str) -> usize {
-    use unicode_width::UnicodeWidthChar;
-    s.chars()
-        .map(|c| UnicodeWidthChar::width(c).unwrap_or(1))
-        .sum()
-}
-
-/// Truncate to `cells` display columns with an ellipsis, counting terminal cells (a CJK glyph is
-/// two) so the header's right-hand status column stays put on any content.
-pub(crate) fn truncate_cells(s: &str, cells: usize) -> String {
-    use unicode_width::UnicodeWidthChar;
-    if cells == 0 {
-        return String::new();
-    }
-    let total: usize = s
-        .chars()
-        .map(|c| UnicodeWidthChar::width(c).unwrap_or(1))
-        .sum();
-    if total <= cells {
-        return s.to_string();
-    }
-    let ellipsis = g().ellipsis;
-    let mut out = String::new();
-    let mut used = 0usize;
-    for ch in s.chars() {
-        let w = UnicodeWidthChar::width(ch).unwrap_or(1);
-        if used + w > cells.saturating_sub(ellipsis.chars().count()) {
-            break;
-        }
-        out.push(ch);
-        used += w;
-    }
-    out.push_str(ellipsis);
-    out
-}
-
-/// `1234567` → `1,234,567`.
-pub(crate) fn group(n: usize) -> String {
-    let digits = n.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
-
-/// `5,012 lines · 212 KB`.
-pub(crate) fn size_label(lines: usize, bytes: usize) -> String {
-    let size = match bytes {
-        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
-        b if b >= 1 << 10 => format!("{} KB", b.div_ceil(1 << 10)),
-        b => format!("{b} B"),
-    };
-    let unit = if lines == 1 { "line" } else { "lines" };
-    format!("{} {unit} · {size}", group(lines))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -766,6 +754,23 @@ mod tests {
     fn a_shell_batch_headline_names_the_first_command_and_the_rest() {
         let args = r#"{"commands":["cargo build","cargo test"],"cwd":"/w"}"#;
         assert_eq!(headline("shell", args), "cargo build (+1 more)");
+    }
+
+    #[test]
+    fn a_script_row_names_what_it_calls_never_its_source() {
+        let code = "await tools.edit_file({path: 'calc.py', old: 'a - b', new: 'a + b'});\n\
+                    const r = await tools.shell({command: 'pytest'});\n\
+                    await tools.edit_file({path: 'b.py', old: 'x', new: 'y'}); // tools.read_file";
+        assert_eq!(headline("run_code", code), "edit, run");
+        let json = serde_json::json!({"code": code, "timeout_secs": 30}).to_string();
+        assert_eq!(headline("run_code", &json), "edit, run");
+        assert_eq!(headline("run_code", "return 1 + 1"), "");
+        let mut c = card("run_code", code);
+        c.status = CardStatus::Ok;
+        c.summary = "script finished".to_string();
+        let row = &text(&card_lines(&c, 100))[0];
+        assert!(row.contains("Script"), "{row:?}");
+        assert!(!row.contains("old:") && !row.contains("await"), "{row:?}");
     }
 
     fn text(lines: &[TextLine<'_>]) -> Vec<String> {
@@ -959,7 +964,7 @@ mod tests {
         c.status = CardStatus::Ok;
         c.summary = "wrote".into();
         c.ms = Some(4);
-        c.diff = Some(FileDiff {
+        c.set_diff(FileDiff {
             path: "src/lib.rs".into(),
             kind,
             old: old.map(str::to_string),
@@ -968,6 +973,36 @@ mod tests {
             binary: false,
         });
         c
+    }
+
+    #[test]
+    fn an_anchored_edit_renders_as_a_normal_diff_without_its_anchor_arguments() {
+        let args = r#"{"path":"src/lib.rs","tag":"1A2B","edits":[{"start":2,"new":"two"}]}"#;
+        let mut c = card("edit_file", args);
+        c.status = CardStatus::Ok;
+        c.summary = "edited".into();
+        c.ms = Some(4);
+        c.set_diff(FileDiff {
+            path: "src/lib.rs".into(),
+            kind: forge_types::DiffKind::Modified,
+            old: Some("one\nbeta\nthree\n".into()),
+            new: Some("one\ntwo\nthree\n".into()),
+            lang: Some("rust".into()),
+            binary: false,
+        });
+        let rows = text(&card_lines(&c, 100));
+        assert!(
+            rows[0].contains("✓ Edit") && rows[0].contains("+1"),
+            "{rows:?}"
+        );
+        assert!(rows.iter().any(|r| r.contains("beta")) && rows.iter().any(|r| r.contains("two")));
+        c.expanded = true;
+        let expanded = text(&card_lines(&c, 100)).join("\n");
+        assert!(
+            !expanded.contains("1A2B") && !expanded.contains("\"start\""),
+            "{expanded}"
+        );
+        assert_eq!(headline("edit_file", args), "src/lib.rs");
     }
 
     #[test]
@@ -1061,6 +1096,7 @@ mod tests {
             ("web_fetch", "Fetch"),
             ("web_search", "Web"),
             ("spawn_agents", "Agents"),
+            ("submit_result", "Result"),
             ("mcp__srv__lookup", "lookup"),
             ("custom_tool", "custom_tool"),
         ] {

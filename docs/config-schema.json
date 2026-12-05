@@ -79,12 +79,52 @@
     },
     "update": { "$ref": "#/$defs/UpdateConfig" },
     "telemetry": { "$ref": "#/$defs/TelemetryConfig" },
+    "reporting": { "$ref": "#/$defs/ReportingConfig" },
     "statusline": {
       "type": "object",
       "description": "Customizable statusline layout (left / center / right widget segments).",
       "additionalProperties": true
     },
-    "harness": { "$ref": "#/$defs/HarnessConfig" }
+    "harness": { "$ref": "#/$defs/HarnessConfig" },
+    "power": {
+      "type": "object",
+      "description": "Whether the host keeps itself awake while Forge works.",
+      "additionalProperties": false,
+      "properties": {
+        "keep_awake": {
+          "type": "string",
+          "enum": ["off", "while_working", "while_remote", "always"],
+          "default": "while_working",
+          "description": "When forge serve holds a sleep inhibitor: never, while a turn runs, while a turn runs or an app is connected, or always. The screen can still lock."
+        }
+      }
+    },
+    "host": {
+      "type": "object",
+      "description": "Ceilings on what one daemon runs at once. 0 means no limit.",
+      "additionalProperties": false,
+      "properties": {
+        "max_active_sessions": { "type": "integer", "minimum": 0, "default": 0 },
+        "max_terminals": { "type": "integer", "minimum": 0, "default": 0 },
+        "max_helpers": { "type": "integer", "minimum": 0, "default": 0 }
+      }
+    },
+    "terminal": {
+      "type": "object",
+      "description": "Which shell terminal tabs and the agent's shell tool use.",
+      "additionalProperties": false,
+      "properties": {
+        "shell": { "type": "string", "description": "Program a new terminal tab runs. Unset uses $SHELL (%COMSPEC% on Windows)." },
+        "shell_args": { "type": "array", "items": { "type": "string" }, "default": [] },
+        "agent_shell": {
+          "type": "string",
+          "enum": ["auto", "sh", "bash", "pwsh", "powershell", "cmd"],
+          "default": "auto",
+          "description": "Shell the agent's shell tool runs commands in. PowerShell variants run with -NoProfile."
+        },
+        "prewarm": { "type": "boolean", "default": true, "description": "Start a session's first terminal when the session is created. Skipped when [host] max_terminals is set." }
+      }
+    }
   },
   "$defs": {
     "PermissionMode": {
@@ -222,10 +262,24 @@
     },
     "UpdateConfig": {
       "type": "object",
-      "description": "Startup update check against GitHub releases (throttled to once a day).",
+      "description": "Startup update check against GitHub releases (checked at most every 6 hours).",
       "additionalProperties": true,
       "properties": {
-        "enabled": { "type": "boolean", "default": true }
+        "enabled": { "type": "boolean", "default": true },
+        "auto": { "type": "boolean", "default": true, "description": "Install a newer release automatically on an interactive launch." }
+      }
+    },
+    "ReportingConfig": {
+      "type": "object",
+      "description": "Automatic, scrubbed error reports for Forge's own bugs. See docs/features/issue-reporting.md. FORGE_NO_REPORTS=1 forces off.",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["auto", "ask", "off"],
+          "default": "auto",
+          "description": "auto sends a scrubbed report in the background, ask shows the exact report first, off sends nothing."
+        }
       }
     },
     "TelemetryConfig": {

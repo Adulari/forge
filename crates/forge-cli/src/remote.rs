@@ -84,7 +84,7 @@ pub(crate) fn generate_self_signed(sans: Vec<String>) -> Result<SelfSignedCert, 
 /// Compute a SHA-256 digest over `bytes` and return it as uppercase colon-separated hex,
 /// e.g. `"AB:CD:EF:…"`. Pure-Rust, no external crypto dep — we just need a fingerprint for
 /// display, not a security-critical MAC, so a straightforward byte-by-byte implementation is fine.
-fn sha256_fingerprint(bytes: &[u8]) -> String {
+pub(crate) fn sha256_fingerprint(bytes: &[u8]) -> String {
     // SHA-256 is available via rustls/ring which are already in the dep tree, but rather than
     // adding another direct dep (ring or sha2) we implement the digest inline using the
     // `rustls` re-export of the ring digest via `rustls::crypto::ring`. However, the cleanest
@@ -330,9 +330,15 @@ pub struct RemoteUrl {
 /// posture. `temper` remains the human-facing label for older clients.
 pub const PROTOCOL_VERSION: u32 = 10;
 
+pub(crate) mod ci;
 mod event_log;
+pub(crate) mod goal;
+mod thread_error;
+pub use ci::SnapCi;
 use event_log::lock_event_log;
 pub use event_log::{EventLog, SnapshotFrame, EVENT_LOG_CAP};
+pub use goal::SnapGoal;
+pub use thread_error::{HistoryGap, LastTurnEnd, ThreadError};
 
 /// Hard cap on a single inbound WebSocket frame (a [`RemoteInput`]). Inputs are short prompts or
 /// answers; anything larger is dropped to bound memory + parse cost from a hostile/buggy client.
@@ -379,6 +385,18 @@ pub struct SnapSubagent {
     /// interactive prompt is session-level and rides in [`Snapshot::permission_prompt`].
     #[serde(default)]
     pub permission_prompt: Option<String>,
+    /// The child's own session id, present only when this row is a persisted child session the
+    /// daemon can serve as a nested read-only session (`/ws?session=<id>`, `/api/history`).
+    /// Absent for bridged-CLI subagents, which have no session of their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+/// The parent a subagent child session hangs off; set on a child's snapshot only.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct SnapParent {
+    pub id: String,
+    pub title: String,
 }
 
 /// The live workflow-run projection (v8.1) — phases + narration + finish state. Agent rows ride
@@ -423,6 +441,17 @@ pub struct SnapTranscriptRow {
 pub struct SnapOption {
     pub label: String,
     pub description: String,
+}
+
+/// The repository an idle Home-scope session keeps working in ([`Snapshot::project_suggestion`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SnapProjectSuggestion {
+    /// Absolute path of the repository root: what [`RemoteInput::ProjectMove`] echoes back.
+    pub path: String,
+    /// The directory name, for the card's title.
+    pub name: String,
+    /// How many shell calls entered it.
+    pub calls: u32,
 }
 
 /// One row of the projected modal overlay ([`SnapOverlay::rows`]): an opaque `id` the page echoes
@@ -556,7 +585,7 @@ pub struct Snapshot {
     #[serde(default)]
     pub last_turn_outcome: Option<String>,
     /// The precise stop reason behind `last_turn_outcome` (`final_answer`, `max_steps`,
-    /// `budget_exhausted`, `interrupted`, `no_output`), for callers that want the detail.
+    /// `budget_exhausted`, `interrupted`, `no_output`, `stalled`), for callers that want the detail.
     #[serde(default)]
     pub last_stop_reason: Option<String>,
     /// Turns this driver has finished (additive). Restarts at 0 when the driver restarts, so a
@@ -585,6 +614,22 @@ pub struct Snapshot {
     pub context_limit: Option<u32>,
     /// The trailing edge of the in-flight streaming reply (plain text; re-sent each frame).
     pub streaming: String,
+    /// UTF-16 code units of the reply that precede `streaming` (additive). `streaming` is only
+    /// the reply's last 2 KiB, so a client keeps what it already has up to this offset and
+    /// appends the tail; 0 while the whole reply fits, and from an older host.
+    #[serde(default)]
+    pub streaming_offset: u64,
+    /// What the running turn is doing, in words ("model reasoning", "running tool"); "" when
+    /// idle (additive). Changes only at phase boundaries, so it costs no extra frames.
+    #[serde(default)]
+    pub activity: String,
+    /// When the running turn started, Unix milliseconds; 0 when idle (additive).
+    #[serde(default)]
+    pub turn_started_at: u64,
+    /// The expert-on-call line, `expert: <model> · 1 consult · 2.1% of weekly window` (additive).
+    /// Absent until the session has consulted its expert (`[harness.expert]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expert: Option<String>,
     /// Recent finalized scrollback lines (plain text, newest last; bounded).
     pub transcript: Vec<String>,
     /// The same lines, each tagged with its provenance (v9) — see [`SnapTranscriptRow`]. Rides
@@ -607,6 +652,16 @@ pub struct Snapshot {
     pub queued: Vec<String>,
     /// A pending permission prompt, if the turn is blocked on a y/n.
     pub permission_prompt: Option<String>,
+    /// The standing rule the pending permission prompt offers (additive): this command shape was
+    /// allowed several times in the project and never refused. A client shows it as a secondary
+    /// button and answers `allow` with `scope: "rule"` to accept; absent from older hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_suggestion: Option<forge_types::RuleSuggestion>,
+    /// The repository an idle Home-scope session keeps `cd`-ing into (additive): a client shows
+    /// "Move it there?" and answers with [`RemoteInput::ProjectMove`] or
+    /// [`RemoteInput::ProjectDismiss`]. Absent from older hosts and when nothing is offered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_suggestion: Option<SnapProjectSuggestion>,
     /// A pending AskUserQuestion, if the turn is blocked on a choice.
     pub question: Option<String>,
     /// The options for a pending AskUserQuestion (tappable buttons on the page).
@@ -633,6 +688,9 @@ pub struct Snapshot {
     /// `None` when no `run_workflow` script has run this turn.
     #[serde(default)]
     pub workflow: Option<SnapWorkflow>,
+    /// The `/goal` run, live or ended (additive) — see [`SnapGoal`]. Absent until one starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<SnapGoal>,
     /// The AI-predicted next prompt (v8), if any — the page shows it as the composer's
     /// placeholder text (prefixed "suggested: "). `None` when there is none, or once dismissed
     /// by a fresh turn/session on the host.
@@ -658,6 +716,115 @@ pub struct Snapshot {
     pub resync: bool,
     /// `true` once remote control has been turned off (tells the page to stop reconnecting).
     pub closed: bool,
+    /// Set when this snapshot describes a subagent child session served read-only through its
+    /// parent; absent for every ordinary session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<SnapParent>,
+    /// Why the last turn failed, set from the turn's end until the next turn starts (additive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_error: Option<ThreadError>,
+    /// How the last turn ended when it did not finish cleanly (additive): the reason it stopped
+    /// and a plain label, kept until the next turn ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_end: Option<LastTurnEnd>,
+    /// Set on the one resync frame a reconnecting client gets when the host could not replay what
+    /// it missed (additive). Per connection, never part of the shared broadcast frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_gap: Option<HistoryGap>,
+    /// Progress of the worktree's background copy + `setup` (additive). Absent for sessions
+    /// whose worktree needed no provisioning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_setup: Option<SnapWorktreeSetup>,
+    /// One line saying what a worktree session was branched from and why, e.g. `based on
+    /// origin/main @1a2b3c4 (local main was 3 behind)` (additive). Absent for sessions that did
+    /// not create their worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_base: Option<String>,
+    /// The rolling output of the foreground tool call in flight (additive): the last few lines,
+    /// ANSI stripped, plus how long it has run. Absent when no call is reporting; a client that
+    /// does not know the key ignores it. Never part of the transcript or the model's context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_tail: Option<SnapLiveTail>,
+    /// Set while the turn waits out a provider outage (additive, `mesh.outage_wait_secs`): which
+    /// provider is down, since when, and when the next probe and the end of the wait are. A
+    /// client shows it as a banner on the session. Absent otherwise and from older hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outage: Option<SnapOutage>,
+    /// The local CI plan for the session's repository (additive): plan size, the run in flight,
+    /// the last run per step and the step holding a goal or push back. Absent until the
+    /// repository has had a run. The plan itself is `GET /api/sessions/{id}/ci`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci: Option<SnapCi>,
+}
+
+/// A turn waiting out a provider outage. Times are unix seconds.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct SnapOutage {
+    pub model: String,
+    pub provider: String,
+    pub since_unix: u64,
+    pub next_try_unix: u64,
+    pub until_unix: u64,
+    pub attempts: u32,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct SnapLiveTail {
+    pub tool: String,
+    pub lines: Vec<String>,
+    pub elapsed_ms: u64,
+}
+
+/// `state` is `running`, `done` or `failed`; `message` is the summary or the failure with the
+/// tail of the command's output.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct SnapWorktreeSetup {
+    pub state: String,
+    pub message: String,
+}
+
+/// Minimum gap between two frames that differ only in the streamed reply. A model emits tokens
+/// far faster than anyone reads; at the loop's tick rate every token was a full snapshot frame
+/// to every client (~33/s from the daemon, ~60/s from a remote-controlled TUI), which costs
+/// phones battery, data and JS time. Any other change still goes out on the next tick.
+pub(crate) const STREAM_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Paces frames that only move the streamed reply forward; see [`STREAM_FRAME_INTERVAL`].
+#[derive(Default)]
+pub(crate) struct StreamPacer {
+    last_sent: Option<std::time::Instant>,
+}
+
+impl StreamPacer {
+    /// Whether `next` should wait: it differs from the last sent frame only in the streamed
+    /// reply, and that frame went out less than [`STREAM_FRAME_INTERVAL`] ago. The caller keeps
+    /// rebuilding while busy, so the held text goes out on a later tick (or with the next real
+    /// change, whichever comes first).
+    pub(crate) fn hold(&self, prev: Option<&Snapshot>, next: &Snapshot) -> bool {
+        let recent = self
+            .last_sent
+            .is_some_and(|at| at.elapsed() < STREAM_FRAME_INTERVAL);
+        recent && prev.is_some_and(|prev| next.only_stream_differs(prev))
+    }
+
+    pub(crate) fn sent(&mut self) {
+        self.last_sent = Some(std::time::Instant::now());
+    }
+}
+
+impl Snapshot {
+    /// Whether `self` and `prev` differ only in the streamed reply text and its offset (the
+    /// revision is ignored too: candidates carry the last one until they are sent).
+    fn only_stream_differs(&self, prev: &Snapshot) -> bool {
+        let aligned = Snapshot {
+            streaming: prev.streaming.clone(),
+            streaming_offset: prev.streaming_offset,
+            revision: prev.revision,
+            ..self.clone()
+        };
+        aligned == *prev
+    }
 }
 
 impl Default for Snapshot {
@@ -686,6 +853,10 @@ impl Default for Snapshot {
             context_tokens: 0,
             context_limit: None,
             streaming: String::new(),
+            streaming_offset: 0,
+            activity: String::new(),
+            turn_started_at: 0,
+            expert: None,
             transcript: Vec::new(),
             transcript_rows: Vec::new(),
             transcript_total: 0,
@@ -693,6 +864,8 @@ impl Default for Snapshot {
             subagents: Vec::new(),
             queued: Vec::new(),
             permission_prompt: None,
+            permission_suggestion: None,
+            project_suggestion: None,
             question: None,
             question_options: Vec::new(),
             question_allow_other: false,
@@ -702,6 +875,7 @@ impl Default for Snapshot {
             diff: None,
             plan: None,
             workflow: None,
+            goal: None,
             suggested_prompt: None,
             copy_text: None,
             prompt_seq: 0,
@@ -709,6 +883,15 @@ impl Default for Snapshot {
             revision: 0,
             resync: false,
             closed: false,
+            parent: None,
+            thread_error: None,
+            last_turn_end: None,
+            history_gap: None,
+            worktree_setup: None,
+            worktree_base: None,
+            live_tail: None,
+            outage: None,
+            ci: None,
         }
     }
 }
@@ -757,6 +940,10 @@ pub struct HistoryRow {
     /// the bundled PWA and older clients never saw.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_phase: Option<String>,
+    /// Lines an edit call changed and what a model reply cost; each key is present only when the
+    /// store can state it.
+    #[serde(flatten)]
+    pub stats: forge_store::RowStats,
 }
 
 /// The seam through which the server reads persisted transcript pages WITHOUT depending on
@@ -776,21 +963,44 @@ pub enum RemoteInput {
     ///
     /// `attachments` (added v7.1) is the message-correlated, client-computed list of uploads
     /// that ride THIS specific prompt — e.g. the mobile composer's tray at send time. When
-    /// non-empty it is authoritative for this turn and any stale ambient `Attach` state (from an
-    /// unrelated upload for an adjacent message) is discarded instead of used. `#[serde(default)]`
-    /// keeps a bare `{"kind":"prompt","text":"..."}` (older clients, or the local TUI's own
-    /// ambient `/image <path>` flow) parsing fine — an empty list falls back to exactly the old
-    /// ambient `Attach`-then-`Prompt` behavior.
+    /// present (`Some`, even an empty list) it is authoritative for this turn: exactly those
+    /// uploads ride it and any ambient `Attach` state (an upload the user later removed from the
+    /// tray, or one for an adjacent message) is discarded. `#[serde(default)]` keeps a bare
+    /// `{"kind":"prompt","text":"..."}` (older clients, or the local TUI's own ambient
+    /// `/image <path>` flow) parsing as `None`, which keeps the old ambient
+    /// `Attach`-then-`Prompt` behavior.
     Prompt {
         text: String,
         #[serde(default)]
-        attachments: Vec<PromptAttachment>,
+        attachments: Option<Vec<PromptAttachment>>,
     },
     /// Answer a pending permission prompt: `true` = allow (y), `false` = deny (n). `seq` echoes
     /// the [`Snapshot::prompt_seq`] the page rendered its buttons from; the drain ignores a
     /// mismatch (the prompt changed under the tap). REQUIRED — a seq-less legacy (v2) answer
     /// fails to parse and is dropped, by design: it can't prove which prompt it approves.
-    Allow { yes: bool, seq: u64 },
+    ///
+    /// `note` is the optional one-line reason (on a deny) or instruction (on an allow) the user
+    /// typed; it reaches the model with the tool result. Absent from older clients.
+    ///
+    /// `scope` widens an allow: `"session"` is the TUI's "allow for this session" (a grant scoped
+    /// to what the prompt showed, not saved); `"rule"` accepts the rule the snapshot's
+    /// `permission_suggestion` offered (a project-scoped always-allow). Absent or unknown means
+    /// allow once, so an older client or daemon degrades to the plain allow.
+    Allow {
+        yes: bool,
+        seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+    },
+    /// Accept the snapshot's `project_suggestion`: re-root the session into that repository, as
+    /// `/project` does. `path` echoes the suggestion the client rendered; one that no longer
+    /// matches (the offer changed or was already answered) is dropped with a note.
+    ProjectMove { path: String },
+    /// Decline the snapshot's `project_suggestion`: it is not offered again for that repository in
+    /// this session. `path` echoes the suggestion as on [`RemoteInput::ProjectMove`].
+    ProjectDismiss { path: String },
     /// Answer a pending AskUserQuestion with a free-text line (a number picks an option). `seq`
     /// as on [`RemoteInput::Allow`].
     Answer { text: String, seq: u64 },
@@ -835,6 +1045,20 @@ pub enum RemoteInput {
     /// running turn at its next step, so a peer's follow-up cannot act as a steer. While idle it
     /// starts a turn immediately, exactly like [`RemoteInput::Prompt`].
     FollowUp { text: String },
+    /// The app's "queue, don't steer" send: like a [`RemoteInput::Prompt`] typed mid-turn, but the
+    /// text only waits behind the running turn and is never offered to it. While idle it starts a
+    /// turn immediately, exactly like a prompt.
+    Queue {
+        text: String,
+        #[serde(default)]
+        attachments: Option<Vec<PromptAttachment>>,
+    },
+    /// Move ONE queued prompt to position `to` in [`Snapshot::queued`]. `index` + `text` echo the
+    /// row the client rendered, so a queue that shifted under the tap is detected and dropped.
+    QueueMove { index: u64, text: String, to: u64 },
+    /// Run ONE queued prompt next: put it at the head of the queue and stop the running turn, as
+    /// Esc does in the terminal (`index` + `text` as on [`RemoteInput::QueueMove`]).
+    QueueSendNow { index: u64, text: String },
 }
 
 /// One message-correlated attachment riding a [`RemoteInput::Prompt`] (v7.1) — the client's own
@@ -874,6 +1098,44 @@ pub fn named_key(name: &str) -> Option<forge_tui::KeyKind> {
             K::Char(ch)
         }
     })
+}
+
+/// Longest remote note kept: one line of reasoning, not a pasted essay.
+const MAX_REMOTE_NOTE_CHARS: usize = 500;
+
+/// The confirm reply a remote [`RemoteInput::Allow`] resolves to: the allow/deny outcome plus the
+/// optional one-line note, bounded, which the model reads next to the tool result.
+pub fn allow_reply(
+    yes: bool,
+    note: Option<&str>,
+    scope: Option<&str>,
+) -> forge_types::ConfirmReply {
+    if yes && scope == Some("rule") {
+        let mut reply = forge_types::ConfirmReply::accepting_rule();
+        reply.note = bounded_note(note);
+        return reply;
+    }
+    let outcome = if yes && scope == Some("session") {
+        forge_types::ConfirmOutcome::AllowSession
+    } else if yes {
+        forge_types::ConfirmOutcome::Allow
+    } else {
+        forge_types::ConfirmOutcome::Deny
+    };
+    forge_types::ConfirmReply::with_note(outcome, &bounded_note(note).unwrap_or_default())
+}
+
+fn bounded_note(note: Option<&str>) -> Option<String> {
+    let note: String = note
+        .unwrap_or("")
+        .lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(MAX_REMOTE_NOTE_CHARS)
+        .collect();
+    let note = note.trim();
+    (!note.is_empty()).then(|| note.to_string())
 }
 
 /// True when a remote Allow/Answer's echoed `seq` targets the prompt that is pending NOW (see
@@ -1387,7 +1649,7 @@ pub(crate) fn history_include_tools(raw: Option<&str>) -> bool {
 async fn usage_page() -> Response {
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
-        serde_json::json!({"week":{"sinceEpoch": chrono::Utc::now().timestamp() - 604800,"combined":{"inputTokens":0,"outputTokens":0,"costUsd":0.0},"providers":[]},"session":null,"quota":[]}).to_string(),
+        serde_json::json!({"week":{"sinceEpoch": jiff::Timestamp::now().as_second() - 604800,"combined":{"inputTokens":0,"outputTokens":0,"costUsd":0.0},"providers":[]},"session":null,"quota":[]}).to_string(),
     ).into_response()
 }
 
@@ -1468,6 +1730,50 @@ async fn ws_session(socket: WebSocket, state: Arc<ServerState>, since: u64) {
 
 const MAX_REPLAY_FRAMES: usize = 8;
 
+enum Forwarded {
+    Sent,
+    Duplicate,
+    Closed,
+    Rejected(serde_json::Error),
+}
+
+#[derive(serde::Deserialize)]
+struct ClientMsgIdProbe {
+    client_msg_id: Option<String>,
+}
+
+/// Parse one inbound frame and hand it to the render loop. A `prompt`/`queue` carrying a `client_msg_id`
+/// already seen on this session is a client retry after a lost acknowledgement: it is dropped so
+/// the prompt is queued exactly once. The field is optional; frames without it behave as before.
+async fn forward_remote_input(
+    events: &Mutex<EventLog>,
+    input_tx: &mpsc::Sender<RemoteInput>,
+    text: &str,
+) -> Forwarded {
+    let input = match serde_json::from_str::<RemoteInput>(text) {
+        Ok(input) => input,
+        Err(error) => return Forwarded::Rejected(error),
+    };
+    if matches!(
+        input,
+        RemoteInput::Prompt { .. } | RemoteInput::Queue { .. }
+    ) {
+        let id = serde_json::from_str::<ClientMsgIdProbe>(text)
+            .ok()
+            .and_then(|probe| probe.client_msg_id)
+            .filter(|id| !id.is_empty() && id.len() <= 128);
+        if let Some(id) = id {
+            if !lock_event_log(events).first_sighting(&id) {
+                return Forwarded::Duplicate;
+            }
+        }
+    }
+    match input_tx.send(input).await {
+        Ok(()) => Forwarded::Sent,
+        Err(_) => Forwarded::Closed,
+    }
+}
+
 /// The transport-independent body of one connected WebSocket client: replay-from-rev (or a
 /// full `resync` snapshot), then live-follow the watch channel out and parse [`RemoteInput`]s
 /// in. Shared verbatim between the in-chat single-session server ([`ws_session`]) and the
@@ -1479,6 +1785,73 @@ pub(crate) async fn pump_ws(
     events: Arc<std::sync::Mutex<EventLog>>,
     input_tx: mpsc::Sender<RemoteInput>,
     since: u64,
+) {
+    pump_ws_draining(
+        socket,
+        snapshot_rx,
+        events,
+        input_tx,
+        since,
+        None,
+        None,
+        WsLiveness::DEFAULT,
+    )
+    .await;
+}
+
+/// The close frame a daemon sends when it is about to restart: code 1001 ("going away") with a
+/// reason clients show as "host restarting" rather than treating the drop as an outage.
+pub(crate) fn host_restarting_close() -> Message {
+    Message::Close(Some(axum::extract::ws::CloseFrame {
+        code: 1001,
+        reason: "host restarting".into(),
+    }))
+}
+
+/// Resolves when the daemon announces it is going away (or its sender is gone).
+pub(crate) async fn wait_going_away(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|gone| *gone).await;
+}
+
+/// Resolves when `going_away` flips to `true`; never resolves without one.
+async fn host_going_away(going_away: &mut Option<watch::Receiver<bool>>) {
+    match going_away {
+        Some(rx) => {
+            if rx.wait_for(|gone| *gone).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// How a socket tells a vanished client from a quiet one. Phones leave networks without a FIN,
+/// so the kernel keeps the connection (and the "a client is attached" state that suppresses
+/// pushes) for ~15 minutes; the server pings, and any frame from the client counts as alive.
+#[derive(Clone, Copy)]
+pub(crate) struct WsLiveness {
+    pub(crate) ping_every: std::time::Duration,
+    pub(crate) idle: std::time::Duration,
+}
+
+impl WsLiveness {
+    pub(crate) const DEFAULT: Self = Self {
+        ping_every: std::time::Duration::from_secs(20),
+        idle: std::time::Duration::from_secs(60),
+    };
+}
+
+/// [`pump_ws`] that also announces a daemon shutdown to the client with a 1001 close frame.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn pump_ws_draining(
+    socket: WebSocket,
+    snapshot_rx: watch::Receiver<Arc<SnapshotFrame>>,
+    events: Arc<std::sync::Mutex<EventLog>>,
+    input_tx: mpsc::Sender<RemoteInput>,
+    since: u64,
+    mut going_away: Option<watch::Receiver<bool>>,
+    gate: Option<crate::serve_access::InputGate>,
+    liveness: WsLiveness,
 ) {
     use futures::stream::StreamExt;
     use futures::SinkExt;
@@ -1536,8 +1909,14 @@ pub(crate) async fn pump_ws(
             // `borrow_and_update` (not `borrow`): mark it seen so the forward loop doesn't
             // deliver the same frame again right away.
             let current = snap.borrow_and_update().clone();
+            // A client that arrived with a revision, and could not be caught up from the log, is
+            // told how much it missed; a fresh connection (`since == 0`) missed nothing.
+            let text = match current.snapshot.revision.checked_sub(since) {
+                Some(missed) if since > 0 && missed > 0 => current.text_with_gap(missed),
+                _ => current.text(true),
+            };
             if tx
-                .send(Message::Text(current.text(true).to_string().into()))
+                .send(Message::Text(text.to_string().into()))
                 .await
                 .is_err()
             {
@@ -1549,13 +1928,17 @@ pub(crate) async fn pump_ws(
 
     let (note_tx, mut note_rx) = mpsc::unbounded_channel::<String>();
     let mut forward = tokio::spawn(async move {
-        let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(20));
+        let mut keepalive = tokio::time::interval(liveness.ping_every);
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_sent = last_sent;
         loop {
             tokio::select! {
                 changed = snap.changed() => {
                     if changed.is_err() {
+                        // The driver ended. If the daemon announced it is going away first, say so.
+                        if going_away.as_ref().is_some_and(|rx| *rx.borrow()) {
+                            let _ = tx.send(host_restarting_close()).await;
+                        }
                         break;
                     }
                     // `watch` coalesces: if multiple broadcasts landed between ticks, this
@@ -1572,6 +1955,13 @@ pub(crate) async fn pump_ws(
                     if tx.send(Message::Text(r#"{"keepalive":true}"#.into())).await.is_err() {
                         break;
                     }
+                    if tx.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                }
+                _ = host_going_away(&mut going_away) => {
+                    let _ = tx.send(host_restarting_close()).await;
+                    break;
                 }
                 Some(reason) = note_rx.recv() => {
                     // Carries `keepalive` so every existing client skips it as a control frame;
@@ -1586,8 +1976,9 @@ pub(crate) async fn pump_ws(
     });
 
     // Receive inputs from the browser; forward each to the render loop's channel.
+    let dedupe_events = events.clone();
     let mut receive = tokio::spawn(async move {
-        while let Some(Ok(msg)) = rx.next().await {
+        while let Ok(Some(Ok(msg))) = tokio::time::timeout(liveness.idle, rx.next()).await {
             let text = match msg {
                 Message::Text(t) => t.to_string(),
                 Message::Binary(b) => match String::from_utf8(b.to_vec()) {
@@ -1603,19 +1994,22 @@ pub(crate) async fn pump_ws(
             if text.len() > MAX_INPUT_BYTES {
                 continue;
             }
-            match serde_json::from_str::<RemoteInput>(&text) {
-                Ok(input) => {
-                    if input_tx.send(input).await.is_err() {
-                        break; // render loop dropped the receiver (remote turned off)
-                    }
-                }
-                Err(error) => {
+            if let Some(reason) = gate.as_ref().and_then(|g| g.check(&text)) {
+                let _ = note_tx.send(reason);
+                continue;
+            }
+            match forward_remote_input(&dedupe_events, &input_tx, &text).await {
+                Forwarded::Sent | Forwarded::Duplicate => {}
+                Forwarded::Closed => break, // render loop dropped the receiver (remote turned off)
+                Forwarded::Rejected(error) => {
                     let _ = note_tx.send(format!("input ignored: {error}"));
                 }
             }
         }
     });
 
+    let _abort =
+        crate::serve_access::AbortOnDrop(vec![forward.abort_handle(), receive.abort_handle()]);
     // When either half ends, drop the other.
     tokio::select! {
         _ = &mut forward => { receive.abort(); }
@@ -1705,6 +2099,83 @@ mod tests {
     use super::*;
 
     #[test]
+    fn worktree_base_is_an_optional_additive_wire_field() {
+        let plain = serde_json::to_value(Snapshot::default()).unwrap();
+        assert!(plain.get("worktree_base").is_none());
+        let based = Snapshot {
+            worktree_base: Some("based on origin/main @1a2b3c4 (local main was 3 behind)".into()),
+            ..Snapshot::default()
+        };
+        let wire = serde_json::to_value(based).unwrap();
+        assert_eq!(
+            wire["worktree_base"],
+            "based on origin/main @1a2b3c4 (local main was 3 behind)"
+        );
+    }
+
+    #[test]
+    fn live_tail_is_an_optional_additive_wire_field() {
+        let idle = serde_json::to_value(Snapshot::default()).unwrap();
+        assert!(
+            idle.get("live_tail").is_none(),
+            "absent when nothing reports"
+        );
+        let running = Snapshot {
+            live_tail: Some(SnapLiveTail {
+                tool: "shell".into(),
+                lines: vec!["line 1".into()],
+                elapsed_ms: 1200,
+            }),
+            ..Snapshot::default()
+        };
+        let wire = serde_json::to_value(&running).unwrap();
+        assert_eq!(wire["live_tail"]["lines"][0], "line 1");
+        assert_eq!(wire["live_tail"]["elapsed_ms"], 1200);
+    }
+
+    #[test]
+    fn stream_pacer_holds_only_token_frames_inside_the_interval() {
+        let sent = Snapshot {
+            busy: true,
+            streaming: "Hel".into(),
+            revision: 4,
+            ..Snapshot::default()
+        };
+        let mut pacer = StreamPacer::default();
+        let token = Snapshot {
+            streaming: "Hello".into(),
+            ..sent.clone()
+        };
+        assert!(!pacer.hold(Some(&sent), &token), "nothing sent yet: send");
+        pacer.sent();
+        assert!(
+            pacer.hold(Some(&sent), &token),
+            "a token right after a frame waits"
+        );
+        let prompt = Snapshot {
+            permission_prompt: Some("run make?".into()),
+            ..token.clone()
+        };
+        assert!(
+            !pacer.hold(Some(&sent), &prompt),
+            "a real change never waits"
+        );
+        let finished = Snapshot {
+            busy: false,
+            ..token.clone()
+        };
+        assert!(
+            !pacer.hold(Some(&sent), &finished),
+            "the turn ending never waits"
+        );
+        pacer.last_sent = Some(std::time::Instant::now() - STREAM_FRAME_INTERVAL);
+        assert!(
+            !pacer.hold(Some(&sent), &token),
+            "after the interval the text goes out"
+        );
+    }
+
+    #[test]
     fn snapshot_serializes_to_json_with_all_fields() {
         let s = Snapshot {
             session_id: "abc12345".into(),
@@ -1752,6 +2223,7 @@ mod tests {
                 ok: true,
                 cost: 0.001,
                 permission_prompt: None,
+                session_id: None,
             }],
             queued: vec!["next thing".into()],
             permission_prompt: Some("allow write_file".into()),
@@ -1978,6 +2450,33 @@ mod tests {
     }
 
     #[test]
+    fn history_row_flattens_its_stats_and_omits_the_unknown_ones() {
+        let row = HistoryRow {
+            seq: 3,
+            role: "tool".into(),
+            content: "{}".into(),
+            model: None,
+            created_at: 1,
+            visibility: "llm".into(),
+            kind: "tool".into(),
+            elapsed_ms: None,
+            tool: Some("edit_file".into()),
+            tool_phase: Some("call".into()),
+            stats: forge_store::RowStats {
+                adds: Some(4),
+                dels: Some(1),
+                ..Default::default()
+            },
+        };
+        let v: serde_json::Value = serde_json::to_value(&row).unwrap();
+        assert_eq!((v["adds"].as_u64(), v["dels"].as_u64()), (Some(4), Some(1)));
+        assert!(
+            v.get("cost_usd").is_none() && v.get("input_tokens").is_none(),
+            "{v}"
+        );
+    }
+
+    #[test]
     fn history_row_serializes_the_wire_shape() {
         let row = HistoryRow {
             seq: 12,
@@ -1990,6 +2489,7 @@ mod tests {
             elapsed_ms: Some(4_500),
             tool: None,
             tool_phase: None,
+            stats: forge_store::RowStats::default(),
         };
         let v: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&row).unwrap()).unwrap();
@@ -2034,6 +2534,7 @@ mod tests {
             elapsed_ms: Some(5_500),
             tool: Some("read_file".into()),
             tool_phase: Some("result".into()),
+            stats: forge_store::RowStats::default(),
         };
         let v: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&tool_row).unwrap()).unwrap();
@@ -2164,12 +2665,17 @@ mod tests {
             serde_json::from_str::<RemoteInput>(r#"{"kind":"prompt","text":"fix it"}"#).unwrap(),
             RemoteInput::Prompt {
                 text: "fix it".into(),
-                attachments: Vec::new(),
+                attachments: None,
             }
         );
         assert_eq!(
             serde_json::from_str::<RemoteInput>(r#"{"kind":"allow","yes":true,"seq":3}"#).unwrap(),
-            RemoteInput::Allow { yes: true, seq: 3 }
+            RemoteInput::Allow {
+                yes: true,
+                seq: 3,
+                note: None,
+                scope: None
+            }
         );
         assert_eq!(
             serde_json::from_str::<RemoteInput>(r#"{"kind":"answer","text":"2","seq":9}"#).unwrap(),
@@ -2249,6 +2755,39 @@ mod tests {
         assert_eq!(named_key(""), None);
     }
 
+    #[tokio::test]
+    async fn retried_prompt_with_same_client_msg_id_is_queued_once() {
+        let events = Mutex::new(EventLog::new(8));
+        let (tx, mut rx) = mpsc::channel::<RemoteInput>(8);
+        let frame = r#"{"kind":"prompt","text":"ship it","client_msg_id":"m-1"}"#;
+        assert!(matches!(
+            forward_remote_input(&events, &tx, frame).await,
+            Forwarded::Sent
+        ));
+        assert!(matches!(
+            forward_remote_input(&events, &tx, frame).await,
+            Forwarded::Duplicate
+        ));
+        let other = r#"{"kind":"prompt","text":"ship it","client_msg_id":"m-2"}"#;
+        assert!(matches!(
+            forward_remote_input(&events, &tx, other).await,
+            Forwarded::Sent
+        ));
+        let bare = r#"{"kind":"prompt","text":"ship it"}"#;
+        for _ in 0..2 {
+            assert!(matches!(
+                forward_remote_input(&events, &tx, bare).await,
+                Forwarded::Sent
+            ));
+        }
+        drop(tx);
+        let mut queued = 0;
+        while rx.recv().await.is_some() {
+            queued += 1;
+        }
+        assert_eq!(queued, 4, "m-1 once, m-2 once, two id-less prompts");
+    }
+
     #[test]
     fn prompt_input_with_attachments_deserializes() {
         assert_eq!(
@@ -2258,7 +2797,7 @@ mod tests {
             .unwrap(),
             RemoteInput::Prompt {
                 text: "look at this".into(),
-                attachments: vec![
+                attachments: Some(vec![
                     PromptAttachment {
                         path: "/tmp/x/.forge/uploads/s1/1-shot.png".into(),
                         image: true,
@@ -2267,8 +2806,43 @@ mod tests {
                         path: "/tmp/x/.forge/uploads/s1/2-notes.txt".into(),
                         image: false,
                     },
-                ],
+                ]),
             }
+        );
+    }
+
+    #[test]
+    fn prompt_attachments_distinguish_absent_from_empty() {
+        let parse = |json: &str| serde_json::from_str::<RemoteInput>(json).unwrap();
+        assert_eq!(
+            parse(r#"{"kind":"prompt","text":"hi"}"#),
+            RemoteInput::Prompt {
+                text: "hi".into(),
+                attachments: None
+            },
+            "older clients keep the ambient behavior"
+        );
+        assert_eq!(
+            parse(r#"{"kind":"prompt","text":"hi","attachments":[]}"#),
+            RemoteInput::Prompt {
+                text: "hi".into(),
+                attachments: Some(Vec::new())
+            },
+            "an empty list is authoritative: nothing rides this prompt"
+        );
+        assert_eq!(
+            parse(r#"{"kind":"queue","text":"hi","attachments":[],"client_msg_id":"m"}"#),
+            RemoteInput::Queue {
+                text: "hi".into(),
+                attachments: Some(Vec::new())
+            },
+        );
+        assert_eq!(
+            parse(r#"{"kind":"queue","text":"hi"}"#),
+            RemoteInput::Queue {
+                text: "hi".into(),
+                attachments: None
+            },
         );
     }
 
@@ -2438,6 +3012,38 @@ mod tests {
         assert!(
             serde_json::from_str::<RemoteInput>(r#"{"kind":"dequeue","index":0,"text":"x"}"#)
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn queue_inputs_parse_and_are_seq_free() {
+        assert_eq!(
+            serde_json::from_str::<RemoteInput>(r#"{"kind":"queue","text":"later"}"#).unwrap(),
+            RemoteInput::Queue {
+                text: "later".into(),
+                attachments: None
+            }
+        );
+        assert_eq!(
+            serde_json::from_str::<RemoteInput>(
+                r#"{"kind":"queue_move","index":2,"text":"c","to":0}"#
+            )
+            .unwrap(),
+            RemoteInput::QueueMove {
+                index: 2,
+                text: "c".into(),
+                to: 0
+            }
+        );
+        assert_eq!(
+            serde_json::from_str::<RemoteInput>(
+                r#"{"kind":"queue_send_now","index":1,"text":"b"}"#
+            )
+            .unwrap(),
+            RemoteInput::QueueSendNow {
+                index: 1,
+                text: "b".into()
+            }
         );
     }
 
@@ -2832,6 +3438,9 @@ mod tests {
                 .expect("a frame arrives")
                 .expect("stream open")
                 .expect("text frame");
+            if !frame.is_text() {
+                continue;
+            }
             let text = frame.into_text().expect("text frame");
             let v: serde_json::Value = serde_json::from_str(&text).expect("frame is JSON");
             if v.get("keepalive").is_some() {
@@ -2839,6 +3448,69 @@ mod tests {
             }
             return v;
         }
+    }
+
+    /// A client that stops answering (a phone off its network, no FIN) must stop counting as
+    /// attached, or pushes stay suppressed until the kernel gives up on the connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn silent_client_is_dropped_after_the_idle_deadline() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let clients = Arc::new(AtomicUsize::new(0));
+        let (_snapshot_tx, snapshot_rx) =
+            watch::channel(Arc::new(SnapshotFrame::new(Snapshot::default())));
+        let (input_tx, _input_rx) = mpsc::channel::<RemoteInput>(4);
+        let events = Arc::new(std::sync::Mutex::new(EventLog::new(EVENT_LOG_CAP)));
+        let liveness = WsLiveness {
+            ping_every: std::time::Duration::from_millis(50),
+            idle: std::time::Duration::from_millis(300),
+        };
+        let counter = clients.clone();
+        let app = Router::new().route(
+            "/ws",
+            get(move |ws: axum::extract::WebSocketUpgrade| async move {
+                ws.on_upgrade(move |socket| async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    pump_ws_draining(
+                        socket,
+                        snapshot_rx,
+                        events,
+                        input_tx,
+                        0,
+                        None,
+                        None,
+                        liveness,
+                    )
+                    .await;
+                    counter.fetch_sub(1, Ordering::SeqCst);
+                })
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let (silent, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws"))
+            .await
+            .expect("WS handshake");
+        let wait_for = |want: usize| {
+            let clients = clients.clone();
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while clients.load(Ordering::SeqCst) != want {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .is_ok()
+            }
+        };
+        assert!(wait_for(1).await, "client counted as attached");
+        assert!(
+            wait_for(0).await,
+            "a client that never answers is dropped after the idle deadline"
+        );
+        drop(silent);
+        server.abort();
     }
 
     /// `start()` binds a real port + spawns the server task. This is the real round-trip smoke:
@@ -2966,6 +3638,7 @@ mod tests {
                     elapsed_ms: Some(0),
                     tool: None,
                     tool_phase: None,
+                    stats: forge_store::RowStats::default(),
                 }]
             });
             let rc =
@@ -2993,6 +3666,10 @@ mod tests {
             let v: serde_json::Value = next_snapshot(&mut ws).await;
             assert_eq!(v["revision"], 3, "fresh connect sees the current frame");
             assert_eq!(v["resync"], true, "fresh connect is a resync");
+            assert!(
+                v.get("history_gap").is_none(),
+                "a fresh connect missed nothing"
+            );
             drop(ws); // the phone goes through a tunnel…
 
             // 3. Frames 4 and 5 happen while disconnected.
@@ -3032,6 +3709,12 @@ mod tests {
                 "a long gap jumps straight to the present"
             );
             assert_eq!(v["resync"], true, "the jump is flagged as a resync");
+            assert_eq!(
+                v["history_gap"]["count"],
+                current - 6,
+                "and says how much it skipped"
+            );
+            assert_eq!(v["history_gap"]["reason"], "replay_window_exceeded");
             broadcast(current + 1);
             let v: serde_json::Value = next_snapshot(&mut ws).await;
             assert_eq!(v["revision"], current + 1, "live-follow after the resync");
@@ -3044,6 +3727,10 @@ mod tests {
                 .expect("WS handshake with foreign rev");
             let v: serde_json::Value = next_snapshot(&mut ws).await;
             assert_eq!(v["resync"], true, "an unfillable gap resyncs");
+            assert!(
+                v.get("history_gap").is_none(),
+                "a foreign revision has no count"
+            );
             assert_eq!(
                 v["revision"],
                 current + 1,
@@ -3274,6 +3961,127 @@ mod tests {
         assert!(
             rc.url.tls_fingerprint.is_none(),
             "loopback RemoteUrl must have no TLS fingerprint"
+        );
+    }
+
+    #[test]
+    fn allow_reply_carries_a_bounded_one_line_note() {
+        let deny = allow_reply(
+            false,
+            Some("  use the staging db instead\nsecond line "),
+            None,
+        );
+        assert_eq!(deny.outcome, forge_types::ConfirmOutcome::Deny);
+        assert_eq!(deny.note.as_deref(), Some("use the staging db instead"));
+        assert_eq!(allow_reply(true, None, None).note, None);
+        assert_eq!(allow_reply(true, Some("   "), None).note, None);
+        let long = "x".repeat(2000);
+        assert_eq!(
+            allow_reply(false, Some(&long), None).note.unwrap().len(),
+            500
+        );
+    }
+
+    #[test]
+    fn remote_allow_without_a_note_still_parses() {
+        let input: RemoteInput =
+            serde_json::from_str(r#"{"kind":"allow","yes":false,"seq":4}"#).unwrap();
+        assert_eq!(
+            input,
+            RemoteInput::Allow {
+                yes: false,
+                seq: 4,
+                note: None,
+                scope: None
+            }
+        );
+    }
+
+    #[test]
+    fn remote_allow_scope_session_parses_and_maps_to_a_session_grant() {
+        let input: RemoteInput =
+            serde_json::from_str(r#"{"kind":"allow","yes":true,"seq":5,"scope":"session"}"#)
+                .unwrap();
+        assert_eq!(
+            input,
+            RemoteInput::Allow {
+                yes: true,
+                seq: 5,
+                note: None,
+                scope: Some("session".into())
+            }
+        );
+        let outcome = |yes, scope| allow_reply(yes, None, scope).outcome;
+        assert_eq!(
+            outcome(true, Some("session")),
+            forge_types::ConfirmOutcome::AllowSession
+        );
+        assert_eq!(
+            outcome(true, Some("always")),
+            forge_types::ConfirmOutcome::Allow
+        );
+        assert_eq!(outcome(true, None), forge_types::ConfirmOutcome::Allow);
+        assert_eq!(
+            outcome(false, Some("session")),
+            forge_types::ConfirmOutcome::Deny
+        );
+    }
+
+    #[test]
+    fn the_rule_scope_accepts_the_offered_rule_only_on_an_allow() {
+        let accepted = allow_reply(true, Some("ship it"), Some("rule"));
+        assert!(accepted.accept_rule);
+        assert_eq!(accepted.outcome, forge_types::ConfirmOutcome::Allow);
+        assert_eq!(accepted.note.as_deref(), Some("ship it"));
+        assert!(!allow_reply(false, None, Some("rule")).accept_rule);
+        assert!(!allow_reply(true, None, Some("session")).accept_rule);
+        assert!(!allow_reply(true, None, None).accept_rule);
+    }
+
+    #[test]
+    fn the_snapshot_carries_the_suggestion_only_when_there_is_one() {
+        let mut snap = Snapshot::default();
+        assert!(serde_json::to_value(&snap)
+            .unwrap()
+            .get("permission_suggestion")
+            .is_none());
+        snap.permission_suggestion = Some(forge_types::RuleSuggestion {
+            rule: "cargo test *".into(),
+            allows: 3,
+        });
+        let v = serde_json::to_value(&snap).unwrap();
+        assert_eq!(v["permission_suggestion"]["rule"], "cargo test *");
+        assert_eq!(v["permission_suggestion"]["allows"], 3);
+    }
+
+    #[test]
+    fn the_snapshot_carries_the_project_suggestion_only_when_there_is_one() {
+        let mut snap = Snapshot::default();
+        assert!(serde_json::to_value(&snap)
+            .unwrap()
+            .get("project_suggestion")
+            .is_none());
+        snap.project_suggestion = Some(SnapProjectSuggestion {
+            path: "/home/u/code/forge".into(),
+            name: "forge".into(),
+            calls: 3,
+        });
+        let v = serde_json::to_value(&snap).unwrap();
+        assert_eq!(v["project_suggestion"]["path"], "/home/u/code/forge");
+        assert_eq!(v["project_suggestion"]["name"], "forge");
+        assert_eq!(v["project_suggestion"]["calls"], 3);
+    }
+
+    #[test]
+    fn project_offer_answers_parse() {
+        assert_eq!(
+            serde_json::from_str::<RemoteInput>(r#"{"kind":"project_move","path":"/p"}"#).unwrap(),
+            RemoteInput::ProjectMove { path: "/p".into() }
+        );
+        assert_eq!(
+            serde_json::from_str::<RemoteInput>(r#"{"kind":"project_dismiss","path":"/p"}"#)
+                .unwrap(),
+            RemoteInput::ProjectDismiss { path: "/p".into() }
         );
     }
 }

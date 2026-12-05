@@ -209,6 +209,7 @@ impl Session {
     /// emits its own one-line note). No-op when it already fits or the transcript is too short to
     /// compact. Distinct from the failover consent path ([`admit_failover_model`]).
     pub(crate) async fn auto_compact_if_needed(&mut self, model: &str) {
+        self.settle_window_lookup(model, None).await;
         let trigger = self.compaction_trigger(model);
         if needs_compaction(
             self.context_pressure_tokens(),
@@ -392,6 +393,11 @@ impl Session {
         active_model: &str,
     ) -> Result<(), CoreError> {
         self.emit_cost_snapshot(context_tokens, active_model)?;
+        // Close the turn's row (and write its stop note) before the surfaces hear it is over.
+        self.finish_turn_row(&Ok(forge_types::LoopOutcome {
+            text: final_text.to_string(),
+            stop_reason,
+        }));
         self.presenter.emit(PresenterEvent::Done {
             final_text: final_text.to_string(),
             stop_reason,

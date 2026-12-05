@@ -1,16 +1,17 @@
 {
-    "version": "2.21.0",
+    "version": "2.31.0",
     "description": "Fast, model-agnostic AI coding harness and CLI in Rust.",
     "homepage": "https://github.com/Adulari/forge",
     "license": "AGPL-3.0-only",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/Adulari/forge/releases/download/v2.21.0/forge-x86_64-pc-windows-msvc.zip",
-            "hash": "33d1b0f458c460bc5bf59019b924a121e9b67642e441222640a085b998e622eb",
+            "url": "https://github.com/Adulari/forge/releases/download/v2.31.0/forge-x86_64-pc-windows-msvc.zip",
+            "hash": "c49a80eb62663d9539e77ac2ba6edcced13d1b1385a1b93bae42595654b61870",
             "extract_dir": "forge-x86_64-pc-windows-msvc"
         }
     },
     "bin": "forge.exe",
+    "notes": "Run `forge` to finish setup: the first launch opens a short guided onboarding. `forge setup` reopens it any time.",
     "checkver": {
         "github": "https://github.com/Adulari/forge"
     },

@@ -1,10 +1,16 @@
 use serde_json::Value;
 
-/// Normalise a Claude `rateLimitType` to Forge's window vocabulary (`five_hour` / `weekly`).
-/// Claude uses `seven_day` for the weekly window; everything else passes through unchanged.
+/// Normalise a Claude `rateLimitType` to Forge's window vocabulary (`five_hour` / `weekly` and the
+/// per-model `weekly_fable` / `weekly_opus` / `weekly_sonnet`). Claude uses `seven_day` for the
+/// weekly window; everything else passes through unchanged.
 pub(super) fn normalize_window(rate_limit_type: &str) -> String {
     let t = rate_limit_type.to_lowercase();
-    if t.contains("seven") || t.contains("week") || t == "7d" {
+    // Per-model weekly meters must not collapse into the all-models `weekly` window.
+    if t.contains("overage_included") || t == "7d_oi" {
+        forge_types::subscription_pacing::FABLE_WEEKLY_WINDOW.to_string()
+    } else if t.ends_with("_opus") || t.ends_with("_sonnet") {
+        format!("weekly_{}", t.rsplit('_').next().unwrap_or_default())
+    } else if t.contains("seven") || t.contains("week") || t == "7d" {
         "weekly".to_string()
     } else if t.contains("five") || t.contains("5h") || t == "hour" {
         "five_hour".to_string()
@@ -152,6 +158,26 @@ pub fn codex_cli_detected_plan() -> Option<String> {
     let v: Value = serde_json::from_str(&body).ok()?;
     let access_token = v.get("tokens")?.get("access_token")?.as_str()?;
     forge_config::provider_oauth::extract_chatgpt_plan_type(access_token)
+}
+
+/// Whether the `codex` CLI is signed in with a ChatGPT account (its `auth.json` holds OAuth
+/// `tokens`) rather than an API key. The two see different models — a ChatGPT login is refused
+/// `gpt-5.4-mini`, an API key is not — so a list the CLI advertised only describes `codex-oauth`
+/// when this is true. `false` when the file is missing or unreadable; never logs token material.
+pub(crate) fn codex_cli_uses_chatgpt_login() -> bool {
+    let Some(path) = codex_auth_json_path() else {
+        return false;
+    };
+    let Some(auth) = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|body| serde_json::from_str::<Value>(&body).ok())
+    else {
+        return false;
+    };
+    auth.get("tokens")
+        .and_then(|tokens| tokens.get("access_token"))
+        .and_then(Value::as_str)
+        .is_some_and(|token| !token.is_empty())
 }
 
 /// Find the rollout file for a codex thread (`rollout-<ts>-<thread_id>.jsonl`) under the sessions

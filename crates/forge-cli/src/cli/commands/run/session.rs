@@ -44,8 +44,39 @@ pub(crate) fn ensure_pin_providers_known(pin: &str) -> Result<()> {
                  Run `forge models` to see usable ids, or `forge auth` to add a provider."
             );
         }
+        // An alias the installed claude advertised (cached by discovery) is valid even when
+        // Forge's own alias table predates it.
+        if prefix == forge_provider::CliKind::ClaudeCode.prefix()
+            && super::pin_check::unknown_claude_bridge_model(
+                &id,
+                forge_provider::CliKind::ClaudeCode.routable(),
+            )
+            && !crate::cli::commands::models::load_cached_catalog()
+                .is_some_and(|catalog| catalog.models().contains(&id))
+        {
+            anyhow::bail!(
+                "unknown model '{id}': the claude CLI has no such model and would silently run \
+                 its default one instead. Use one of {}, or a full `claude-…` model name.",
+                forge_provider::CliKind::ClaudeCode
+                    .default_models()
+                    .iter()
+                    .map(|m| format!("claude-cli::{m}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
     }
     Ok(())
+}
+
+/// Whether the startup "N model(s) benched" notice is worth printing. It is advice for a person
+/// (`forge models --probe`), so an unattended run (`forge run` from a script, `bench tasks`, the
+/// JSON outputs) printed it to stderr on every invocation as pure noise. It still shows there when
+/// it bears on the run: a benched model the run is pinned to is called anyway, and is the likeliest
+/// reason the run is about to fail.
+fn benched_notice_due(attended: bool, benched: &[String], pin: Option<&str>) -> bool {
+    !benched.is_empty()
+        && (attended || pin.is_some_and(|pin| pin_members(pin).iter().any(|m| benched.contains(m))))
 }
 
 fn should_refresh_codex_quota(mock: bool, pin: Option<&str>) -> bool {
@@ -128,6 +159,14 @@ pub(crate) async fn build_session_with_self_mcp(
     session_cwd: Option<&str>,
 ) -> Result<Session> {
     let mut clock = StartupClock::start();
+    if mock {
+        super::goal_envelope::MOCK_SESSION.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    // The first turn's routing reads both before its first token: the tokenizer vocabulary
+    // (~150 ms to build) and the Codex plan (an OS keyring round trip). Start them now so they
+    // overlap the rest of startup instead of adding to the first token.
+    forge_core::tokens::warm_in_background();
+    std::thread::spawn(forge_provider::detect_subscription_plans);
     let store = Arc::new(open_store()?);
     if let Some(session_id) = resume.as_deref() {
         if store
@@ -211,16 +250,17 @@ pub(crate) async fn build_session_with_self_mcp(
         // server that resolves to THIS SAME BINARY invoked with `mcp agent`, regardless of
         // what it's named in the config (covers a renamed entry too, not just literally
         // "forge").
-        let self_exe_name = std::env::current_exe().ok().and_then(|path| {
-            path.file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-        });
+        let installed = forge_types::self_exe::installed_path();
+        let self_exe_name = installed
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
         remove_recursive_self_mcp(&mut mcp_config, self_exe_name.as_deref());
     } else if config.self_mcp && !mcp_config.servers.iter().any(|s| s.name == "forge") {
-        let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("forge"));
+        let exe = forge_types::self_exe::forge_executable();
         mcp_config.servers.insert(
             0,
             forge_config::McpServerConfig {
+                disabled_tools: Vec::new(),
                 name: "forge".to_string(),
                 transport: forge_config::McpTransport::Stdio {
                     command: exe.to_string_lossy().into_owned(),
@@ -234,6 +274,7 @@ pub(crate) async fn build_session_with_self_mcp(
             },
         );
     }
+    super::session_mcp_off::apply(&mut mcp_config);
     let config_has_mcp = mcp_config.active_servers().next().is_some();
     let lattice_enabled = config.lattice.enabled;
     let config_lattice_watch = config.lattice.watch;
@@ -259,22 +300,30 @@ pub(crate) async fn build_session_with_self_mcp(
         clock.mark("codex quota refresh");
     }
     // OpenCode Go's and Kimi Code's windows only move when polled — their chat completions carry
-    // no rate-limit headers — so the same pre-routing refresh keeps pacing off stale data. Each
-    // helper's own freshness gate bounds this to one request every few minutes.
+    // no rate-limit headers. Each helper's own freshness gate bounds this to one request every few
+    // minutes. It runs in the background: awaiting it held every unpinned first token for the
+    // usage GET (~0.9 s measured, up to its 5 s timeout), while the stored reading it refreshes is
+    // at most one freshness window old. Later routes read the new reading from the store.
     if should_refresh_opencode_go_quota(mock, pin.as_deref()) {
-        crate::cli::commands::models::refresh_polled_quotas(&store).await;
-        clock.mark("polled subscription quota refresh");
+        let store = Arc::clone(&store);
+        tokio::spawn(async move {
+            crate::cli::commands::models::refresh_polled_quotas(&store).await;
+        });
     }
     let store_for_lattice = Arc::clone(&store);
     // Startup hint: if models are benched from a prior run/probe, tell the user how to recheck
     // (docs/features/mesh-routing.md — we never auto-probe, so a stale bench is the user's to clear).
     let mut presenter = presenter;
     if let Ok(report) = store.current_benched_report() {
-        if !report.is_empty() {
-            presenter.emit(forge_tui::PresenterEvent::Warning(format!(
-                "{} model(s) benched (rate-limited/unavailable) — `forge models --probe` to recheck",
-                report.len()
-            )));
+        let benched: Vec<String> = report.into_iter().map(|(model, _, _)| model).collect();
+        let notice = format!(
+            "{} model(s) benched (rate-limited/unavailable) — `forge models --probe` to recheck",
+            benched.len()
+        );
+        if benched_notice_due(presenter.is_attended(), &benched, pin.as_deref()) {
+            presenter.emit(forge_tui::PresenterEvent::Warning(notice));
+        } else if !benched.is_empty() {
+            tracing::info!("{notice}");
         }
     }
     // A provider-wide exclusion deserves its own line: it silently removes an entire subscription
@@ -291,6 +340,17 @@ pub(crate) async fn build_session_with_self_mcp(
             &store, &config, excluded,
         );
     }
+    // An installed claude with no bridge token is a configuration gap, not an outage: routing
+    // skips it quietly, so say why once per session (never per retry) and how to fix it.
+    if !mock
+        && presenter.is_attended()
+        && forge_provider::CliKind::ClaudeCode.available()
+        && !forge_provider::bridge_auth_present()
+    {
+        presenter.emit(forge_tui::PresenterEvent::Warning(
+            forge_provider::BRIDGE_SETUP_HINT.to_string(),
+        ));
+    }
 
     // Auto-discovery: build a live model catalog so the mesh routes to the best usable model
     // (docs/features/mesh-routing.md). Skipped for the offline mock and when disabled.
@@ -303,13 +363,22 @@ pub(crate) async fn build_session_with_self_mcp(
     // falls back to the seeds, and then it says so — here and in every routing rationale.
     let catalog = if !mock && config.mesh.auto_discover {
         let mut cached = read_cached_catalog();
-        if cached.is_none() {
+        // A session pinned to one model that names its provider routes nothing through the
+        // catalog: it holds neither the first frame (attended) nor the first token (a script) for
+        // the network, which on a machine's first run is up to 12 s and every installed agent CLI.
+        let need = catalog_startup::catalog_need(
+            pin.as_deref(),
+            presenter.is_attended(),
+            config.mesh.pin_failover,
+        );
+        let routes_by_catalog = need.routes_by_catalog;
+        if cached.is_none() && routes_by_catalog {
             // No catalog at all: the seed fallback can pick a disabled/unreachable provider, and a
             // one-shot run exits before a detached refresh lands. Wait (bounded) just this once.
             crate::cli::commands::models::first_run_discovery(&config).await;
             cached = read_cached_catalog();
         }
-        if cached.is_none() {
+        if cached.is_none() && routes_by_catalog {
             presenter.emit(forge_tui::PresenterEvent::Warning(
                 "no model catalog yet: built-in seed candidates for this session — discovery is \
                  running in the background and the next turn routes from the real catalog"
@@ -324,10 +393,11 @@ pub(crate) async fn build_session_with_self_mcp(
         let stale_for_bridge = cached.as_ref().is_some_and(|c| {
             pin_check::catalog_missing_routable_bridge(c.catalog.models(), |k| k.routable())
         });
-        if stale_for_bridge
-            || crate::cli::commands::models::startup_refresh_due(
-                cached.as_ref().map(|c| c.age_secs),
-            )
+        if need.refresh
+            && (stale_for_bridge
+                || crate::cli::commands::models::startup_refresh_due(
+                    cached.as_ref().map(|c| c.age_secs),
+                ))
         {
             spawn_catalog_refresh(&config);
         }
@@ -341,37 +411,25 @@ pub(crate) async fn build_session_with_self_mcp(
     if let Some(pin) = pin.as_deref() {
         ensure_pin_providers_known(pin)?;
     }
-    for id in pin.as_deref().map(pin_members).unwrap_or_default() {
-        let id = id.as_str();
-        let prefix = forge_config::provider_of(id);
-        // With a catalog, also flag a known-provider id that isn't in it (likely a typo). This
-        // stays a soft warning: a brand-new model may simply not be discovered yet.
-        if let Some(cat) = catalog.as_ref() {
-            let in_catalog = cat.models().contains(&id.to_string());
-            if pin_check::judge_pin(id, prefix, in_catalog, |k| k.routable())
-                == pin_check::PinVerdict::Unknown
-            {
-                let suggestions: Vec<&str> = cat
-                    .models()
-                    .iter()
-                    .filter(|m| m.starts_with(prefix))
-                    .map(String::as_str)
-                    .take(5)
-                    .collect();
-                let hint = if suggestions.is_empty() {
-                    format!("no '{prefix}' models in catalog — run `forge models` to see what's available")
-                } else {
-                    format!("try: {}", suggestions.join(", "))
-                };
-                presenter.emit(forge_tui::PresenterEvent::Warning(format!(
-                    "unknown model '{id}' — {hint}"
-                )));
-            }
-        }
-    }
+    // The offline mock answers to any id, so there is nothing to check a mock session's pin against.
+    let pins = if mock {
+        pin_check::PinCheck::default()
+    } else {
+        pin_check::check_pins(
+            pin.as_deref(),
+            catalog.as_ref().map(|cat| cat.models()),
+            pin_check::ollama_configured(&config),
+            &mut *presenter,
+        )
+        .await
+    };
 
     let catalog = catalog
         .map(|catalog| crate::cli::commands::models::apply_outcome_calibration(catalog, &store));
+    // A pinned model nothing on this machine knows the window of is looked up beside startup;
+    // neither startup nor a first request waits for it (see `forge_core::WindowLookup`).
+    let window_lookup =
+        pin_window::start_pinned_window_lookup(&store, &config, pin.as_deref(), mock);
     let ctx_windows = store.all_model_contexts().unwrap_or_default();
     clock.mark("calibration + context windows");
     let repo_key = workspace_cwd.clone();
@@ -410,6 +468,9 @@ pub(crate) async fn build_session_with_self_mcp(
     // `mcp-serve` bridge path via `sandboxed_shell_tool` so the two can't drift.
     if let Some(shell_tool) = sandboxed_shell_tool_in(&config, &workspace_root) {
         tools.register(Box::new(shell_tool));
+    }
+    if config.harness.eval_kernel {
+        register_eval_kernel(&mut tools, &config, &workspace_root);
     }
     let mut lattice_update_rx = None;
     if let Some(lat) = &lattice {
@@ -463,6 +524,7 @@ pub(crate) async fn build_session_with_self_mcp(
     }
 
     let lsp_config = config.lsp.clone();
+    let lsp_pool = super::lsp_nav::build(&config, &mut tools);
     let mut session = match resume {
         Some(ref prefix) => {
             let full = resolve_session(&store, prefix)?;
@@ -486,6 +548,7 @@ pub(crate) async fn build_session_with_self_mcp(
         )
         .context("starting session")?,
     };
+    session.set_window_lookup(window_lookup);
     clock.mark("tools + lattice + session start");
     if mock {
         // The router still names a real seed model; the mock provider answers regardless, so file
@@ -562,6 +625,8 @@ pub(crate) async fn build_session_with_self_mcp(
         }
     }
     session.set_lattice(lattice);
+    session.set_unverified_models(pins.unverified);
+    session.set_unavailable_models(pins.unavailable);
 
     // Attach the command/skill catalog so the model can discover + load Forge's own skills via
     // the `use_skill` tool (instead of hunting ~/.claude). Cheap, sync, pure.
@@ -606,11 +671,10 @@ pub(crate) async fn build_session_with_self_mcp(
         }
     }
     if lsp_config.enabled {
-        session.set_lsp(Some(std::sync::Arc::new(
-            forge_lsp::LspRegistry::from_config(&lsp_config),
-        )));
+        session.set_lsp(lsp_pool);
     }
     clock.mark("skills + mcp + lsp");
+    super::skill_invoke::apply_one_shot_grant(&mut session);
     Ok(session)
 }
 
@@ -633,13 +697,13 @@ fn deprioritize_current_thread() {}
 
 /// Startup phase timer: one debug line per phase (`RUST_LOG=forge=debug`), so a slow launch can
 /// be attributed to a phase instead of guessed at. Costs one `Instant::now()` per mark.
-struct StartupClock {
+pub(crate) struct StartupClock {
     started: std::time::Instant,
     last: std::time::Instant,
 }
 
 impl StartupClock {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         let now = std::time::Instant::now();
         Self {
             started: now,
@@ -647,13 +711,14 @@ impl StartupClock {
         }
     }
 
-    fn mark(&mut self, phase: &str) {
+    pub(crate) fn mark(&mut self, phase: &str) {
         let now = std::time::Instant::now();
         tracing::debug!(
             target: "forge::startup",
-            "{phase}: {} ms (t+{} ms)",
+            "{phase}: {} ms (t+{} ms, rss {} MB)",
             now.duration_since(self.last).as_millis(),
-            now.duration_since(self.started).as_millis()
+            now.duration_since(self.started).as_millis(),
+            crate::startup_trace::resident_mb()
         );
         self.last = now;
     }
@@ -683,6 +748,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_benched_notice_is_for_people_or_for_a_pin_it_affects() {
+        let benched = vec!["groq::llama-3.1-8b-instant".to_string()];
+        assert!(benched_notice_due(true, &benched, None));
+        assert!(
+            !benched_notice_due(false, &benched, Some("inferhub::cb/deepseek-v4.1-flash")),
+            "a scripted run pinned elsewhere gets no stderr noise"
+        );
+        assert!(!benched_notice_due(false, &benched, None));
+        assert!(benched_notice_due(
+            false,
+            &benched,
+            Some("inferhub::glm-5.3-flash,groq::llama-3.1-8b-instant")
+        ));
+        assert!(!benched_notice_due(true, &[], None));
+    }
+
+    #[test]
     fn a_resumed_session_keeps_its_stored_pin_unless_model_is_given() {
         let store = Store::open_in_memory().unwrap();
         let id = store.create_session("/w", "default").unwrap();
@@ -706,6 +788,7 @@ mod tests {
 
     fn stdio_server(name: &str, command: &str, args: &[&str]) -> forge_config::McpServerConfig {
         forge_config::McpServerConfig {
+            disabled_tools: Vec::new(),
             name: name.to_string(),
             transport: forge_config::McpTransport::Stdio {
                 command: command.to_string(),
@@ -786,7 +869,7 @@ mod tests {
         assert!(should_refresh_codex_quota(false, Some("bare-model")));
         assert!(!should_refresh_codex_quota(
             false,
-            Some("codex-cli::gpt-5.4-mini")
+            Some("codex-cli::gpt-5.6-luna")
         ));
         assert!(!should_refresh_codex_quota(
             false,
@@ -839,10 +922,10 @@ mod tests {
     #[test]
     fn every_member_of_a_set_gets_its_provider_prefix_normalized() {
         assert_eq!(
-            pin_members("claude_cli::sonnet,codex_cli::gpt-5.4-mini"),
+            pin_members("claude_cli::sonnet,codex_cli::gpt-5.6-luna"),
             vec![
                 "claude-cli::sonnet".to_string(),
-                "codex-cli::gpt-5.4-mini".to_string(),
+                "codex-cli::gpt-5.6-luna".to_string(),
             ]
         );
     }

@@ -182,6 +182,7 @@ before relying on this table, which has fallen behind as providers were added):
 | `azure::` | Azure OpenAI (custom endpoint, no native genai adapter) | per-resource | `AZURE_OPENAI_API_KEY` |
 | `qwencloud::` | OpenAI (compatible, custom endpoint) | `https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/` | `QWENCLOUD_API_KEY` (`forge auth qwencloud`) |
 | `cerebras::` | OpenAI (compatible, custom endpoint) | `https://api.cerebras.ai/v1/` | `CEREBRAS_API_KEY` |
+| `subq::` | OpenAI (compatible, custom endpoint) | `https://api.subq.ai/v1/` | `SUBQ_API_KEY` (`forge auth subq`) |
 | *(more custom OpenAI-compatible gateways: NVIDIA, SambaNova, Mistral, Together, Fireworks, Perplexity, …)* | OpenAI (compatible) | per-provider | see `CUSTOM_OPENAI_PROVIDERS` |
 | *(no prefix)* | genai name-inference (back-compat) | default | best-effort |
 
@@ -199,6 +200,39 @@ Qwen 3.8 Max Preview is thinking-only on the Token Plan endpoint: the API reject
 default, adjusted by `/effort`) to bound pre-tool deliberation without setting `max_tokens` or
 shortening the answer/tool payload. `mesh.max_output_tokens = 0` means no Forge output cap; only an
 explicitly positive value adds one.
+
+### SubQ Savant (`subq::`)
+
+Setup: `forge auth subq`, then `forge models` lists what the key can reach (`subq-savant-1.4`,
+alias `subq-savant-latest`) and `forge run --model subq::subq-savant-1.4` pins it. A hand-written
+`[[providers.custom]] namespace = "subq"` block is ignored in favour of the built-in row (no
+duplicate models); it can be deleted.
+
+- **4M context.** SubQ's `/models` carries no `context_length`, so Forge ships the 4,000,000-token
+  window (`forge_mesh::pricing::authoritative_context_limit`). It is shared by the prompt and
+  `max_tokens`. Auto-compaction triggers at 80% of the window (3.2M) instead of the global
+  217,600-token ceiling; set `[compact_cap] subq = <tokens>` to lower it (`0` = global ceiling).
+  `mesh.max_turn_input_tokens` (10M by default) still ends an unattended turn, which on this model
+  is only a few uncached 3M-token steps; raise it for long-context work.
+- **Effort.** SubQ takes `low`, `high` (its default) and `max`; reasoning cannot be turned off and
+  `none` is a 400. Forge offers exactly those three: `low` and `medium` pins send `low`, `high` and
+  `xhigh` send `high`, white-hot sends `max`, and no pin sends nothing (SubQ runs at `high`).
+  Reasoning is billed as output and arrives as `reasoning` deltas.
+- **Output cap.** SubQ counts reasoning inside `max_tokens`, so a small cap can come back as an
+  empty reply. Any cap below 16,000 (auxiliary calls, `mesh.max_output_tokens`) is raised to 16,000;
+  with no cap Forge sends none. Forge sends `max_tokens`, never `max_completion_tokens`.
+- **Rejected parameters are never sent:** `temperature` (only 1 is allowed, so it is omitted),
+  `tool_choice` other than the default auto (forced calls are not supported), repetition penalties,
+  `logprobs`, `logit_bias`, `functions`, `web_search_options`.
+- **Long prefill.** A cold multi-million-token prompt may send nothing for minutes. The first-token
+  deadline for `subq::` is 120 s plus 1 s per 4,000 prompt tokens (about 6 min at 1M tokens, 19 min
+  at 4M) for turns, subagents and compaction; the usual idle window applies once tokens flow.
+- **Errors.** 429 `model_rejected_request` (busy) and 529 `model_overloaded` are retried with
+  back-off or failed over; 429 `rate_limit_exceeded` is a normal rate limit; 402
+  `insufficient_credits` is reported as an account problem (the provider is excluded until the next
+  re-probe, so top up and it recovers); 403 `model_not_allowed` skips that model only.
+- **Pricing.** $0.10 / $0.01 cached / $0.50 per million tokens, flat at every length. SubQ allows
+  250 requests and 5M input tokens per minute and 10 concurrent requests.
 
 ### Client construction — genai native namespaces (implementation note)
 
@@ -308,7 +342,9 @@ This is a **medium-low-confidence** compliance position and the spec says so pla
   tool invoking it breaches "don't power third-party services" is likewise ambiguous.
 
 **Decision:** ship it as **opt-in, off by default, clearly labelled**. Forge shows a
-one-time notice on first CLI-bridge use:
+one-time notice on first CLI-bridge use (once per installation: a marker file beside the store,
+`<data dir>/notices/cli-bridge-terms`, or `<FORGE_DB>.notices/` for a scratch store; every later
+session starts without it, and `/help` keeps the text under Notes):
 > "CLI-bridge runs your locally-installed `{claude|codex}`. Forge never sees your login.
 > Using subscription CLIs from third-party tools may be restricted by Anthropic/OpenAI
 > terms — you run this at your own discretion. See docs/features/provider-integrations.md."

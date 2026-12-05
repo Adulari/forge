@@ -7,9 +7,26 @@ pub fn render_live(frame: &mut Frame, app: &App) {
 }
 
 fn render_live_inner(frame: &mut Frame, app: &App) {
+    // The diff and background-shell views are opened on request and take the whole frame.
+    if app.diff_overlay.open {
+        crate::diff_overlay::render_diff_overlay(frame, &app.diff_overlay);
+        return;
+    }
+    if app.jobs_overlay.open {
+        crate::jobs_overlay::render_jobs_overlay(frame, &app.jobs_overlay, app.tick);
+        return;
+    }
+    if app.history_overlay.open {
+        crate::history_overlay::render_history_overlay(frame, &app.history_overlay);
+        return;
+    }
     // The full-output viewer is opened on request, so it sits above every other takeover.
     if let Some(view) = &app.output_view {
         crate::app::output_view::render_output_view(frame, view);
+        return;
+    }
+    if let Some(view) = app.child_view.as_ref().filter(|_| !prompt_owns_screen(app)) {
+        crate::app::child_view::render_child_view(frame, view, app);
         return;
     }
     // The dedicated workflow view takes over the whole frame while open (auto-opened when a
@@ -48,7 +65,29 @@ fn render_live_inner(frame: &mut Frame, app: &App) {
     app.viewer_geom.set(None);
     app.forget_viewer_wrapped();
     const MIN_STREAM: u16 = 1;
-    let full = frame.area();
+    let whole = frame.area();
+    // The session strip is one row above everything else; the chat lays out in what is left.
+    let strip_h = app
+        .session_strip
+        .height()
+        .min(whole.height.saturating_sub(MIN_STREAM + 3));
+    if strip_h > 0 {
+        crate::session_strip::render_strip(
+            frame,
+            Rect {
+                height: strip_h,
+                ..whole
+            },
+            &app.session_strip,
+            &app.session_id,
+            app.tick,
+        );
+    }
+    let full = Rect {
+        y: whole.y + strip_h,
+        height: whole.height - strip_h,
+        ..whole
+    };
     app.interaction_ui.note_screen(full.width, full.height);
     // Chrome is the header (fullscreen only), the composer and the status line. The composer grows
     // with wrapped/multiline content (capped); the stream area absorbs the change, so the inline
@@ -74,13 +113,27 @@ fn render_live_inner(frame: &mut Frame, app: &App) {
         full.width,
         avail.saturating_sub(MIN_STREAM + wf_band_h),
     );
-    let stream_h = avail.saturating_sub(band_h + wf_band_h);
+    // The queued follow-ups sit directly above whatever takes the user's input (composer or
+    // decision block), so a message that left the composer is still in view.
+    let queue_h = queue_band::height(
+        app,
+        full.width,
+        avail.saturating_sub(MIN_STREAM + wf_band_h + band_h),
+    );
+    let update_h = update_band::height(
+        app,
+        full.width,
+        avail.saturating_sub(MIN_STREAM + wf_band_h + band_h + queue_h),
+    );
+    let stream_h = avail.saturating_sub(band_h + wf_band_h + queue_h + update_h);
 
     let areas = Layout::vertical([
         Constraint::Length(header_h),
         Constraint::Length(stream_h),
         Constraint::Length(wf_band_h),
         Constraint::Length(band_h),
+        Constraint::Length(queue_h),
+        Constraint::Length(update_h),
         Constraint::Length(decision_h),
         Constraint::Length(composer_h),
         Constraint::Length(compact_h),
@@ -92,12 +145,15 @@ fn render_live_inner(frame: &mut Frame, app: &App) {
         main_area,
         wf_area,
         band_area,
+        queue_area,
+        update_area,
         decision_area,
         composer_area,
         compact_area,
         status_area,
     ) = (
-        areas[0], areas[1], areas[2], areas[3], areas[4], areas[5], areas[6], areas[7],
+        areas[0], areas[1], areas[2], areas[3], areas[4], areas[5], areas[6], areas[7], areas[8],
+        areas[9],
     );
 
     if header_h > 0 {
@@ -106,7 +162,13 @@ fn render_live_inner(frame: &mut Frame, app: &App) {
 
     // An optional right rail (wide terminals) takes its columns from the main region.
     let rail_w = panels::rail_width(app, main_area);
-    let main = if rail_w > 0 && rail_w < main_area.width {
+    let side_w = panels::sidebar_width(app, main_area);
+    let main = if side_w > 0 && side_w < main_area.width {
+        let cols =
+            Layout::horizontal([Constraint::Min(1), Constraint::Length(side_w)]).split(main_area);
+        panels::render_sidebar(frame, cols[1], app);
+        cols[0]
+    } else if rail_w > 0 && rail_w < main_area.width {
         let cols =
             Layout::horizontal([Constraint::Min(1), Constraint::Length(rail_w)]).split(main_area);
         panels::render_rail(frame, cols[1], app);
@@ -154,7 +216,10 @@ fn render_live_inner(frame: &mut Frame, app: &App) {
             render_preview(frame, main, app);
         }
         surface::dim_backdrop(frame, main);
-        popups::render_picker(frame, main, app);
+        // The delete confirmation takes the picker's place so two frames never overlap.
+        if app.session_delete.is_none() {
+            popups::render_picker(frame, main, app);
+        }
     } else if app.fullscreen {
         render_transcript_area(frame, main, app);
     } else {
@@ -173,6 +238,12 @@ fn render_live_inner(frame: &mut Frame, app: &App) {
     if band_h > 0 {
         panels::render_band(frame, band_area, app);
     }
+    if queue_h > 0 {
+        queue_band::render(frame, queue_area, app);
+    }
+    if update_h > 0 {
+        update_band::render(frame, update_area, app);
+    }
     if decision_h > 0 {
         permission::render_permission(frame, decision_area, app);
     }
@@ -187,6 +258,7 @@ fn render_live_inner(frame: &mut Frame, app: &App) {
     render_usage_overlay(frame, app);
     render_mesh_overlay(frame, app);
     render_btw_overlay(frame, app);
+    render_session_delete_overlay(frame, app);
     render_voice_overlay(frame, app);
     crate::config_editor::render_config_overlay(frame, &app.config_editor);
     // A modal never covers the header or the composer: it gets the rows between them.
@@ -200,6 +272,17 @@ fn render_live_inner(frame: &mut Frame, app: &App) {
         ..full
     };
     popups::render_command_center(frame, modal_region, app);
+    crate::anywhere_menu::render_anywhere_menu(frame, app, modal_region);
+    crate::notes_overlay::render_notes_overlay(frame, app, modal_region);
+    crate::qr_overlay::render_qr_overlay(frame, app, modal_region, full);
+    crate::run_menu::render_run_menu(frame, app, modal_region);
+    crate::import_menu::render_import_menu(frame, app, modal_region);
+    crate::issues_menu::render_issues_menu(frame, app, modal_region);
+    crate::queue_menu::render_queue_menu(frame, app, modal_region);
+    crate::ci_menu::render_ci_menu(frame, app, modal_region);
+    crate::ship_menu::render_ship_menu(frame, app, modal_region);
+    crate::workspace_menu::render_workspace_menu(frame, app, modal_region);
+    crate::agents_menu::render_agents_menu(frame, app, modal_region);
     // The inspector sits between the header and the composer; inline, where the live region is
     // short, it takes the composer's rows too (the composer has nothing to say while it is open).
     let status_modal = if app.fullscreen {
@@ -232,4 +315,10 @@ pub(crate) fn split_panel_budget(want_a: u16, want_t: u16, budget: u16) -> (u16,
     } else {
         (half, budget.saturating_sub(half).min(want_t))
     }
+}
+
+/// A permission prompt or question needs the chat's decision block, so the subagent view steps
+/// aside until it is answered.
+pub(crate) fn prompt_owns_screen(app: &App) -> bool {
+    app.prompt.is_some() || app.awaiting_question()
 }

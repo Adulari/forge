@@ -180,7 +180,10 @@ async fn ask_daemon(request: &PushRequest) -> DaemonAnswer {
     let Ok(token) = crate::attach::resolve_token(None) else {
         return DaemonAnswer::Unreachable;
     };
-    let Ok(http) = reqwest::Client::builder().timeout(DAEMON_TIMEOUT).build() else {
+    let Ok(http) = crate::attach::local_http_builder(&base)
+        .timeout(DAEMON_TIMEOUT)
+        .build()
+    else {
         return DaemonAnswer::Unreachable;
     };
     let response = http
@@ -225,8 +228,11 @@ pub(crate) fn desktop_command(
     body: &str,
     priority: Priority,
 ) -> Option<(&'static str, Vec<String>)> {
+    use crate::cli::commands::run::notify::{osascript_source, sanitize};
+    let (title, body) = (sanitize(title, 80), sanitize(body, 240));
+    let (title, body) = (title.as_str(), body.as_str());
     if cfg!(target_os = "macos") {
-        let source = crate::cli::commands::run::notify::osascript_source(title, body);
+        let source = osascript_source(title, body, false);
         Some(("osascript", vec!["-e".into(), source]))
     } else if cfg!(target_os = "linux") {
         let urgency = match priority {

@@ -14,9 +14,10 @@
 //! [`BoardEvent`]. Everything below is that translation layer.
 
 mod actions;
-mod client;
+mod brief_host;
+pub(crate) mod client;
 mod dispatch_client;
-mod sockets;
+pub(crate) mod sockets;
 
 #[cfg(test)]
 mod dispatch_http_tests;
@@ -72,6 +73,8 @@ pub(crate) enum Ev {
     Term(TermEvent),
     /// `POST /api/sessions` created this session; its first prompt is waiting for a socket.
     Created(String, String),
+    /// News for IDE mode's state machine.
+    Ide(forge_tui::ide::IdeEvent),
 }
 
 pub(crate) async fn board_cmd(
@@ -82,7 +85,7 @@ pub(crate) async fn board_cmd(
 ) -> Result<()> {
     let base = crate::attach::resolve_base_url(url);
     let token = crate::attach::resolve_token(token)?;
-    let http = reqwest::Client::new();
+    let http = crate::attach::local_http_client(&base);
 
     // Fetched BEFORE the alternate screen: a daemon that isn't running must print `forge attach`'s
     // friendly "is it running?" line to a normal terminal, not leave a blank full-screen board
@@ -114,14 +117,31 @@ pub(crate) async fn board_cmd(
         None => {}
     }
 
+    let now = now_unix();
+    let previous = brief_host::read_last_visit();
+    brief_host::stamp_visit(now);
+    let away = brief_host::away_window(previous, now);
+    // `B` always looks back at least an hour, so a quick re-open still has something to show.
+    let brief_since = previous.map_or(now - brief_host::FIRST_WINDOW_SECS, |p| p.min(now - 3600));
+
     let mut guard = TerminalGuard::enter()?;
-    let outcome = run_board(&mut app, &mut guard, &base, &token, &http).await;
+    let outcome = run_board(
+        &mut app,
+        &mut guard,
+        &base,
+        &token,
+        &http,
+        brief_since,
+        away,
+    )
+    .await;
+    brief_host::stamp_visit(now_unix());
     guard.suspend();
     println!("⚒ board closed — sessions keep running");
     outcome
 }
 
-fn now_unix() -> i64 {
+pub(crate) fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -155,13 +175,13 @@ pub(crate) fn preselect_project(rows: &[FleetRow], cwd: Option<&str>) -> Option<
 /// Owns the raw-mode alternate screen for the board's lifetime. Every exit path — a clean quit, an
 /// error, an unwind — goes through `Drop`, and [`suspend`](Self::suspend) hands the terminal back
 /// mid-run so a child `forge attach` can have it.
-struct TerminalGuard {
-    terminal: Terminal<CrosstermBackend<Stdout>>,
+pub(crate) struct TerminalGuard {
+    pub(crate) terminal: Terminal<CrosstermBackend<Stdout>>,
     entered: bool,
 }
 
 impl TerminalGuard {
-    fn enter() -> Result<Self> {
+    pub(crate) fn enter() -> Result<Self> {
         install_panic_restore();
         enter_screen()?;
         let terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
@@ -171,13 +191,13 @@ impl TerminalGuard {
         })
     }
 
-    fn suspend(&mut self) {
+    pub(crate) fn suspend(&mut self) {
         if std::mem::take(&mut self.entered) {
             leave_screen();
         }
     }
 
-    fn resume(&mut self) -> Result<()> {
+    pub(crate) fn resume(&mut self) -> Result<()> {
         if !self.entered {
             enter_screen()?;
             self.entered = true;
@@ -246,14 +266,14 @@ fn install_panic_restore() {
 /// identical to the chat TUI's, and gives the one thing the board needs that a stream can't do
 /// cheaply: [`pause`](Self::pause), which parks the reader so a child `forge attach` gets the
 /// keyboard to itself instead of racing us for every keystroke.
-struct InputReader {
+pub(crate) struct InputReader {
     paused: Arc<AtomicBool>,
     parked: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 }
 
 impl InputReader {
-    fn spawn(tx: mpsc::UnboundedSender<Ev>) -> Self {
+    pub(crate) fn spawn(tx: mpsc::UnboundedSender<Ev>) -> Self {
         let reader = Self {
             paused: Arc::new(AtomicBool::new(false)),
             parked: Arc::new(AtomicBool::new(false)),
@@ -294,7 +314,7 @@ impl InputReader {
 
     /// Park the reader and wait (briefly) for it to confirm, so the child process starts with a
     /// terminal nobody else is reading.
-    async fn pause(&self) {
+    pub(crate) async fn pause(&self) {
         self.paused.store(true, Ordering::Relaxed);
         for _ in 0..25 {
             if self.parked.load(Ordering::Relaxed) {
@@ -304,7 +324,7 @@ impl InputReader {
         }
     }
 
-    fn resume(&self) {
+    pub(crate) fn resume(&self) {
         self.parked.store(false, Ordering::Relaxed);
         self.paused.store(false, Ordering::Relaxed);
     }
@@ -326,6 +346,8 @@ async fn run_board(
     base: &str,
     token: &str,
     http: &reqwest::Client,
+    brief_since: i64,
+    auto_brief: Option<i64>,
 ) -> Result<()> {
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Ev>();
     let (refresh_tx, refresh_rx) = mpsc::unbounded_channel::<()>();
@@ -356,6 +378,15 @@ async fn run_board(
     let mut last_draw = Instant::now() - DRAW_MIN_INTERVAL;
 
     pool.sync(&app.watch_ids());
+    if let Some(since) = auto_brief {
+        tokio::spawn(brief_host::show_brief(
+            base.to_string(),
+            token.to_string(),
+            since,
+            false,
+            ev_tx.clone(),
+        ));
+    }
 
     let result = loop {
         if dirty && last_draw.elapsed() >= DRAW_MIN_INTERVAL {
@@ -369,11 +400,15 @@ async fn run_board(
         let mut actions: Vec<BoardAction> = Vec::new();
         tokio::select! {
             _ = tick.tick() => {
+                if !pending_prompts.is_empty() {
+                    send_pending(&mut pool, &mut pending_prompts);
+                }
                 let animating = app.needs_animation();
                 app.apply(BoardEvent::Tick);
                 dirty |= animating || app.needs_animation();
             }
             _ = git_tick.tick() => {
+                brief_host::stamp_visit(now_unix());
                 if let Some(id) = app.detail_session() {
                     tokio::spawn(client::fetch_git(
                         http.clone(), base.to_string(), token.to_string(), id, ev_tx.clone(),
@@ -385,6 +420,7 @@ async fn run_board(
                 dirty = true;
                 match event {
                     Ev::Term(term) => actions = apply_term(app, term),
+                    Ev::Ide(_) => {}
                     Ev::Created(id, prompt) => {
                         // The socket usually opens a moment later (the session shows up in the
                         // next fleet); if it is already there, the prompt goes now.
@@ -416,10 +452,32 @@ async fn run_board(
                 refresh: &refresh_tx,
                 pool: &mut pool,
                 clipboard: &mut clipboard,
+                brief_since,
             };
             match actions::perform(action, &mut host) {
                 actions::After::None => {}
                 actions::After::Quit => quit = true,
+                actions::After::OpenIde => {
+                    input.pause().await;
+                    guard.suspend();
+                    let cwd = app.board_cwd();
+                    if let Err(e) = crate::ide_host::open_over(&cwd, base, token).await {
+                        let _ = ev_tx.send(Ev::Board(BoardEvent::Toast(
+                            ToastLevel::Error,
+                            format!("IDE mode: {e}"),
+                        )));
+                    }
+                    let restored = guard.resume();
+                    input.resume();
+                    if let Err(e) = restored {
+                        let _ = ev_tx.send(Ev::Board(BoardEvent::Toast(
+                            ToastLevel::Error,
+                            format!("terminal could not be restored: {e}"),
+                        )));
+                    }
+                    let _ = refresh_tx.send(());
+                    last_draw = Instant::now() - DRAW_MIN_INTERVAL;
+                }
                 actions::After::Attach(id) => {
                     attach_child(guard, &input, base, token, &id, &ev_tx, &refresh_tx).await;
                     last_draw = Instant::now() - DRAW_MIN_INTERVAL;
@@ -456,7 +514,9 @@ fn apply_term(app: &mut BoardApp, event: TermEvent) -> Vec<BoardAction> {
 
 /// Hand every queued first prompt to its session's socket, once it exists.
 fn send_pending(pool: &mut sockets::SocketPool, pending: &mut HashMap<String, String>) {
-    for (id, json) in pending_prompt_frames(pending, &pool.open_ids()) {
+    // Only sockets that finished connecting: a registered socket still handshaking refuses the
+    // frame, and the prompt, already taken out of `pending`, was lost.
+    for (id, json) in pending_prompt_frames(pending, &pool.connected_ids()) {
         pool.send(&id, &json);
     }
 }
@@ -499,7 +559,7 @@ async fn attach_child(
 ) {
     input.pause().await;
     guard.suspend();
-    let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("forge"));
+    let exe = forge_types::self_exe::forge_executable();
     let spawned = tokio::process::Command::new(exe)
         .arg("attach")
         .arg(id)
@@ -616,7 +676,7 @@ mod tests {
             serde_json::from_value::<crate::remote::RemoteInput>(frames[0].1.clone()).unwrap(),
             crate::remote::RemoteInput::Prompt {
                 text: "go".into(),
-                attachments: Vec::new(),
+                attachments: None,
             }
         );
     }

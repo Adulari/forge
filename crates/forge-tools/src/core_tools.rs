@@ -146,6 +146,18 @@ pub(crate) fn confine(path_str: &str) -> Result<PathBuf, ToolError> {
 /// Read the previous text for a write preview. A missing path is a legitimate create, but any
 /// other read failure must suppress the preview rather than masquerading as an empty file.
 async fn read_preview_source(path: &str) -> Result<Option<String>, std::io::Error> {
+    // Checked before reading: a preview is drawn before the permission prompt, and a FIFO would
+    // block it forever while a huge log or generated file would be loaded whole just for a diff.
+    match tokio::fs::metadata(path).await {
+        Ok(meta) if !meta.is_file() || meta.len() > MAX_READABLE_FILE_BYTES => {
+            return Err(std::io::Error::other(
+                "not a regular file within the read limit",
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+        Ok(_) => {}
+    }
     match tokio::fs::read_to_string(path).await {
         Ok(content) => Ok(Some(content)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -296,7 +308,12 @@ impl Tool for ReadFileTool {
         json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "Single file to read." },
+                "path": { "type": "string", "description": if crate::harness::read_shaping() {
+                    "Single file to read. Ranges go in the path: `src/a.rs:50-100`, `src/a.rs:-60` \
+                     (last 60 lines), `src/a.rs:5-16,40-80`, `src/a.rs:raw` (whole file, verbatim). \
+                     A bare read of a code file of 100+ lines returns declarations only; the \
+                     footer names how to read the bodies. Reads page at 300 lines."
+                } else { "Single file to read." } },
                 "paths": {
                     "type": "array",
                     "items": { "type": "string" },
@@ -308,11 +325,13 @@ impl Tool for ReadFileTool {
                 },
                 "start_line": {
                     "type": "integer",
+                    "minimum": 1,
                     "description": "First line to read (1-indexed, inclusive). Default: 1. \
                                     Single-file (`path`) only."
                 },
                 "end_line": {
                     "type": "integer",
+                    "minimum": 1,
                     "description": "Last line to read (1-indexed, inclusive). Default: end of file. \
                                     Single-file (`path`) only."
                 }
@@ -325,7 +344,7 @@ impl Tool for ReadFileTool {
             .and_then(Value::as_array)
             .filter(|paths| !paths.is_empty())
         {
-            if args.get("path").is_some() || args.get("file_path").is_some() {
+            if named_path(args).is_some() {
                 return Err(ToolError::BadArgs(
                     "read_file: pass either `path` or `paths`, not both (put every file in \
                      `paths` to read several)"
@@ -334,20 +353,49 @@ impl Tool for ReadFileTool {
             }
             return Ok(read_many(paths).await);
         }
-        let path = match args.get("file_path").and_then(Value::as_str) {
-            Some(p) if args.get("path").is_none() => p,
-            _ => str_arg(args, "path")?,
+        let Some(path) = named_path(args) else {
+            return Err(ToolError::BadArgs("expected string 'path'".to_string()));
         };
-        confine(path)?;
+        let shaped = crate::harness::read_shaping();
+        let (path, mut selector) = if shaped {
+            read_shaping::split_path_spec(path)
+        } else {
+            (path, read_shaping::Selector::Bare)
+        };
+        confine_read(path)?;
         check_readable_size(path).await?;
         let (start_line, end_line) = read_range(args);
+        if shaped {
+            if selector == read_shaping::Selector::Bare
+                && (start_line.is_some() || end_line.is_some())
+            {
+                selector = read_shaping::Selector::Ranges(vec![(
+                    start_line.unwrap_or(1),
+                    end_line.unwrap_or(usize::MAX),
+                )]);
+            }
+            let content = tokio::fs::read_to_string(path)
+                .await
+                .map_err(|e| io_with_path(e, path))?;
+            let path = path.to_string();
+            return tokio::task::spawn_blocking(move || {
+                read_shaping::shaped_read(&path, &content, &selector)
+            })
+            .await
+            .map_err(|e| ToolError::Failed(format!("read_file task failed: {e}")));
+        }
 
         let content = tokio::fs::read_to_string(path)
             .await
             .map_err(|e| io_with_path(e, path))?;
+        let tagged = crate::hashline_active();
         let out = if start_line.is_none() && end_line.is_none() {
             if content.len() <= READ_WHOLE_MAX_BYTES {
-                content
+                if tagged {
+                    hashline::render(&shown(path), &content, None)
+                } else {
+                    content
+                }
             } else {
                 let path = path.to_string();
                 return tokio::task::spawn_blocking(move || outline_read(&path, &content))
@@ -375,17 +423,36 @@ impl Tool for ReadFileTool {
             // Clamp start to `end` so an inverted range (start_line > end_line) yields an empty
             // slice instead of panicking `lines[7..3]` and crashing the whole turn on tool input.
             let start = start.min(end);
-            lines[start..end].join("\n")
+            if tagged {
+                hashline::render(&shown(path), &content, Some((start + 1, end)))
+            } else {
+                lines[start..end].join("\n")
+            }
         };
         Ok(cap_read(out))
     }
+}
+
+/// The file `path` (or its `file_path` alias) names. An empty string is a model that had to fill in
+/// every property saying it is not using that one.
+fn named_path(args: &Value) -> Option<&str> {
+    ["path", "file_path"]
+        .into_iter()
+        .filter_map(|key| args.get(key).and_then(Value::as_str))
+        .find(|path| !path.trim().is_empty())
 }
 
 /// The requested line range. Models trained on Claude Code's Read tool send `offset`/`limit`
 /// (start line, line count) instead of `start_line`/`end_line`; ignoring them returned the whole
 /// file for every "page", which a live loop re-read a dozen times at 50K characters each.
 fn read_range(args: &Value) -> (Option<usize>, Option<usize>) {
-    let num = |key: &str| args.get(key).and_then(Value::as_u64).map(|n| n as usize);
+    // Lines count from 1, so 0 is a model that had to fill in every property saying "not given".
+    let num = |key: &str| {
+        args.get(key)
+            .and_then(Value::as_u64)
+            .filter(|n| *n > 0)
+            .map(|n| n as usize)
+    };
     let start = num("start_line").or_else(|| num("offset").map(|n| n.max(1)));
     let end = num("end_line").or_else(|| {
         num("limit")
@@ -540,9 +607,16 @@ async fn read_many(paths: &[Value]) -> String {
         let Some(requested) = p.as_str() else {
             continue;
         };
-        let (path, range) = split_line_range(requested);
+        let shaped = crate::harness::read_shaping();
+        let (path, range, selector) = if shaped {
+            let (path, selector) = read_shaping::split_path_spec(requested);
+            (path, None, selector)
+        } else {
+            let (path, range) = split_line_range(requested);
+            (path, range, read_shaping::Selector::Bare)
+        };
         out.push_str(&format!("===== {} =====\n", shown(requested)));
-        if let Err(e) = confine(path) {
+        if let Err(e) = confine_read(path) {
             out.push_str(&format!("[error: {e}]\n"));
             continue;
         }
@@ -559,9 +633,17 @@ async fn read_many(paths: &[Value]) -> String {
         }
         match tokio::fs::read_to_string(path).await {
             Ok(content) => {
-                let content = match range {
-                    Some((start, end)) => slice_lines(&content, start, end),
-                    None => content,
+                let content = if crate::hashline_active() {
+                    hashline::render(&shown(path), &content, range)
+                } else {
+                    match range {
+                        Some((start, end)) => slice_lines(&content, start, end),
+                        None if shaped && selector == read_shaping::Selector::Bare => {
+                            read_shaping::cap_lines(&content).0
+                        }
+                        None if shaped => read_shaping::shape(path, &content, &selector),
+                        None => content,
+                    }
                 };
                 let body = cap_bytes(content, BATCH_READ_PER_FILE_BYTES);
                 spent += body.len();
@@ -686,7 +768,7 @@ impl Tool for WriteFileTool {
         let content = str_arg(args, "content")?;
         confine(path)?;
         create_parent_dirs(path).await?;
-        tokio::fs::write(path, content).await?;
+        crate::fs_write::write(path, content).await?;
         Ok(format!("wrote {} bytes to {}", content.len(), shown(path)))
     }
 
@@ -756,13 +838,24 @@ impl Tool for AppendFileTool {
         let content = str_arg(args, "content")?;
         confine(path)?;
         create_parent_dirs(path).await?;
-        let mut file = tokio::fs::OpenOptions::new()
+        match tokio::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
-            .await?;
-        file.write_all(content.as_bytes()).await?;
-        file.flush().await?;
+            .await
+        {
+            Ok(mut file) => {
+                file.write_all(content.as_bytes()).await?;
+                file.flush().await?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                // An owner-read-only file refuses an append too; rewrite it with the text added.
+                let mut whole = tokio::fs::read(path).await.map_err(|_| error)?;
+                whole.extend_from_slice(content.as_bytes());
+                crate::fs_write::write(path, whole).await?;
+            }
+            Err(error) => return Err(error.into()),
+        }
         Ok(format!(
             "appended {} bytes to {}",
             content.len(),
@@ -837,6 +930,9 @@ impl Tool for EditFileTool {
     }
     async fn run(&self, args: &Value) -> Result<String, ToolError> {
         let path = str_arg(args, "path")?;
+        if crate::hashline_active() && args.get("edits").is_some() {
+            return hashline::run(path, args).await;
+        }
         let old = str_arg(args, "old")?;
         let new = str_arg(args, "new")?;
         let replace_all = args
@@ -856,7 +952,7 @@ impl Tool for EditFileTool {
         };
         let (updated, note) = apply_edit_mode(&content, old, new, replace_all)
             .map_err(|e| ToolError::Failed(format!("{e} (in {path})")))?;
-        tokio::fs::write(path, &updated).await?;
+        crate::fs_write::write(path, &updated).await?;
         let plural = if replacements == 1 { "" } else { "s" };
         Ok(format!(
             "edited {} ({replacements} replacement{plural}){note}{}",
@@ -867,6 +963,9 @@ impl Tool for EditFileTool {
 
     async fn preview(&self, args: &Value) -> Option<FileDiff> {
         let path = str_arg(args, "path").ok()?;
+        if crate::hashline_active() && args.get("edits").is_some() {
+            return hashline::preview(path, args).await;
+        }
         let old = str_arg(args, "old").ok()?;
         let new = str_arg(args, "new").ok()?;
         let replace_all = args
@@ -889,7 +988,10 @@ impl Tool for EditFileTool {
     }
 }
 
+mod edit_diagnostics;
 mod edits;
+pub(crate) mod hashline;
+mod read_shaping;
 use edits::{apply_edit_mode, edit_snippet};
 
 mod multi_edit;
@@ -905,6 +1007,9 @@ mod codex_patch;
 
 mod notebook;
 pub use notebook::NotebookEditTool;
+
+mod state_read;
+use state_read::confine_read;
 
 /// Apply a unified diff, or a Codex-style `*** Begin Patch` envelope, to the workspace. Mutates
 /// the workspace.
@@ -1073,6 +1178,30 @@ impl Tool for DeleteFileTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_preview_never_reads_a_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_preview_source(fifo.to_str().unwrap()),
+        )
+        .await
+        .expect("must not block on a FIFO");
+        assert!(read.is_err(), "no preview for a FIFO");
+        let missing = dir.path().join("new.txt");
+        assert!(read_preview_source(missing.to_str().unwrap())
+            .await
+            .unwrap()
+            .is_none());
+    }
     use crate::discovery_tools::{
         GlobTool, ListDirTool, SearchTool, SEARCH_LINE_MAX_BYTES, SEARCH_OUTPUT_MAX_BYTES,
     };
@@ -1637,6 +1766,41 @@ mod tests {
             .unwrap();
 
         assert_eq!(out, "actual contents");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn read_file_treats_blank_and_zero_placeholders_as_not_given() {
+        let dir = temp_dir("read-placeholders");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, "alpha-body\nsecond line").unwrap();
+        std::fs::write(&b, "beta-body").unwrap();
+
+        // `path: ""` next to a batch is just the batch (it used to fail as "both").
+        let out = ReadFileTool
+            .run(&json!({ "path": "", "paths": [a.to_str().unwrap(), b.to_str().unwrap()] }))
+            .await
+            .unwrap();
+        assert!(
+            out.contains("alpha-body") && out.contains("beta-body"),
+            "{out}"
+        );
+
+        // Line numbers start at 1: 0 means "not given", not "an empty range".
+        let out = ReadFileTool
+            .run(&json!({ "path": a.to_str().unwrap(), "start_line": 0, "end_line": 0 }))
+            .await
+            .unwrap();
+        assert_eq!(out, "alpha-body\nsecond line");
+
+        // Nothing named at all still says what is missing.
+        let err = ReadFileTool
+            .run(&json!({ "path": "  ", "paths": [] }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("expected string 'path'"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

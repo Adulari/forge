@@ -178,7 +178,7 @@ fn rm_reason(
                 .iter()
                 .any(|p| matches!(*p, "." | "./" | "*" | "./*" | ".*" | "./.*")))
         || (via_xargs
-            && paths.is_empty()
+            && paths.iter().all(|p| p.contains("{}"))
             && all_words
                 .iter()
                 .flatten()
@@ -231,6 +231,10 @@ fn inline_rmtree(bin: &str, args: &[String]) -> Option<String> {
     (deletes && home_or_root).then(|| {
         "inline code recursively deletes the home directory or the filesystem root".to_string()
     })
+}
+
+pub(crate) fn inline_code_deletes_home(code: &str) -> Option<String> {
+    inline_rmtree("python", &[code.to_string()])
 }
 
 fn targets(args: &[String]) -> Vec<&str> {
@@ -366,6 +370,9 @@ mod tests {
             "command rm -rf ~",
             "env rm -rf ~",
             "timeout 5 rm -rf ~",
+            "timeout -s KILL 5 rm -rf ~",
+            "echo ~ | xargs -n 1 rm -rf",
+            "echo ~ | xargs -I {} rm -rf {}",
             "nice rm -rf ~",
             "cd ~ && rm -rf .",
             "cd; rm -rf *",
@@ -393,6 +400,13 @@ mod tests {
             "X=rm; $X -rf ~",
             "$(echo rm) -rf ~",
             "`echo rm` -rf ~",
+            "if true; then rm -rf ~; fi",
+            "for d in x; do rm -rf /etc; done",
+            "while true; do nice -n 5 rm -rf ~; done",
+            "true && nice -n 5 rm -rf /usr",
+            "! rm -rf ~",
+            "env -u FOO rm -rf /",
+            "ionice -c 3 rm -rf ~/",
         ] {
             assert!(catastrophic_shell(cmd).is_some(), "not caught: {cmd}");
         }
@@ -438,6 +452,9 @@ mod tests {
             ("run0 true", "run0"),
             ("passwd", "passwd"),
             ("timeout 5 sudo true", "sudo"),
+            ("timeout -s KILL 5 sudo true", "sudo"),
+            ("echo x | xargs -n 1 sudo rm", "sudo"),
+            ("echo x | xargs -I {} sudo rm {}", "sudo"),
             ("echo x | xargs sudo rm", "sudo"),
         ] {
             assert_eq!(privilege_escalation(cmd).as_deref(), Some(bin), "{cmd}");

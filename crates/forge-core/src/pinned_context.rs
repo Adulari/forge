@@ -52,8 +52,8 @@ pub(crate) fn merge_recalled(
 /// Tasks listed in the block; the rest are counted.
 const LISTED_TASKS: usize = 60;
 
-/// What the block carries besides the project instructions (those live in
-/// `Session::cached_agents_md`, which the per-turn fingerprint check keeps current).
+/// What the block carries besides the instruction files (those live in `Session::instructions`,
+/// which the per-turn fingerprint check keeps current).
 #[derive(Default)]
 pub(crate) struct PinnedState {
     /// The memory block, rendered, from the last recall.
@@ -66,11 +66,11 @@ pub(crate) struct PinnedState {
     pub(crate) recall_due: bool,
     /// A recall already told the person it found memories; later refreshes stay quiet.
     pub(crate) recall_announced: bool,
+    /// The owed recall's query embedding, already in flight: started before routing so the
+    /// provider round trip overlaps the route instead of following it.
+    pub(crate) recall_prefetch: Option<(String, tokio::task::JoinHandle<Option<Vec<f32>>>)>,
     /// Hashes of the project-instruction and memory text last reported to the context pack.
     reported: (u64, u64),
-    /// The project instructions are already in the project's `CLAUDE.md`, which a bridged claude
-    /// loads itself.
-    pub(crate) claude_md_covers_agents: bool,
 }
 
 fn status_word(status: TodoStatus) -> &'static str {
@@ -139,15 +139,6 @@ fn hash(text: Option<&str>) -> u64 {
 }
 
 impl Session {
-    /// Replace the project instructions the block carries. Whether a bridged claude already loads
-    /// them from its own `CLAUDE.md` is settled here, once, not on every request.
-    pub(crate) fn set_agents_md(&mut self, body: Option<String>) {
-        self.pinned.claude_md_covers_agents = body
-            .as_deref()
-            .is_some_and(|body| lean_context::claude_md_covers(self.workspace.root(), body));
-        self.cached_agents_md = body;
-    }
-
     /// Tell the block which goal the session is working on (`None` clears it).
     pub fn set_active_goal(&mut self, goal: Option<&str>) {
         self.pinned.goal = goal
@@ -174,15 +165,17 @@ impl Session {
     pub(crate) fn pinned_context_message(&self, model: Option<&str>) -> Option<Message> {
         let mut sections: Vec<String> = Vec::new();
 
+        // A bridged claude reads its `CLAUDE.md` files itself; a legacy session's transcript may
+        // still carry a file as a stored system message.
         let bridged_claude = model.is_some_and(|m| m.starts_with("claude-cli::"));
-        if let Some(body) = self
-            .cached_agents_md
-            .as_deref()
-            .filter(|body| !body.trim().is_empty())
-            .filter(|_| !(bridged_claude && self.pinned.claude_md_covers_agents))
-            .filter(|body| !self.transcript_carries(|text| text == *body))
-        {
-            sections.push(format!("## Project instructions\n{}", body.trim_end()));
+        let files = self
+            .instructions
+            .files
+            .iter()
+            .filter(|file| !(bridged_claude && file.claude_loads))
+            .filter(|file| !self.transcript_carries(|text| text.trim() == file.body.trim()));
+        if let Some(body) = instructions::render(files, self.workspace.root()) {
+            sections.push(format!("## Project instructions\n{body}"));
         }
         if let Some(memories) = self
             .pinned
@@ -198,7 +191,12 @@ impl Session {
         if let Some(plan) = &self.pinned.plan {
             sections.push(format!("## Plan\n{plan}"));
         }
-        if let Some(tasks) = &self.pinned.tasks {
+        if let Some(tasks) = self
+            .pinned
+            .tasks
+            .as_ref()
+            .filter(|_| !self.config.harness.append_only_prefix)
+        {
             sections.push(format!(
                 "## Task list (as of the start of this turn; an update_tasks result later in the \
                  conversation is newer)\n{tasks}"
@@ -222,10 +220,7 @@ impl Session {
     /// Record in the turn's context pack the project instructions and memories that entered the
     /// block since it last said so.
     pub(crate) fn audit_pinned_context(&mut self, pack: &mut context_pack::ContextPack) {
-        let agents = self
-            .cached_agents_md
-            .clone()
-            .filter(|body| !body.trim().is_empty());
+        let agents = instructions::render(&self.instructions.files, self.workspace.root());
         let agents_hash = hash(agents.as_deref());
         if agents_hash != self.pinned.reported.0 {
             self.pinned.reported.0 = agents_hash;
@@ -268,15 +263,53 @@ impl Session {
             .unwrap_or_default()
     }
 
+    /// Whether a recall in `scope` has anything to find. A new project, or a new store, has no
+    /// memories, and embedding the query then only puts a provider round trip in front of the
+    /// first token.
+    fn memories_to_recall(&self, scope: &str) -> bool {
+        [scope, GLOBAL_MEMORY_SCOPE]
+            .iter()
+            .any(|scope| self.store.count_memories(scope).is_ok_and(|n| n > 0))
+    }
+
+    /// Start embedding the owed recall's query now, before routing. The recall itself still runs
+    /// where it always did, after the prompt is persisted, and awaits this.
+    pub(crate) fn prefetch_recall_embedding(&mut self, prompt: &str) {
+        if !self.pinned.recall_due || !self.config.mesh.auto_memory {
+            return;
+        }
+        if !self.memories_to_recall(&memory_scope_at(self.workspace.root())) {
+            return;
+        }
+        let query = self.recall_query(prompt);
+        let config = self.config.lattice.embeddings.clone();
+        let text = query.clone();
+        let embedding = tokio::spawn(async move { embed_one(&config, &text).await });
+        self.pinned.recall_prefetch = Some((query, embedding));
+    }
+
     /// Recall the memories most relevant to `query` and put them in the block, replacing what an
     /// earlier recall found. Auto-memory off, or a store error, leaves the block as it was.
     pub(crate) async fn recall_pinned_memories(&mut self, query: &str) {
+        let prefetched = self
+            .pinned
+            .recall_prefetch
+            .take()
+            .filter(|(prefetched, _)| prefetched == query)
+            .map(|(_, embedding)| embedding);
         if !self.config.mesh.auto_memory {
             return;
         }
         memory_scope::align_memory_scopes(&self.store, self.workspace.root());
         let scope = memory_scope_at(self.workspace.root());
-        let embedding = embed_one(&self.config.lattice.embeddings, query).await;
+        if !self.memories_to_recall(&scope) {
+            self.pinned.memories = None;
+            return;
+        }
+        let embedding = match prefetched {
+            Some(embedding) => embedding.await.ok().flatten(),
+            None => embed_one(&self.config.lattice.embeddings, query).await,
+        };
         let recall = |scope: &str, limit: usize| match embedding.as_deref() {
             Some(embedding) => self.store.recall_semantic(scope, embedding, limit),
             None => self.store.recall_memories(scope, query, limit),

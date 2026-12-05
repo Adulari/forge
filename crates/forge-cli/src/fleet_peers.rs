@@ -109,7 +109,7 @@ pub(crate) async fn local_sessions(
         rows.push(FleetSessionInfo {
             id: handle.session_id.clone(),
             title: handle.title(),
-            cwd: handle.cwd.clone(),
+            cwd: handle.cwd(),
             model: snap.model,
             state: state_word(
                 snap.busy,
@@ -219,6 +219,20 @@ pub(crate) async fn send_from(
     mode: MessageMode,
     text: &str,
 ) -> Result<SendReceipt, String> {
+    send_from_scoped(store, registry, sender, address, mode, text, false).await
+}
+
+/// `local_only` keeps resolution and delivery to this machine's sessions, for callers that were
+/// paired to this host alone.
+pub(crate) async fn send_from_scoped(
+    store: &Arc<Store>,
+    registry: &SessionRegistry,
+    sender: &Sender,
+    address: &str,
+    mode: MessageMode,
+    text: &str,
+    local_only: bool,
+) -> Result<SendReceipt, String> {
     let text = text.trim();
     if text.is_empty() {
         return Err("message must not be empty".into());
@@ -234,7 +248,7 @@ pub(crate) async fn send_from(
     let mut peers = peers_of(&local);
     let mut resolved = resolve_target(&peers, address).cloned();
     let mut hosts_seen = false;
-    if matches!(resolved, Err(ResolveError::NotFound)) {
+    if matches!(resolved, Err(ResolveError::NotFound)) && !local_only {
         if let Some(remote) = remote_hosts(registry) {
             for host in remote.list().await {
                 hosts_seen = true;
@@ -341,7 +355,7 @@ pub(crate) async fn submit_local(
             Some(_) => {}
         }
     }
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let mut no_reply = false;
     if let (true, Some(sender_id)) = (sender.kind == "session", sender.id.as_deref()) {
         let activity = store
@@ -438,7 +452,7 @@ async fn deliver_to_terminal(store: &Arc<Store>, target_id: &str) -> Result<(), 
                 Some(base) => push_to_terminal(base, &input).await,
             };
         }
-        let _ = store.mark_fleet_message_delivered(&msg.id, chrono::Utc::now().timestamp());
+        let _ = store.mark_fleet_message_delivered(&msg.id, jiff::Timestamp::now().as_second());
     }
     outcome
 }
@@ -490,7 +504,7 @@ impl HttpFleet {
                 crate::attach::resolve_token(None).map_err(|e| e.to_string())?,
             ),
         };
-        let http = reqwest::Client::builder()
+        let http = crate::attach::local_http_builder(&base)
             .timeout(std::time::Duration::from_secs(60))
             .build()
             .map_err(|e| e.to_string())?;
@@ -502,7 +516,7 @@ impl HttpFleet {
         let Ok((_, url)) = Self::local().endpoint("/api/peers/sessions?local_only=true") else {
             return false;
         };
-        let Ok(http) = reqwest::Client::builder()
+        let Ok(http) = crate::attach::local_http_builder(&url)
             .timeout(std::time::Duration::from_millis(400))
             .build()
         else {
@@ -681,11 +695,13 @@ pub(crate) struct PeersQuery {
 /// registry of their own (the CLI bridge, a terminal session).
 pub(crate) async fn peers_sessions(
     State(state): State<Arc<DaemonState>>,
+    axum::Extension(auth): axum::Extension<crate::serve_clients::ClientAuth>,
     Query(q): Query<PeersQuery>,
 ) -> Response {
     let filter = ListFilter {
         cwd: q.cwd.filter(|c| !c.trim().is_empty()),
-        local_only: q.local_only,
+        // A client paired to this host sees this host's sessions, not the account's other machines.
+        local_only: q.local_only || !auth.is_owner(),
     };
     json_response(&list_all(&state.store, &state.registry, q.self_id.as_deref(), &filter).await)
 }
@@ -708,6 +724,7 @@ pub(crate) struct PeerMessageReq {
 /// daemon-hosted session, so a rename shows up in its next message.
 pub(crate) async fn peers_message(
     State(state): State<Arc<DaemonState>>,
+    axum::Extension(auth): axum::Extension<crate::serve_clients::ClientAuth>,
     axum::Json(req): axum::Json<PeerMessageReq>,
 ) -> Response {
     if state.registry.is_draining() {
@@ -746,13 +763,14 @@ pub(crate) async fn peers_message(
             }
         }
     };
-    match send_from(
+    match send_from_scoped(
         &state.store,
         &state.registry,
         &sender,
         &req.target,
         mode,
         &req.text,
+        !auth.is_owner(),
     )
     .await
     {
@@ -775,7 +793,7 @@ mod unit_tests {
             serde_json::from_str::<RemoteInput>(&terminal_input("follow_up", "hi".into())).unwrap(),
             RemoteInput::Prompt {
                 text: "hi".into(),
-                attachments: Vec::new()
+                attachments: None
             }
         );
         assert_eq!(

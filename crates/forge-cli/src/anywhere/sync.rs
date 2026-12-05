@@ -18,7 +18,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     client, decode_base64_array, decode_hex_array, ensure_access_token, now_ms,
-    refresh_account_epoch, send_json, LocalState, StateStore,
+    refresh_account_epoch, LocalState, StateStore,
 };
 
 const SYNC_INTERVAL: Duration = Duration::from_secs(10);
@@ -31,6 +31,17 @@ const BATCH_SIZE: usize = 10;
 const DRAIN_BUDGET: Duration = Duration::from_secs(20);
 /// Parallel object GETs per feed page. Staging still happens in feed order.
 const DOWNLOAD_CONCURRENCY: usize = 8;
+/// Share of [`DRAIN_BUDGET`] the account-first pass gets while it runs; history gets the rest, so
+/// neither side starves the other.
+const ACCOUNT_PASS_BUDGET: Duration = Duration::from_secs(10);
+/// Feed entries per history page.
+const HISTORY_PAGE: usize = 100;
+
+mod account_pass;
+mod fetch;
+#[cfg(test)]
+use fetch::object_permanently_missing;
+use fetch::{fetch_feed, fetch_object};
 
 #[derive(Serialize)]
 struct StartUploadRequest<'a> {
@@ -81,7 +92,9 @@ struct Change {
     content_hash: String,
     ciphertext_bytes: u64,
     ciphertext_sha256: String,
-    download_url: String,
+    /// Absent for a feed entry whose object the service already deleted.
+    #[serde(default)]
+    download_url: Option<String>,
 }
 
 struct SyncIdentity {
@@ -98,8 +111,13 @@ pub(super) fn spawn() -> tokio::task::JoinHandle<()> {
         let mut retry_delay = SYNC_INTERVAL;
         let mut last_error = String::new();
         loop {
-            tokio::time::sleep(wait_before_next).await;
-            let outcome = upload_batch().await.map_err(|error| format!("{error:#}"));
+            super::account_sync::wait_for_sync_request(wait_before_next).await;
+            let result = upload_batch().await;
+            let outcome = result
+                .as_ref()
+                .map(|_| ())
+                .map_err(|error| format!("{error:#}"));
+            super::sync_recover::record_outcome(&outcome, result.as_ref().err(), now_ms());
             if let Some(line) = sync_report(&last_error, outcome.as_ref().err(), retry_delay) {
                 eprintln!("{line}");
             }
@@ -154,6 +172,9 @@ async fn upload_batch() -> Result<()> {
         return Ok(());
     }
     let state_store = StateStore::platform()?;
+    if let Err(error) = state_store.migrate_keys_to_secret_store() {
+        tracing::warn!("could not move Anywhere keys into the secret store: {error:#}");
+    }
     let mut state = state_store.load()?;
     let access_token = ensure_access_token(&state_store, &mut state).await?;
     let service_url = config.anywhere.service_url().to_owned();
@@ -194,9 +215,31 @@ async fn upload_batch() -> Result<()> {
         Ok(())
     }
     .await;
+    // Keys, skills, settings and MCP servers are a few thousand entries buried in a feed of
+    // hundreds of thousands of history rows, so a device joining late walks the feed's metadata
+    // for them first. A failure here must not stop history from progressing.
+    let account_config = config.anywhere.account_sync.clone();
+    let account_result = if account_config.any_enabled() {
+        account_pass::run(
+            &store,
+            &state_store,
+            &http,
+            &service_url,
+            &access_token,
+            ACCOUNT_PASS_BUDGET,
+        )
+        .await
+    } else {
+        Ok(())
+    };
+    let history_budget = if store.account_pass()?.catching_up() {
+        DRAIN_BUDGET - ACCOUNT_PASS_BUDGET
+    } else {
+        DRAIN_BUDGET
+    };
     let started = std::time::Instant::now();
     while download_changes(&store, &state_store, &http, &service_url, &access_token).await? {
-        if started.elapsed() >= DRAIN_BUDGET {
+        if started.elapsed() >= history_budget {
             break;
         }
     }
@@ -218,11 +261,43 @@ async fn upload_batch() -> Result<()> {
     if conflicts > 0 {
         eprintln!("⚠ Forge Anywhere staged {conflicts} conflict(s) without changing local data");
     }
+    // Account sync reads what the passes above materialized and journals what changed locally;
+    // the extra drain gets those records out now instead of a cycle later.
+    let account_sync_config = config.anywhere.account_sync.clone();
+    if !account_sync_config.any_enabled() {
+        forge_config::account_sync::clear_sync_badge();
+    } else if !store.account_pass()?.decided {
+        // Never reconcile before knowing whether this device is missing account records.
+        super::account_sync::record_cycle(account_result.as_ref().err().map(|e| format!("{e:#}")));
+    } else {
+        match super::account_sync::run_cycle(&store, &state, &account_sync_config).await {
+            Ok(()) => {
+                let started = std::time::Instant::now();
+                while let Ok(entries) = store.pending_sync_journal(BATCH_SIZE) {
+                    if entries.is_empty() || started.elapsed() >= DRAIN_BUDGET {
+                        break;
+                    }
+                    for entry in entries {
+                        upload_entry(
+                            &store,
+                            &state_store,
+                            &http,
+                            &service_url,
+                            &access_token,
+                            &entry,
+                        )
+                        .await?;
+                    }
+                }
+            }
+            Err(error) => super::account_sync::record_cycle(Some(format!("{error:#}"))),
+        }
+    }
     // Acknowledged outbox revisions and already-materialized downloads otherwise retain duplicate
     // payloads forever. Keep this bounded so a long-lived daemon amortizes old cleanup without a
     // latency or write-lock spike; conflicts and each local record's newest revision are retained.
     store.prune_terminal_sync_rows(1_000)?;
-    upload_result
+    upload_result.and(account_result)
 }
 
 /// Reads and stages one feed page. Returns whether the page held any changes, so the caller can
@@ -236,24 +311,31 @@ async fn download_changes(
 ) -> Result<bool> {
     use futures::StreamExt as _;
     let cursor = store.sync_download_cursor()?;
-    let feed: ChangeFeed = send_json(
-        http.get(format!(
-            "{service_url}/v1/sync/changes?cursor={cursor}&limit=100"
-        ))
-        .bearer_auth(access_token),
-    )
-    .await
-    .context("load encrypted sync changes")?;
+    let feed = fetch_feed(http, service_url, access_token, cursor, HISTORY_PAGE).await?;
     let had_changes = !feed.changes.is_empty();
+    let at_head = feed.changes.len() < HISTORY_PAGE;
     let mut missing = 0usize;
+    // The account-first pass may have staged some of these already; the apply step is idempotent
+    // either way, so only the download is saved.
+    let cursors: Vec<i64> = feed.changes.iter().map(|change| change.cursor).collect();
+    let staged: std::collections::HashSet<i64> =
+        store.staged_remote_cursors(&cursors)?.into_iter().collect();
     let mut fetched = futures::stream::iter(feed.changes)
-        .map(|change| async move {
-            let object = fetch_object(http, &change).await;
-            (change, object)
+        .map(|change| {
+            let have = staged.contains(&change.cursor);
+            async move {
+                let object = if have {
+                    Ok(Some(Vec::new()))
+                } else {
+                    fetch_object(http, &change).await
+                };
+                (change, object, have)
+            }
         })
         .buffered(DOWNLOAD_CONCURRENCY);
-    while let Some((change, object)) = fetched.next().await {
+    while let Some((change, object, have)) = fetched.next().await {
         match object? {
+            Some(_) if have => {}
             Some(bytes) => stage_change(store, state_store, change, &bytes)?,
             None => missing += 1,
         }
@@ -265,47 +347,10 @@ async fn download_changes(
         );
     }
     store.advance_sync_download_cursor(feed.next_cursor)?;
+    if at_head && !store.account_pass()?.complete {
+        store.complete_account_pass(feed.next_cursor)?;
+    }
     Ok(had_changes)
-}
-
-/// A presigned GET that answers 404/410 names an object storage no longer holds, so no retry can
-/// ever fetch it. Failing the pass on it pinned the feed cursor there for good: a device that
-/// joined later (cursor 0) replayed into an early change whose object was gone and never got past
-/// it, and the failure backoff starved its own uploads to ten entries per five minutes. Other
-/// statuses (an expired signature, a 5xx) stay errors because a later poll can succeed.
-fn object_permanently_missing(status: reqwest::StatusCode) -> bool {
-    status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE
-}
-
-/// The change's encrypted object, or `None` when storage no longer holds it.
-async fn fetch_object(http: &reqwest::Client, change: &Change) -> Result<Option<Vec<u8>>> {
-    if change.ciphertext_bytes > MAX_SYNC_UPLOAD_ENVELOPE_BYTES {
-        bail!(
-            "encrypted sync download exceeds {} MiB",
-            MAX_SYNC_UPLOAD_ENVELOPE_BYTES / (1024 * 1024)
-        );
-    }
-    let response = http
-        .get(&change.download_url)
-        .send()
-        .await
-        .context("download encrypted sync object")?;
-    if object_permanently_missing(response.status()) {
-        tracing::warn!(
-            cursor = change.cursor,
-            record_kind = %change.record_kind,
-            revision = change.revision,
-            "Anywhere sync object is missing from storage; skipping this change"
-        );
-        return Ok(None);
-    }
-    let bytes = response
-        .error_for_status()
-        .context("R2 rejected encrypted sync download")?
-        .bytes()
-        .await
-        .context("read encrypted sync object")?;
-    Ok(Some(bytes.to_vec()))
 }
 
 fn stage_change(
@@ -314,6 +359,16 @@ fn stage_change(
     change: Change,
     bytes: &[u8],
 ) -> Result<()> {
+    store.stage_remote_sync_record(&verified_record(state_store, change, bytes)?)?;
+    Ok(())
+}
+
+/// Verify, decrypt and authenticate one downloaded change against its feed metadata.
+fn verified_record(
+    state_store: &StateStore,
+    change: Change,
+    bytes: &[u8],
+) -> Result<RemoteSyncRecord> {
     if bytes.len() as u64 != change.ciphertext_bytes {
         bail!("encrypted sync download length does not match change metadata");
     }
@@ -384,7 +439,7 @@ fn stage_change(
     if record.operation == SyncOperation::Tombstone && !record.payload.is_empty() {
         bail!("decrypted sync tombstone contains an unexpected payload");
     }
-    store.stage_remote_sync_record(&RemoteSyncRecord {
+    Ok(RemoteSyncRecord {
         cursor: change.cursor,
         sender_device_id,
         record_kind: change.record_kind,
@@ -395,8 +450,7 @@ fn stage_change(
         base_hash: record.base_hash,
         content_hash: record.content_hash,
         payload: record.payload,
-    })?;
-    Ok(())
+    })
 }
 
 async fn upload_entry(
@@ -407,6 +461,12 @@ async fn upload_entry(
     access_token: &str,
     entry: &SyncJournalEntry,
 ) -> Result<()> {
+    // Rows journaled by an older build for a kind the service does not accept (continual-harness
+    // learnings) can never upload; leaving them first in the strict-order outbox blocked everything
+    // behind them forever.
+    if record_kind(&entry.record_kind).is_err() {
+        return skip_ineligible(store, entry);
+    }
     let prepared = match store.sync_upload_envelope(entry.id)? {
         Some(prepared) => prepared,
         None => prepare_envelope(store, state_store, entry)?,
@@ -423,24 +483,51 @@ async fn upload_entry(
         .as_slice()
         .try_into()
         .map_err(|_| anyhow::anyhow!("sync journal content hash has the wrong length"))?;
-    let start: StartUploadResponse = send_json(
-        http.post(format!("{service_url}/v1/sync/uploads"))
-            .bearer_auth(access_token)
-            .header("Idempotency-Key", sync_idempotency_key("start", entry))
-            .json(&StartUploadRequest {
-                record_kind: &entry.record_kind,
-                stable_id: &entry.stable_id,
-                revision: entry.revision,
-                logical_clock: entry.logical_clock,
-                operation: &entry.operation,
-                base_hash: entry.base_hash.map(|hash| URL_SAFE_NO_PAD.encode(hash)),
-                content_hash: URL_SAFE_NO_PAD.encode(content_hash),
-                ciphertext_bytes: prepared.envelope.len(),
-                ciphertext_sha256: URL_SAFE_NO_PAD.encode(prepared.ciphertext_sha256),
-            }),
-    )
-    .await
-    .context("reserve encrypted sync upload")?;
+    let reserve = http
+        .post(format!("{service_url}/v1/sync/uploads"))
+        .bearer_auth(access_token)
+        .header(
+            "Idempotency-Key",
+            sync_idempotency_key("start", entry, &prepared.ciphertext_sha256),
+        )
+        .json(&StartUploadRequest {
+            record_kind: &entry.record_kind,
+            stable_id: &entry.stable_id,
+            revision: entry.revision,
+            logical_clock: entry.logical_clock,
+            operation: &entry.operation,
+            base_hash: entry.base_hash.map(|hash| URL_SAFE_NO_PAD.encode(hash)),
+            content_hash: URL_SAFE_NO_PAD.encode(content_hash),
+            ciphertext_bytes: prepared.envelope.len(),
+            ciphertext_sha256: URL_SAFE_NO_PAD.encode(prepared.ciphertext_sha256),
+        })
+        .send()
+        .await
+        .context("reserve encrypted sync upload")?;
+    if reserve.status() == reqwest::StatusCode::CONFLICT {
+        let body = reserve.bytes().await.unwrap_or_default();
+        if super::sync_conflict::is_revision_conflict(&body) {
+            let device = decode_hex_array::<16>(
+                state_store
+                    .load()?
+                    .device_id
+                    .as_deref()
+                    .context("Anywhere device id is missing")?,
+                "device id",
+            )?;
+            if super::sync_conflict::supersede(store, device, entry, (now_ms() / 1_000) as i64)? {
+                return Ok(());
+            }
+        }
+        return Err(super::sync_recover::rejected(
+            reqwest::StatusCode::CONFLICT,
+            &body,
+            entry.id,
+        ));
+    }
+    let start: StartUploadResponse = super::decode_response(reserve)
+        .await
+        .context("reserve encrypted sync upload")?;
     if !start.already_complete {
         let upload_url = start
             .upload_url
@@ -459,19 +546,56 @@ async fn upload_entry(
             .context("upload encrypted sync object")?
             .error_for_status()
             .context("R2 rejected encrypted sync upload")?;
-        let _: CompleteUploadResponse = send_json(
-            http.post(format!(
+        let complete = http
+            .post(format!(
                 "{service_url}/v1/sync/uploads/{}/complete",
                 start.upload_id
             ))
             .bearer_auth(access_token)
-            .header("Idempotency-Key", sync_idempotency_key("complete", entry)),
-        )
-        .await
-        .context("complete encrypted sync upload")?;
+            .header(
+                "Idempotency-Key",
+                sync_idempotency_key("complete", entry, &prepared.ciphertext_sha256),
+            )
+            .send()
+            .await
+            .context("complete encrypted sync upload")?;
+        if complete.status() == reqwest::StatusCode::CONFLICT {
+            let body = complete.bytes().await.unwrap_or_default();
+            return handle_complete_conflict(store, entry, &body);
+        }
+        let _: CompleteUploadResponse = super::decode_response(complete)
+            .await
+            .context("complete encrypted sync upload")?;
     }
+    super::sync_recover::forget_strikes(entry.id);
     store.mark_sync_journal_uploaded(&[entry.id], (now_ms() / 1_000) as i64)?;
     Ok(())
+}
+
+/// A 409 on completion is either a sequence the service already accepted (`replay_detected`), which
+/// no retry of this envelope can ever clear, or a stored object that does not match the reservation
+/// (`upload_verification_failed`), which re-sending the same bytes normally repairs. Whatever the
+/// code, the row can never succeed as it is once it is exhausted, so it is re-journaled at the
+/// record's next revision (a new sequence, a new ciphertext, a new key) instead of retried forever.
+fn handle_complete_conflict(store: &Store, entry: &SyncJournalEntry, body: &[u8]) -> Result<()> {
+    use super::sync_recover as recover;
+    let code = recover::error_code(body);
+    let exhausted = match code.as_deref() {
+        Some("replay_detected") => true,
+        Some("upload_verification_failed") => {
+            recover::verification_retries_exhausted(recover::verification_strike(entry.id))
+        }
+        _ => false,
+    };
+    if let (true, Some(code)) = (exhausted, code.as_deref()) {
+        recover::rejournal(store, entry, code, (now_ms() / 1_000) as i64)?;
+        return Ok(());
+    }
+    Err(recover::rejected(
+        reqwest::StatusCode::CONFLICT,
+        body,
+        entry.id,
+    ))
 }
 
 fn prepare_envelope(
@@ -557,6 +681,15 @@ fn skip_oversized(store: &Store, entry: &SyncJournalEntry, envelope_len: usize) 
     Ok(())
 }
 
+fn skip_ineligible(store: &Store, entry: &SyncJournalEntry) -> Result<()> {
+    tracing::warn!(
+        record_kind = %entry.record_kind,
+        "skipping a sync journal row whose kind cannot be uploaded"
+    );
+    store.mark_sync_journal_uploaded(&[entry.id], (now_ms() / 1_000) as i64)?;
+    Ok(())
+}
+
 fn sync_identity(state: &LocalState) -> Result<SyncIdentity> {
     Ok(SyncIdentity {
         account_id: decode_hex_array(
@@ -611,10 +744,19 @@ fn record_kind(kind: &str) -> Result<SyncRecordKind> {
     })
 }
 
-fn sync_idempotency_key(scope: &str, entry: &SyncJournalEntry) -> String {
+/// Tied to the ciphertext, so a re-sealed envelope can never be answered with an older reservation
+/// made under the same record and revision.
+fn sync_idempotency_key(
+    scope: &str,
+    entry: &SyncJournalEntry,
+    ciphertext_sha256: &[u8; 32],
+) -> String {
     let input = format!(
-        "{scope}:{}:{}:{}",
-        entry.record_kind, entry.stable_id, entry.revision
+        "{scope}:{}:{}:{}:{}",
+        entry.record_kind,
+        entry.stable_id,
+        entry.revision,
+        hex::encode(ciphertext_sha256)
     );
     hex::encode(Sha256::digest(input.as_bytes()))
 }
@@ -753,6 +895,74 @@ mod tests {
         );
     }
 
+    /// The wire path account sync depends on: a portable record journaled on one device is sealed
+    /// by the uploader and verified, opened and staged by the downloader on another.
+    #[test]
+    fn a_portable_record_survives_seal_upload_and_stage_between_two_stores() {
+        let a = Store::open_in_memory().expect("store a");
+        let b = Store::open_in_memory().expect("store b");
+        a.set_sync_journal_enabled(true).expect("journal on");
+        let device = [0x22; 16];
+        a.write_portable_sync_record(
+            device,
+            "user_setting",
+            &"ab".repeat(32),
+            Some(b"{\"schema\":\"x\"}"),
+        )
+        .expect("write portable");
+        let entry = a.pending_sync_journal(1).expect("pending").remove(0);
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state_store = StateStore {
+            path: temp.path().join("anywhere/state.json"),
+        };
+        state_store
+            .save(&LocalState {
+                version: super::super::STATE_VERSION,
+                account_id: Some(hex::encode([0x11; 16])),
+                device_id: Some(hex::encode(device)),
+                signing_private_key: Some(URL_SAFE_NO_PAD.encode([0x33; 32])),
+                account_data_key: Some(URL_SAFE_NO_PAD.encode([0x44; 32])),
+                key_epoch: Some(1),
+                ..LocalState::default()
+            })
+            .expect("save state");
+        let prepared = prepare_envelope(&a, &state_store, &entry).expect("seal");
+        let change = Change {
+            cursor: 1,
+            device_id: hex::encode(device),
+            signing_public_key: URL_SAFE_NO_PAD.encode(
+                SigningKey::from_bytes(&[0x33; 32])
+                    .verifying_key()
+                    .to_bytes(),
+            ),
+            record_kind: entry.record_kind.clone(),
+            stable_id: entry.stable_id.clone(),
+            revision: entry.revision,
+            logical_clock: entry.logical_clock,
+            operation: entry.operation.clone(),
+            base_hash: None,
+            content_hash: URL_SAFE_NO_PAD.encode(entry.content_hash.clone()),
+            ciphertext_bytes: prepared.envelope.len() as u64,
+            ciphertext_sha256: URL_SAFE_NO_PAD.encode(prepared.ciphertext_sha256),
+            download_url: None,
+        };
+        stage_change(&b, &state_store, change, &prepared.envelope).expect("stage");
+        b.apply_staged_portable_records([0x99; 16], 10)
+            .expect("apply");
+        let landed = b
+            .portable_sync_record("user_setting", &entry.stable_id)
+            .expect("read")
+            .expect("record landed");
+        assert_eq!(landed.payload, b"{\"schema\":\"x\"}");
+    }
+
+    #[test]
+    fn harness_kinds_are_not_uploadable_so_legacy_rows_are_skipped() {
+        assert!(record_kind("harness_entry").is_err());
+        assert!(record_kind("harness_refinement").is_err());
+        assert!(record_kind("user_setting").is_ok());
+    }
+
     #[test]
     fn the_cap_rejects_only_above_the_limit() {
         assert!(!envelope_exceeds_cap(
@@ -763,6 +973,9 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod outbox_tests;
 
 #[cfg(test)]
 mod sync_report_tests {

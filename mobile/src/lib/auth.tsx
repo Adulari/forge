@@ -2,6 +2,7 @@
 // (`forge.activeServerId`) via expo-secure-store (secureStore.web.ts shim on web). Exposes
 // `baseUrl` for api.ts/ws.ts/queries.ts (the ACTIVE server's baseUrl — same signature as the
 // single-server version, so those files need zero changes) and a probe to validate pairing.
+import { canActivate, firstEnabledId, setServerDisabled } from "./hostPresence";
 import React, {
   createContext,
   useCallback,
@@ -14,10 +15,15 @@ import React, {
 
 import { isTauri } from "./platform";
 import { getIdentity, probeConnection } from "./api";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import { purgeServerStorage } from "./serverStorageKeys";
 import { deleteSecureItem, getSecureItem, setSecureItem } from "./secureStore";
 import { parseConnectUrl } from "./connectUrl";
 import { applyServerIdentity, reconcileAnywhereHosts, repointMovedDaemons, selectActiveServerAfterSync, type ManagedAnywhereHost, type StoredServer } from "./serverTargets";
 import { detectForgeServe } from "./desktopServe";
+import { probePin, registerPin } from "./pinnedLan";
+import { onRediscoverRequested } from "./hostDiscovery";
+import { readServers, writeServers, type KeyValueStore } from "./serverStoreJournal";
 export { parseConnectUrl, type ParsedConnectUrl } from "./connectUrl";
 export { type StoredServer } from "./serverTargets";
 
@@ -32,6 +38,7 @@ export type ConnectTestState =
   | "testing"
   | "ok"
   | "bad-token"
+  | "cert-changed"
   | "unreachable"
   | "server-error";
 
@@ -40,20 +47,10 @@ function makeServerId(): string {
   return `srv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
-async function loadServers(): Promise<StoredServer[]> {
-  const raw = await getSecureItem(SERVERS_KEY);
-  if (!raw) return [];
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as StoredServer[]) : [];
-  } catch {
-    return [];
-  }
-}
+const serverStore: KeyValueStore = { get: getSecureItem, set: setSecureItem, delete: deleteSecureItem };
 
-async function saveServers(servers: StoredServer[]): Promise<void> {
-  await setSecureItem(SERVERS_KEY, JSON.stringify(servers));
-}
+const loadServers = (): Promise<StoredServer[]> => readServers(serverStore, SERVERS_KEY);
+const saveServers = (servers: StoredServer[]): Promise<void> => writeServers(serverStore, SERVERS_KEY, servers);
 
 interface AuthContextValue {
   baseUrl: string | null;
@@ -68,13 +65,15 @@ interface AuthContextValue {
   addServer: (connectUrl: string, options?: { setActive?: boolean }) => Promise<StoredServer>;
   removeServer: (id: string) => Promise<void>;
   renameServer: (id: string, name: string) => Promise<void>;
+  /** Switch a host off (left out of the Fleet, never polled) or back on; it stays paired. */
+  setServerDisabled: (id: string, disabled: boolean) => Promise<void>;
   setActive: (id: string) => void;
   syncAnywhereHosts: (hosts: readonly ManagedAnywhereHost[]) => Promise<void>;
   /** @deprecated legacy single-server alias for `addServer` — kept for the old Connect screen. */
   pair: (connectUrl: string) => Promise<void>;
   /** @deprecated legacy single-server alias for `removeServer(activeServerId)`. */
   forget: () => Promise<void>;
-  testConnection: (candidateBaseUrl?: string) => Promise<ConnectTestState>;
+  testConnection: (candidateBaseUrl?: string, fingerprint?: string) => Promise<ConnectTestState>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -141,6 +140,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (cancelled) return;
         const resolvedActive =
           active && list.some((s) => s.id === active) ? active : (list[0]?.id ?? null);
+        for (const server of list) void registerPin(server.baseUrl, server.fingerprint);
         setServers(list);
         setActiveServerId(resolvedActive);
       } catch (err) {
@@ -160,6 +160,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
+  useEffect(() => {
+    if (!isTauri) return;
+    return onRediscoverRequested(() => {
+      void enqueueMutation(serverMutationQueue, async () => {
+        const detected = await detectForgeServe();
+        const current = await loadServers();
+        const repointed = repointMovedDaemons(current, detected);
+        if (repointed === current) return;
+        const next = [...repointed];
+        await saveServers(next);
+        for (const server of next) void registerPin(server.baseUrl, server.fingerprint);
+        setServers(next);
+      }).catch(() => {
+        // discovery is best-effort; the socket keeps retrying the stored address regardless
+      });
+    });
+  }, []);
+
   const addServer = useCallback(
     async (connectUrl: string, options?: { setActive?: boolean }): Promise<StoredServer> => {
       const parsed = parseConnectUrl(connectUrl);
@@ -173,7 +191,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         token: parsed.token,
         host: parsed.host,
         addedAt: Date.now(),
+        ...(parsed.fingerprint ? { fingerprint: parsed.fingerprint } : {}),
       };
+      await registerPin(server.baseUrl, server.fingerprint);
       try {
         server = applyServerIdentity(server, await getIdentity(parsed.baseUrl));
       } catch {
@@ -221,16 +241,28 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [],
   );
 
+  const disableServer = useCallback(async (id: string, disabled: boolean): Promise<void> => {
+    await enqueueMutation(serverMutationQueue, async () => {
+      const current = await loadServers();
+      const next = setServerDisabled(current, id, disabled);
+      if (next.every((server, index) => server === current[index])) return;
+      await saveServers(next);
+      setServers(next);
+    });
+  }, []);
+
   const removeServer = useCallback(
     async (id: string): Promise<void> => {
       await enqueueMutation(serverMutationQueue, async () => {
         const current = await loadServers();
+        const removed = current.find((s) => s.id === id);
         const next = current.filter((s) => s.id !== id);
         await saveServers(next);
+        if (removed) await purgeServerStorage(AsyncStorage, removed.baseUrl).catch(() => undefined);
         const active = await getSecureItem(ACTIVE_SERVER_KEY);
         let nextActive = active;
         if (active === id) {
-          nextActive = next[0]?.id ?? null;
+          nextActive = firstEnabledId(next) ?? next[0]?.id ?? null;
           if (nextActive) await setSecureItem(ACTIVE_SERVER_KEY, nextActive);
           else await deleteSecureItem(ACTIVE_SERVER_KEY);
         }
@@ -243,7 +275,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const setActive = useCallback(
     (id: string) => {
-      if (!servers.some((s) => s.id === id)) return;
+      if (!canActivate(servers, id)) return;
       setActiveServerId(id);
       setSecureItem(ACTIVE_SERVER_KEY, id).catch(() => {
         // best-effort persistence; in-memory state already switched
@@ -288,9 +320,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const testConnection = useCallback(
-    async (candidateBaseUrl?: string): Promise<ConnectTestState> => {
+    async (candidateBaseUrl?: string, fingerprint?: string): Promise<ConnectTestState> => {
       const target = candidateBaseUrl ?? activeServer?.baseUrl;
       if (!target) return "unreachable";
+      const pin = fingerprint ?? (candidateBaseUrl ? undefined : activeServer?.fingerprint);
+      if (pin && isTauri) {
+        const pinned = await probePin(target, pin);
+        if (pinned === "mismatch") return "cert-changed";
+        if (pinned === "match") await registerPin(target, pin);
+      }
       try {
         await probeConnection(target);
         return "ok";
@@ -316,6 +354,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       addServer,
       removeServer,
       renameServer,
+      setServerDisabled: disableServer,
       setActive,
       syncAnywhereHosts,
       pair,
@@ -330,6 +369,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       addServer,
       removeServer,
       renameServer,
+      disableServer,
       setActive,
       syncAnywhereHosts,
       pair,
@@ -354,4 +394,23 @@ export function useAuth(): AuthContextValue {
   const ctx = useContext(AuthContext);
   if (!ctx) throw new Error("useAuth must be used within AuthProvider");
   return ctx;
+}
+
+/**
+ * Point a subtree at one server without changing the app's active server. A fleet row from
+ * another server (the Fleet "All" scope) renders its card, live socket, swipe actions and host
+ * label against its own daemon, because every one of those reads `baseUrl`/`activeServerId`
+ * from this context. `setActive` stays the real one, so opening the row can switch to it.
+ */
+export function ServerScope({ serverId, children }: { serverId: string; children: React.ReactNode }) {
+  const auth = useAuth();
+  const server = auth.servers.find((item) => item.id === serverId);
+  const value = useMemo<AuthContextValue>(
+    () =>
+      !server || server.id === auth.activeServerId
+        ? auth
+        : { ...auth, baseUrl: server.baseUrl, token: server.token, host: server.host, activeServerId: server.id },
+    [auth, server],
+  );
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

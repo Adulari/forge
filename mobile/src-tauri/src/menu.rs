@@ -28,6 +28,10 @@ pub const MENU_EVENT: &str = "forge://menu";
 #[derive(Clone, serde::Serialize)]
 pub struct MenuEventPayload {
     pub id: String,
+    /// Only on the tray's decision rows: the exact prompt the clicked row was built for, so the
+    /// webview answers that prompt and nothing newer. `None` there means the row was stale.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision: Option<crate::tray::DecisionTarget>,
 }
 
 // Item ids. Kept as consts so the Rust menu tree and the TS switch can be diffed by grepping
@@ -53,8 +57,21 @@ pub const VIEW_SIDEBAR: &str = "view:sidebar";
 pub const VIEW_SPLIT_PANE: &str = "view:split-pane";
 pub const VIEW_TERMINAL: &str = "view:terminal";
 pub const VIEW_USAGE: &str = "view:usage";
-pub const VIEW_NOTES: &str = "view:notes";
+pub const VIEW_TASKS: &str = "view:tasks";
+pub const VIEW_AGENTS: &str = "view:agents";
+pub const VIEW_PLAN: &str = "view:plan";
+pub const VIEW_FILES: &str = "view:files";
+pub const VIEW_PANE_CLOSE: &str = "view:pane-close";
+pub const VIEW_PANE_MAXIMIZE: &str = "view:pane-maximize";
+pub const VIEW_PANE_NEXT: &str = "view:pane-next";
+pub const VIEW_PANE_PREV: &str = "view:pane-prev";
+pub const VIEW_LAYOUT_FOCUS: &str = "view:layout-focus";
+pub const VIEW_LAYOUT_SIDE_BY_SIDE: &str = "view:layout-side-by-side";
+pub const VIEW_LAYOUT_GRID: &str = "view:layout-grid";
+pub const VIEW_LAYOUT_REVIEW: &str = "view:layout-review";
+pub const VIEW_LAYOUT_RESET: &str = "view:layout-reset";
 pub const VIEW_GIT_REVIEW: &str = "view:git-review";
+pub const VIEW_IDE_MODE: &str = "view:ide-mode";
 pub const VIEW_BROWSER_PREVIEW: &str = "view:browser-preview";
 pub const VIEW_APPEARANCE_LIGHT: &str = "view:appearance:light";
 pub const VIEW_APPEARANCE_DARK: &str = "view:appearance:dark";
@@ -65,6 +82,7 @@ pub const HELP_ISSUE: &str = "help:issue";
 pub const HELP_ACKNOWLEDGEMENTS: &str = "help:acknowledgements";
 
 /// Debug-only webview reload (pre-existing behaviour, kept).
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
 pub const DEV_RELOAD: &str = "dev:reload";
 
 #[derive(serde::Deserialize)]
@@ -75,20 +93,34 @@ pub struct MenuAccelerator {
     accelerator: Option<String>,
 }
 
+/// Menu ids whose key equivalent the webview may rewrite. Standard Edit, Quit and
+/// window-management accelerators stay native platform behavior.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+const MUTABLE_ACCELERATOR_IDS: &[&str] = &[
+    SESSION_NEW,
+    SESSION_QUICK_COMPOSER,
+    SESSION_SEARCH,
+    SESSION_INTERRUPT,
+    VIEW_SIDEBAR,
+    VIEW_SPLIT_PANE,
+    VIEW_TERMINAL,
+    VIEW_USAGE,
+    VIEW_GIT_REVIEW,
+    VIEW_IDE_MODE,
+    VIEW_PANE_CLOSE,
+    VIEW_PANE_MAXIMIZE,
+    VIEW_PANE_NEXT,
+    VIEW_PANE_PREV,
+    VIEW_TASKS,
+    VIEW_AGENTS,
+    VIEW_PLAN,
+    VIEW_FILES,
+    VIEW_BROWSER_PREVIEW,
+];
+
 #[cfg(target_os = "macos")]
 fn mutable_accelerator(id: &str) -> bool {
-    matches!(
-        id,
-        SESSION_NEW
-            | SESSION_QUICK_COMPOSER
-            | SESSION_SEARCH
-            | SESSION_INTERRUPT
-            | VIEW_SIDEBAR
-            | VIEW_SPLIT_PANE
-            | VIEW_TERMINAL
-            | VIEW_USAGE
-            | VIEW_GIT_REVIEW
-    )
+    MUTABLE_ACCELERATOR_IDS.contains(&id)
 }
 
 #[cfg(target_os = "macos")]
@@ -109,27 +141,33 @@ fn find_menu_items<R: Runtime>(items: Vec<MenuItemKind<R>>, id: &str) -> Vec<Men
 }
 
 /// Keeps macOS menu key equivalents aligned with the persisted webview shortcut
-/// preferences. Only the closed list above is mutable: standard Edit, Quit, and
-/// window-management accelerators remain native platform behavior.
+/// preferences. Only `MUTABLE_ACCELERATOR_IDS` is mutable. Unknown, immutable or
+/// missing ids are skipped with a warning and returned, so one stale id never
+/// rejects the whole batch.
 #[tauri::command]
 pub fn set_menu_accelerators<R: Runtime>(
     app: AppHandle<R>,
     accelerators: Vec<MenuAccelerator>,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     #[cfg(target_os = "macos")]
     {
         let menu = app
             .menu()
             .ok_or_else(|| "application menu is not installed".to_string())?;
+        let mut skipped = Vec::new();
         let mut resolved = Vec::with_capacity(accelerators.len());
         for update in accelerators {
             if !mutable_accelerator(&update.id) {
-                return Err(format!("menu accelerator is not mutable: {}", update.id));
+                eprintln!("menu accelerator is not mutable: {}", update.id);
+                skipped.push(update.id);
+                continue;
             }
             let items =
                 find_menu_items(menu.items().map_err(|error| error.to_string())?, &update.id);
             if items.is_empty() {
-                return Err(format!("menu item is missing: {}", update.id));
+                eprintln!("menu item is missing: {}", update.id);
+                skipped.push(update.id);
+                continue;
             }
             resolved.push((items, update.accelerator));
         }
@@ -152,13 +190,13 @@ pub fn set_menu_accelerators<R: Runtime>(
                     .map_err(|error| error.to_string())?;
             }
         }
-        Ok(())
+        Ok(skipped)
     }
 
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (app, accelerators);
-        Ok(())
+        Ok(Vec::new())
     }
 }
 
@@ -277,23 +315,61 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         .item(&item(VIEW_APPEARANCE_SYSTEM, "System", None)?)
         .build()?;
 
+    // Layout presets are plain items for the same reason Appearance is: the live layout belongs
+    // to the webview, so a checkmark here could only ever be a guess.
+    let layouts = SubmenuBuilder::new(app, "Layout")
+        .item(&item(VIEW_LAYOUT_FOCUS, "Focus", None)?)
+        .item(&item(VIEW_LAYOUT_SIDE_BY_SIDE, "Side by Side", None)?)
+        .item(&item(VIEW_LAYOUT_GRID, "Grid 2 x 2", None)?)
+        .item(&item(VIEW_LAYOUT_REVIEW, "Review", None)?)
+        .separator()
+        .item(&item(VIEW_LAYOUT_RESET, "Reset Layout", None)?)
+        .build()?;
+
     let view = SubmenuBuilder::new(app, "View")
         .item(&item(
             VIEW_SIDEBAR,
             "Toggle Sidebar",
             Some("CmdOrCtrl+Backslash"),
         )?)
+        .separator()
+        .item(&item(VIEW_SPLIT_PANE, "Split Pane", Some("CmdOrCtrl+D"))?)
         .item(&item(
-            VIEW_SPLIT_PANE,
-            "Split Pane Right",
-            Some("CmdOrCtrl+D"),
+            VIEW_PANE_CLOSE,
+            "Close Pane",
+            Some("CmdOrCtrl+Shift+D"),
         )?)
+        .item(&item(
+            VIEW_PANE_MAXIMIZE,
+            "Maximize Pane",
+            Some("CmdOrCtrl+Shift+M"),
+        )?)
+        .item(&item(
+            VIEW_PANE_NEXT,
+            "Next Pane",
+            Some("CmdOrCtrl+BracketRight"),
+        )?)
+        .item(&item(
+            VIEW_PANE_PREV,
+            "Previous Pane",
+            Some("CmdOrCtrl+BracketLeft"),
+        )?)
+        .separator()
         .item(&item(VIEW_TERMINAL, "Terminal Dock", Some("CmdOrCtrl+J"))?)
         .item(&item(VIEW_USAGE, "Usage Panel", Some("CmdOrCtrl+U"))?)
-        .item(&item(VIEW_NOTES, "Notes", None)?)
+        .item(&item(VIEW_TASKS, "Tasks", Some("CmdOrCtrl+Shift+T"))?)
+        .item(&item(VIEW_AGENTS, "Agents", Some("CmdOrCtrl+Shift+A"))?)
+        .item(&item(VIEW_PLAN, "Plan", Some("CmdOrCtrl+Shift+L"))?)
+        .item(&item(VIEW_FILES, "Files", Some("CmdOrCtrl+Shift+F"))?)
         .item(&item(VIEW_GIT_REVIEW, "Git Review", Some("CmdOrCtrl+G"))?)
-        .item(&item(VIEW_BROWSER_PREVIEW, "Browser Preview", None)?)
+        .item(&item(
+            VIEW_BROWSER_PREVIEW,
+            "Browser Preview",
+            Some("CmdOrCtrl+Shift+B"),
+        )?)
         .separator()
+        .item(&item(VIEW_IDE_MODE, "IDE Mode", Some("CmdOrCtrl+Shift+E"))?)
+        .item(&layouts)
         .item(&appearance)
         .build()?;
 
@@ -364,5 +440,38 @@ pub fn handle_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
         raise_main_window(app);
     }
 
-    let _ = app.emit(MENU_EVENT, MenuEventPayload { id: id.to_string() });
+    let _ = app.emit(
+        MENU_EVENT,
+        MenuEventPayload {
+            id: id.to_string(),
+            decision: None,
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_js_native_menu_action_is_a_mutable_menu_id() {
+        let source = include_str!("../../src/lib/shortcuts/bindings.ts");
+        let start = source
+            .find("const NATIVE_MENU_ACTIONS")
+            .expect("NATIVE_MENU_ACTIONS in bindings.ts");
+        let body = &source[start..];
+        let body = &body[body.find('{').unwrap() + 1..];
+        let body = &body[..body.find("};").unwrap()];
+        let ids: Vec<&str> = body
+            .lines()
+            .filter_map(|line| line.split('"').nth(3))
+            .collect();
+        assert!(ids.len() >= 15, "parsed too few ids: {ids:?}");
+        for id in ids {
+            assert!(
+                MUTABLE_ACCELERATOR_IDS.contains(&id),
+                "{id} is mapped in NATIVE_MENU_ACTIONS but not mutable natively"
+            );
+        }
+    }
 }

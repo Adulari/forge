@@ -7,15 +7,24 @@ use async_trait::async_trait;
 use forge_types::{FileDiff, SideEffect};
 use serde_json::Value;
 
-use crate::{Tool, ToolError, SESSION_EXTRA_ROOTS, SESSION_WORKSPACE};
+use crate::{Tool, ToolError, ToolRun, SESSION_EDIT_MODE, SESSION_EXTRA_ROOTS, SESSION_WORKSPACE};
 
 pub(crate) struct WorkspaceTool {
     pub(crate) inner: Box<dyn Tool>,
     pub(crate) workspace: std::sync::Arc<std::sync::RwLock<std::path::PathBuf>>,
     pub(crate) extra_roots: std::sync::Arc<std::sync::RwLock<Vec<std::path::PathBuf>>>,
+    pub(crate) hashline: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl WorkspaceTool {
+    fn edit_mode(&self) -> forge_config::EditMode {
+        if self.hashline.load(std::sync::atomic::Ordering::Relaxed) {
+            forge_config::EditMode::Hashline
+        } else {
+            forge_config::EditMode::Replace
+        }
+    }
+
     /// Root `args` in the workspace, steer main-checkout paths into a linked worktree, and widen
     /// the readable roots for read-only tools.
     fn scoped(
@@ -34,40 +43,12 @@ impl WorkspaceTool {
         }
         (args, extra_roots)
     }
-}
 
-#[async_trait]
-impl Tool for WorkspaceTool {
-    fn name(&self) -> &str {
-        self.inner.name()
-    }
-
-    fn description(&self) -> &str {
-        self.inner.description()
-    }
-
-    fn side_effect(&self) -> SideEffect {
-        self.inner.side_effect()
-    }
-
-    fn schema(&self) -> Value {
-        self.inner.schema()
-    }
-
-    async fn preview(&self, args: &Value) -> Option<FileDiff> {
-        let workspace = self.workspace.read().ok()?.clone();
-        let extra_roots = self.extra_roots.read().ok()?.clone();
-        let (args, extra_roots) = self.scoped(args, &workspace, extra_roots);
-        validate_workspace_args(&args, &workspace, &extra_roots).ok()?;
-        SESSION_EXTRA_ROOTS
-            .scope(
-                extra_roots,
-                SESSION_WORKSPACE.scope(workspace, self.inner.preview(&args)),
-            )
-            .await
-    }
-
-    async fn run(&self, args: &Value) -> Result<String, ToolError> {
+    /// Scope `args` to the bound workspace and reject escapes, shared by `run` and `run_full`.
+    fn bound_args(
+        &self,
+        args: &Value,
+    ) -> Result<(Value, std::path::PathBuf, Vec<std::path::PathBuf>), ToolError> {
         let workspace = self
             .workspace
             .read()
@@ -89,10 +70,76 @@ impl Tool for WorkspaceTool {
                 )));
             }
         }
-        SESSION_EXTRA_ROOTS
+        Ok((args, workspace, extra_roots))
+    }
+}
+
+#[async_trait]
+impl Tool for WorkspaceTool {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn description(&self) -> &str {
+        if self.edit_mode().is_hashline() {
+            match self.inner.name() {
+                "read_file" => return crate::core_tools::hashline::READ_DESCRIPTION,
+                "edit_file" => return crate::core_tools::hashline::EDIT_DESCRIPTION,
+                _ => {}
+            }
+        }
+        self.inner.description()
+    }
+
+    fn side_effect(&self) -> SideEffect {
+        self.inner.side_effect()
+    }
+
+    fn schema(&self) -> Value {
+        if self.edit_mode().is_hashline() && self.inner.name() == "edit_file" {
+            return crate::core_tools::hashline::edit_schema();
+        }
+        self.inner.schema()
+    }
+
+    async fn preview(&self, args: &Value) -> Option<FileDiff> {
+        let workspace = self.workspace.read().ok()?.clone();
+        let extra_roots = self.extra_roots.read().ok()?.clone();
+        let (args, extra_roots) = self.scoped(args, &workspace, extra_roots);
+        validate_workspace_args(&args, &workspace, &extra_roots).ok()?;
+        SESSION_EDIT_MODE
             .scope(
-                extra_roots,
-                SESSION_WORKSPACE.scope(workspace, self.inner.run(&args)),
+                self.edit_mode(),
+                SESSION_EXTRA_ROOTS.scope(
+                    extra_roots,
+                    SESSION_WORKSPACE.scope(workspace, self.inner.preview(&args)),
+                ),
+            )
+            .await
+    }
+
+    async fn run(&self, args: &Value) -> Result<String, ToolError> {
+        let (args, workspace, extra_roots) = self.bound_args(args)?;
+        SESSION_EDIT_MODE
+            .scope(
+                self.edit_mode(),
+                SESSION_EXTRA_ROOTS.scope(
+                    extra_roots,
+                    SESSION_WORKSPACE.scope(workspace, self.inner.run(&args)),
+                ),
+            )
+            .await
+    }
+
+    async fn run_full(&self, args: &Value) -> Result<ToolRun, ToolError> {
+        let (args, workspace, extra_roots) = self.bound_args(args)?;
+        SESSION_EDIT_MODE
+            .scope(
+                self.edit_mode(),
+                SESSION_EXTRA_ROOTS.scope(
+                    extra_roots,
+                    SESSION_WORKSPACE.scope(workspace, self.inner.run_full(&args)),
+                ),
             )
             .await
     }
@@ -264,9 +311,18 @@ pub fn sibling_worktree_write(args: &Value, workspace: &std::path::Path) -> Opti
     let origin = worktree_origin(workspace)?;
     let managed = origin.join(".forge").join("worktrees");
     let own = crate::core_tools::normalize_target(workspace);
+    // `[worktree] root = "global"` siblings share one `<data>/worktrees/<repo>-<hash>/` folder.
+    let global_group = own
+        .parent()
+        .filter(|group| forge_config::is_global_worktree_path(group))
+        .map(std::path::Path::to_path_buf);
     path_arg_targets(args, workspace)
         .into_iter()
-        .find(|target| target.starts_with(&managed) && !target.starts_with(&own))
+        .find(|target| {
+            let sibling = target.starts_with(&managed)
+                || global_group.as_ref().is_some_and(|g| target.starts_with(g));
+            sibling && !target.starts_with(&own)
+        })
         .map(|target| target.display().to_string())
 }
 

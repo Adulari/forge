@@ -6,7 +6,7 @@ use super::*;
 /// damaged. The surrounding message stays readable either way — losing one row's call list must
 /// not make a whole transcript unloadable — but corruption is reported instead of silently
 /// presenting the turn as call-free.
-fn parse_tool_calls_with_diagnostic(
+pub(crate) fn parse_tool_calls_with_diagnostic(
     session_id: &str,
     seq: Option<i64>,
     raw: Option<&str>,
@@ -44,7 +44,7 @@ fn parse_provider_items(
     }
 }
 
-fn parse_role_with_diagnostic(session_id: &str, seq: Option<i64>, raw: &str) -> Role {
+pub(crate) fn parse_role_with_diagnostic(session_id: &str, seq: Option<i64>, raw: &str) -> Role {
     match Role::parse(raw) {
         Some(role) => role,
         None => {
@@ -57,6 +57,14 @@ fn parse_role_with_diagnostic(session_id: &str, seq: Option<i64>, raw: &str) -> 
             Role::User
         }
     }
+}
+
+/// Narrows a history page to one stored role (`"user"`, `"assistant"`) and/or rows whose text
+/// contains `needle`. The default keeps every row, which is the historical page.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HistoryFilter<'a> {
+    pub role: Option<&'a str>,
+    pub needle: Option<&'a str>,
 }
 
 impl Store {
@@ -181,6 +189,17 @@ impl Store {
     /// conversation any more — `uncompact_session_store` keeps them removed for the same reason).
     pub fn load_messages_uncompacted(&self, session_id: &str) -> Result<Vec<StoredMessage>> {
         self.load_messages_where(session_id, "(active = 1 OR compacted = 1)")
+    }
+
+    /// The active messages at or after `from_seq`, in turn order, without the compaction summary
+    /// [`load_messages`](Self::load_messages) prepends: the part of a conversation a "summarize
+    /// from here" folds.
+    pub fn load_active_messages_from(
+        &self,
+        session_id: &str,
+        from_seq: i64,
+    ) -> Result<Vec<StoredMessage>> {
+        self.load_messages_where(session_id, &format!("active = 1 AND seq >= {from_seq}"))
     }
 
     fn load_messages_where(&self, session_id: &str, filter: &str) -> Result<Vec<StoredMessage>> {
@@ -317,6 +336,28 @@ impl Store {
         limit: usize,
         include_tools: bool,
     ) -> Result<Vec<HistoryRow>> {
+        self.load_history_filtered(
+            session_id,
+            before_seq,
+            limit,
+            include_tools,
+            &HistoryFilter::default(),
+        )
+    }
+
+    /// [`load_history_page_with`](Self::load_history_page_with) narrowed to rows of one role and/or
+    /// whose text contains a needle (case-insensitive for ASCII, like SQLite's `lower`). The page
+    /// is still newest first and `before_seq` still opens the next window, so a search pages
+    /// exactly like the transcript does. Used by the app's Find and prompt rail, which need every
+    /// matching row of a session without paging the whole of it in.
+    pub fn load_history_filtered(
+        &self,
+        session_id: &str,
+        before_seq: Option<i64>,
+        limit: usize,
+        include_tools: bool,
+        filter: &HistoryFilter<'_>,
+    ) -> Result<Vec<HistoryRow>> {
         let conn = self.lock()?;
         // The carrier lookup sits behind `CASE WHEN ?4 = 1 AND m.role = 'tool'` rather than in the
         // projection unconditionally: SQLite short-circuits the CASE, so the default page runs the
@@ -344,7 +385,10 @@ impl Store {
                            )
                          ORDER BY c.seq DESC LIMIT 1
                     ) END,
-                    CASE WHEN ?4 = 1 THEN m.tool_calls_json END
+                    CASE WHEN ?4 = 1 THEN m.tool_calls_json END,
+                    CASE WHEN m.role = 'assistant' THEN (SELECT SUM(u.input_tokens) FROM usage u WHERE u.message_id = m.id) END,
+                    CASE WHEN m.role = 'assistant' THEN (SELECT SUM(u.output_tokens) FROM usage u WHERE u.message_id = m.id) END,
+                    CASE WHEN m.role = 'assistant' THEN (SELECT SUM(u.cost_usd) FROM usage u WHERE u.message_id = m.id) END
              FROM message m
              WHERE m.session_id = ?1
                AND (?2 IS NULL OR m.seq < ?2)
@@ -353,6 +397,8 @@ impl Store {
                AND (TRIM(m.content, char(9,10,13,32)) != ''
                     OR (?4 = 1 AND m.role = 'assistant' AND m.visibility != 'llm_only'
                         AND m.tool_calls_json IS NOT NULL))
+               AND (?5 IS NULL OR m.role = ?5)
+               AND (?6 IS NULL OR instr(lower(m.content), lower(?6)) > 0)
              ORDER BY m.seq DESC LIMIT ?3",
         )?;
         let rows = stmt.query_map(
@@ -360,7 +406,9 @@ impl Store {
                 session_id,
                 before_seq,
                 limit as i64,
-                i64::from(include_tools)
+                i64::from(include_tools),
+                filter.role,
+                filter.needle
             ],
             |row| {
                 let seq: i64 = row.get(0)?;
@@ -370,6 +418,12 @@ impl Store {
                 let nudge: bool = row.get(7)?;
                 let carrier_json: Option<String> = row.get(8)?;
                 let own_calls_json: Option<String> = row.get(9)?;
+                let usage = RowStats {
+                    input_tokens: row.get(10)?,
+                    output_tokens: row.get(11)?,
+                    cost_usd: row.get(12)?,
+                    ..RowStats::default()
+                };
                 let role = parse_role_with_diagnostic(session_id, Some(seq), &role);
                 Ok((
                     HistoryRow {
@@ -384,6 +438,7 @@ impl Store {
                         }),
                         tool_phase: (role == Role::Tool).then_some(ToolPhase::Result),
                         nudge,
+                        stats: usage,
                     },
                     own_calls_json,
                 ))
@@ -400,12 +455,18 @@ impl Store {
             // its own prose last: reversed by the client, that reads prose → call 1 → call 2.
             if let Some(json) = own_calls_json.as_deref() {
                 for call in parse_tool_calls(json).into_iter().rev() {
+                    let stats =
+                        RowStats::lines(history_stats::call_line_counts(&call.name, &call.args));
                     out.push(HistoryRow {
                         seq: row.seq,
                         // A call is tool activity, like the result it precedes — the carrier's
                         // `assistant` role belongs to its prose row, not to the calls.
                         role: Role::Tool,
-                        content: tool_call_args_summary(&call.args),
+                        content: if history_stats::is_question_form(&call.name) {
+                            history_stats::form_args(&call.args)
+                        } else {
+                            tool_call_args_summary(&call.args)
+                        },
                         // Only a provider round-trip has a model; the persisted result rows this
                         // sits next to carry none either.
                         model: None,
@@ -416,6 +477,7 @@ impl Store {
                         // A synthesized tool-call row is machine activity, never something the
                         // person or the harness "said" — never a nudge.
                         nudge: false,
+                        stats,
                     });
                 }
             }
@@ -425,9 +487,31 @@ impl Store {
             // own row must not.
             if !row.content.trim().is_empty() {
                 out.push(row);
+            } else if row.stats != RowStats::default() {
+                // The reply's cost must be counted once, so it rides the first of its call rows.
+                if let Some(first_call) = out.last_mut().filter(|r| r.seq == row.seq) {
+                    first_call.stats = RowStats {
+                        adds: first_call.stats.adds,
+                        dels: first_call.stats.dels,
+                        ..row.stats
+                    };
+                }
             }
         }
         Ok(out)
+    }
+
+    /// How many rows of a session's message log are missing. Sequence numbers are handed out as
+    /// `MAX(seq) + 1` from zero and nothing deletes a row (a rewind or compaction only clears
+    /// `active`), so a hole means rows were lost to a damaged or repaired store, and a transcript
+    /// built from the rest is shorter than the conversation that happened.
+    pub fn history_missing_rows(&self, session_id: &str) -> Result<u64> {
+        let (count, next): (i64, i64) = self.lock()?.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(seq), -1) + 1 FROM message WHERE session_id = ?1",
+            [session_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(u64::try_from(next - count).unwrap_or(0))
     }
 
     /// When the session's FIRST user-facing row was written — the zero point a transcript replay
@@ -522,6 +606,7 @@ impl Store {
             "INSERT INTO session_compaction (session_id, summary) VALUES (?1, ?2)
              ON CONFLICT(session_id) DO UPDATE SET
                summary = excluded.summary,
+               compactions = compactions + 1,
                created_at = strftime('%s','now')",
             (session_id, summary),
         )?;
@@ -584,7 +669,7 @@ impl Store {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
             "SELECT m.seq, m.role, m.content, m.model, m.created_at, m.tool_calls_json,
-                    u.input_tokens, u.output_tokens, u.cost_usd, m.visibility
+                    u.input_tokens, u.output_tokens, u.cost_usd, m.visibility, m.id
              FROM message m LEFT JOIN usage u ON u.message_id = m.id
              WHERE m.session_id = ?1 AND m.active = 1 ORDER BY m.seq",
         )?;
@@ -608,14 +693,22 @@ impl Store {
                     cost_usd: row.get(8)?,
                 },
                 visibility,
+                row.get::<_, String>(10)?,
             ))
         })?;
+        // A CLI-bridge turn runs its tools inside the bridged CLI, so the assistant message holds
+        // no tool calls of its own; the audit ledger does. Fill those in so a replay (and a bench
+        // export) shows what the agent did.
+        let mut bridged = self.bridged_tool_calls(&conn, session_id)?;
         // A finished turn stores its answer twice: the provider-continuity `llm_only` row (which
         // carries the usage) and the published `ui` copy. Replay is one entry per answer, so the
         // published copy is dropped when it repeats the row right before it.
         let mut out: Vec<ReplayEntry> = Vec::new();
         for item in rows {
-            let (entry, visibility) = item.map_err(StoreError::from)?;
+            let (mut entry, visibility, message_id) = item.map_err(StoreError::from)?;
+            if entry.role == Role::Assistant && entry.tool_calls.is_empty() {
+                entry.tool_calls = bridged.remove(&message_id).unwrap_or_default();
+            }
             let published_twin = visibility == "ui"
                 && entry.role == Role::Assistant
                 && out.last().is_some_and(|prev| {
@@ -627,11 +720,102 @@ impl Store {
         }
         Ok(out)
     }
+
+    /// The audit-ledger rows of a session's assistant messages, by message id, as tool calls.
+    fn bridged_tool_calls(
+        &self,
+        conn: &Connection,
+        session_id: &str,
+    ) -> Result<std::collections::HashMap<String, Vec<ToolCall>>> {
+        let mut stmt = conn.prepare(
+            "SELECT t.message_id, t.id, t.tool_name, t.args_json
+             FROM tool_call t JOIN message m ON m.id = t.message_id
+             WHERE m.session_id = ?1 ORDER BY t.rowid",
+        )?;
+        let mut by_message: std::collections::HashMap<String, Vec<ToolCall>> = Default::default();
+        for row in stmt.query_map([session_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })? {
+            let (message_id, id, name, args_json) = row.map_err(StoreError::from)?;
+            let args =
+                serde_json::from_str(&args_json).unwrap_or(serde_json::Value::String(args_json));
+            by_message
+                .entry(message_id)
+                .or_default()
+                .push(ToolCall { id, name, args });
+        }
+        Ok(by_message)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_role_with_diagnostic, parse_tool_calls_with_diagnostic, Role, Store};
+    use super::{
+        parse_role_with_diagnostic, parse_tool_calls_with_diagnostic, HistoryFilter, Role, Store,
+    };
+
+    fn three_turn_session(store: &Store) -> String {
+        let session = store.create_session("/tmp", "default").unwrap();
+        for (seq, role, text) in [
+            (0, Role::User, "fix the Parser bug"),
+            (1, Role::Assistant, "the parser skips a token"),
+            (2, Role::User, "now add tests"),
+            (3, Role::Assistant, "tests added"),
+        ] {
+            store.add_message(&session, seq, role, text, None).unwrap();
+        }
+        session
+    }
+
+    #[test]
+    fn a_filtered_page_keeps_only_matching_rows_newest_first() {
+        let store = Store::open_in_memory().unwrap();
+        let session = three_turn_session(&store);
+        let hits = store
+            .load_history_filtered(
+                &session,
+                None,
+                50,
+                false,
+                &HistoryFilter {
+                    role: None,
+                    needle: Some("PARSER"),
+                },
+            )
+            .unwrap();
+        assert_eq!(hits.iter().map(|r| r.seq).collect::<Vec<_>>(), [1, 0]);
+        let prompts = store
+            .load_history_filtered(
+                &session,
+                Some(3),
+                50,
+                false,
+                &HistoryFilter {
+                    role: Some("user"),
+                    needle: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(prompts.iter().map(|r| r.seq).collect::<Vec<_>>(), [2, 0]);
+    }
+
+    #[test]
+    fn missing_rows_are_the_holes_in_the_sequence() {
+        let store = Store::open_in_memory().unwrap();
+        let session = three_turn_session(&store);
+        assert_eq!(store.history_missing_rows(&session).unwrap(), 0);
+        store
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM message WHERE seq IN (1, 2)", [])
+            .unwrap();
+        assert_eq!(store.history_missing_rows(&session).unwrap(), 2);
+    }
 
     /// A finished turn stores its answer twice (provider-continuity `llm_only` row + the published
     /// `ui` copy); replay must show one entry per answer, with the usage row's model attached.
@@ -664,6 +848,64 @@ mod tests {
         let contents: Vec<&str> = entries.iter().map(|e| e.content.as_str()).collect();
         assert_eq!(contents, ["hello", "hi there", "something else"]);
         assert_eq!(entries[1].model.as_deref(), Some("m-1"));
+    }
+
+    /// A bridged turn's tools ran inside the CLI: the assistant message has none of its own and
+    /// the audit ledger holds them. Replay shows them; a message with its own calls keeps those.
+    #[test]
+    fn replay_fills_a_bridged_turns_tool_calls_from_the_audit_ledger() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session("/tmp", "default").unwrap();
+        store
+            .add_message(&session, 0, Role::User, "fix it", None)
+            .unwrap();
+        let bridged = store
+            .add_llm_only_message_full(&session, 1, Role::Assistant, "fixed", Some("m"), &[], None)
+            .unwrap();
+        store
+            .record_tool_call(
+                &bridged,
+                "mcp__forge__read_file",
+                "{\"path\":\"a.rs\"}",
+                "ok",
+                "bridge",
+                "ok",
+            )
+            .unwrap();
+        store
+            .record_tool_call(
+                &bridged,
+                "mcp__forge__shell",
+                "not json",
+                "boom",
+                "bridge",
+                "error",
+            )
+            .unwrap();
+        let own = forge_types::ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            args: serde_json::json!({"path": "b.rs"}),
+        };
+        let native = store
+            .add_message_full(&session, 2, Role::Assistant, "", Some("m"), &[own], None)
+            .unwrap();
+        store
+            .record_tool_call(&native, "read_file", "{}", "ok", "allowed", "ok")
+            .unwrap();
+        let entries = store.load_replay(&session).unwrap();
+        let names = |e: &super::ReplayEntry| -> Vec<String> {
+            e.tool_calls.iter().map(|c| c.name.clone()).collect()
+        };
+        assert_eq!(
+            names(&entries[1]),
+            ["mcp__forge__read_file", "mcp__forge__shell"]
+        );
+        assert_eq!(entries[1].tool_calls[0].args["path"], "a.rs");
+        assert_eq!(entries[1].tool_calls[1].args, "not json");
+        assert_eq!(names(&entries[2]), ["read_file"], "its own call list wins");
+        assert_eq!(entries[2].tool_calls[0].id, "c1");
+        assert!(entries[0].tool_calls.is_empty());
     }
 
     #[test]

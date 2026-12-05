@@ -140,8 +140,14 @@ unrelated `continue` sharing one seed.
   15-second classification budget; an unavailable, benched, timed-out, or unparseable classifier
   falls back to the deterministic heuristic. The LLM can upgrade the deterministic contextual tier
   but cannot downgrade it; this prevents a weak classifier from turning a known Complex task's
-  `continue` into Trivial. Its in-session cache key covers the bounded relevant context and active
-  task.
+  `continue` into Trivial. Because of that floor, a turn whose deterministic tier is already
+  Complex is routed without the classifier call: no verdict could change it. The call asks for
+  low reasoning effort (one word needs no deliberation; a reasoning classifier at its default
+  effort thought before answering, in front of the first token). Its in-session cache key covers
+  the bounded relevant context and active task. Only the deterministic tier is computed before
+  the call; the model is selected once, for the winning tier.
+- A strict single pin (`--model x`, no `pin_failover`) never ranks the catalog: its failover
+  chain is empty by design, and building it only to discard it cost ~300 ms per turn.
 - `hybrid` — legacy alias for `llm`; it no longer skips LLM classification on any normal turn.
 
 All classifiers feed the same `HeuristicRouter::decide` selection path.
@@ -204,13 +210,47 @@ write, because the keyring has no change signal) and `catalog.json`. Then:
 
 Publishing goes to the shared `LiveCatalog` that routers already follow; sessions swap their
 picker/pin-check snapshot in `Session::sync_catalog_feed` through the session lock, so it lands
-at a turn boundary and never touches a pinned model, tier pin or turn in flight. It prints
-`catalog refreshed: +50 modelgateway` only when the model set changed. The `ReloadConfig`
+at a turn boundary and never touches a pinned model, tier pin or turn in flight. Adoption is
+silent; the next turn prints one `models updated: +50 modelgateway` line, only for the net change
+since the user was last told (a model that flapped out and back says nothing), and never while the
+session is idle. Discovery keeps a model a healthy provider's listing omitted until it has been
+missing from 5 consecutive listings spanning 6 hours (`MISS_LISTINGS_BEFORE_REMOVAL`,
+`MISS_WINDOW_SECS`; records in `catalog-misses.json`); failed or empty listings never remove
+models, and a dead model is still benched by the health path on its first failed call. The `ReloadConfig`
 keybind (Ctrl-R) triggers the same refresh immediately. The context-window/price sweep stamp is
 keyed on the model set **and** the provider set (`provider_set_fingerprint`), so a new provider
 or key is swept at once instead of after the one-hour gate. Not hot-reloaded: other `config.toml`
 sections (session config is read at startup) and multi-key rotation pools for a provider added
 mid-session (single-key providers work).
+
+#### What discovery starts, and when
+
+Discovery is the only part of a start that runs other programs, and it is never what the first
+token needs, so it is kept off that path and kept small:
+
+| Start | Discovery |
+|---|---|
+| `forge run -p --model <provider>::<model>` (one fully-qualified model, no `pin_failover`) | none: no inline wait, no background refresh. A pinned one-shot dispatches the pin as written and exits before a refresh would finish |
+| the same pin in the TUI | none before the first frame; the refresh starts behind it when the cache is missing, over an hour old, or lacks a routable bridge |
+| a pin set, `pin_failover`, or a bare alias | as unpinned: the catalog ranks the members, the fallback chain or the alias |
+| unpinned, catalog cached | the cache routes at once; a refresh starts behind the turn when it is over an hour old |
+| unpinned, first run on a machine | one bounded (12 s) wait, then the real catalog routes the turn |
+
+What a pass asks each installed bridge, and what that costs (a busy 32-core machine):
+
+| Program | Why | Cost |
+|---|---|---|
+| `claude -p --input-format stream-json ... --strict-mcp-config` plus `claude --help`, together | the models the account can run (initialize reply) and the aliases `--help` names | 2.2 s, 300 MB; the probe runs in an empty directory, so claude indexes none of your project |
+| `codex debug models` | the catalog the ChatGPT backend lists | 0.25 s, 110 MB |
+| `agy models` | Antigravity's model list, fetched over the network | 1.8 s |
+
+`agy` has no flag that skips its MCP servers, hooks or status line, and a plain `agy models` starts
+every server in `~/.gemini/antigravity/mcp_config.json` (six `npx` servers: 1.07 GB for the list).
+Forge therefore runs it with a scratch `HOME` that holds a link to the one file it needs, its OAuth
+token (490 MB, no MCP server, no hook). If agy answers "please sign in" from that home, Forge asks
+again with your real environment, so the isolation can never be what drops a signed-in bridge. Every
+probe runs at nice 10, in its own process group (a probe that times out takes the helpers it started
+down with it) and under a timeout (5 s for the local CLIs, 30 s for agy).
 
 A tier a **config file** pins under `[mesh.models]` overrides auto-discovery for that tier: its
 models lead the candidate list, in the order written, and the routing rationale reads
@@ -740,7 +780,9 @@ resets_at, fraction_used }`. Hints are produced by:
   `forge mesh` path (`seed_store_quota`, `crates/forge-cli/src/cli/commands/models.rs:581`)
   record externally-observed percentages: codex from its rollout files, claude from a gated
   one-shot `claude --debug` rate-limit probe (skipped when the store row is younger than
-  5 minutes, `models.rs:534-537`; freshness via `subscription_age_secs`,
+  5 minutes, `models.rs:534-537`, and for a session pinned with `--model`/`/model`, which bypasses
+  selection so the reading cannot change anything; the probe runs without hooks, CLAUDE.md or tool
+  definitions, `bridge_stats::probe_command`; freshness via `subscription_age_secs`,
    `crates/forge-store/src/lib.rs:1888`). Seeded rows, like every other source above, classify
    through `forge_config::quota_status::status_from_fraction` (§5.3.1) and carry no reset time so
    a real in-turn hint replaces them.
@@ -1102,6 +1144,19 @@ pin and a pin set share ONE representation and ONE selection path.
   (benched/rate-limited/unhealthy) are skipped during ranking. If every member is unusable, the
   first member is dispatched anyway so the provider's real, actionable error surfaces.
 
+**Side calls stay on the pin.** The automatic side calls a turn makes — the shell-error diagnosis,
+recap, next-prompt suggestion, memory capture, the auto-mode command classifier, `prompt`/`agent`
+hooks and the goal evaluator — use the pinned model too (the member that served the turn, for a
+set), and a subscription pin (a CLI bridge, a ChatGPT plan) skips them rather than spend the
+plan or start another agent process (`strict_pin_side_call_model`,
+`crates/forge-core/src/btw_policy.rs`). Before, a pinned session
+sent them to the first usable trivial-tier model, so a run pinned to
+`inferhub::cb/deepseek-v4.1-flash` diagnosed a failed command on `groq::llama-3.1-8b-instant`,
+which broke the pin and left the pinned arm's token and cost totals incomplete. With
+`mesh.pin_failover = true` side calls go back to preferring that cheaper trivial model. A `/btw`
+question, which you ask yourself, keeps its own choice, and compaction keeps its own chain (the
+pin first, see context-compaction.md).
+
 What a mid-turn provider error may do is decided by exactly one chooser, `failover_policy`
 (`crates/forge-core/src/lib.rs:434`):
 
@@ -1112,6 +1167,17 @@ What a mid-turn provider error may do is decided by exactly one chooser, `failov
 | yes | transient outage AND `mesh.pin_outage_wait_secs > 0` | `BackoffSameModel` (outage budget) |
 | yes | permanent error, or outage with the budget disabled | `FailTurn` — surface the real error |
 
+**A pin nothing serves.** A pinned id the provider has never heard of is a permanent answer, not an
+outage: `NoModelAccess` is `FailTurn` on the first call, with no retry and no backoff, and the turn
+ends with one plain line (`model 'x' isn't available (<why>). Run /model to pick another.`,
+`pinned_failure_error` in `crates/forge-core/src/failure_verdict.rs`). Provider wording is in
+`.forge/forge.log`, not on screen. Every provider's own "no such model" phrasing is read as
+`NoModelAccess` (`is_model_access_failure`, `crates/forge-provider/src/genai_provider/error_policy.rs`).
+A *bare* id (no `provider::`) that matches none of genai's name patterns is sent to the local Ollama
+server; when nothing answers there the id is the problem, so that connection failure is classed the
+same way (`explain_unrecognized_model`) instead of waiting out the 5 s first outage step. The launch
+check and the one-line warning are in [tui-errors-and-exit.md](tui-errors-and-exit.md).
+
 The pinned rate-limit backoff schedule (`pinned_backoff_delay`,
 `crates/forge-core/src/lib.rs:394`; constants at `lib.rs:377-388`): a server `Retry-After` is
 honored verbatim; otherwise exponential `PINNED_RL_BASE_SECS` = 5 s growing ×`PINNED_RL_GROWTH`
@@ -1121,6 +1187,65 @@ honored verbatim; otherwise exponential `PINNED_RL_BASE_SECS` = 5 s growing ×`P
 budget — `mesh.pin_outage_wait_secs`, default 600 s (`crates/forge-config/src/lib.rs:1573`) —
 via separate counters, since an outage recovers in minutes and must not eat the rate-limit
 budget. `0` disables outage backoff (immediate `FailTurn`).
+
+**Riding out an outage of hours (`mesh.outage_wait_secs`).** The pinned budget above is sized for
+a blip. When the provider is still down after it (a pinned turn), or when every model of an
+unpinned chain failed as an outage, the turn keeps going: it re-sends its own request, so the same
+turn resumes at the same step with the tool results sent once, every 15 s doubling to a 5 min cap
+(±20%, a server `Retry-After` clamped to 15-300 s), until `mesh.outage_wait_secs` (default
+`28800` = 8 h, measured from when the outage began) has passed. `0` keeps the old behaviour: the
+turn ends when the hot backoff does. A run's `--max-minutes` / `/goal` deadline and a benchmark's
+turn deadline cut the wait short, so bounded runs never wait the full eight hours
+(`crates/forge-core/src/outage_wait.rs`).
+
+The wait applies to chat, the daemon and `/goal` runs. A headless `forge run` (text, `-p`, json or
+stream-json) fails fast instead: the turn ends with the provider's real error and
+`end_reason = "provider_down"`, so a script or CI job never sits for hours. `forge run
+--wait-for-outage` opts one run in, and `[mesh] headless_outage_wait = true` makes it the default.
+
+A connection refused, a DNS failure or a reset is an outage too. It used to end a pinned turn after
+one 5 s backoff as "its provider rejected it twice", because it answers instantly with the same
+text every time; only a provider that actually answered can reject a model now
+(`ProviderError::is_unreachable`). A gateway that answers `Retry-After: 1` no longer exhausts the
+40-attempt cap inside a minute: the cap now hands over to the long wait.
+
+What each surface shows while it waits:
+
+- **Chat history**: one stored note when the wait starts (`⏸ <model>: provider down since 10:18
+  (503 no_capacity), retrying every <=5 min until 18:18. Esc to stop.`) and one when it ends (`▶
+  <model> back after 4h09m, turn resumed`). A daemon restart in the middle of the wait still
+  re-drives the turn: these notes do not count as the end of a turn.
+- **TUI**: the status bar reads `InferHub down since 10:18 · next try 10:43 · until 18:18 · Esc
+  stops`. Esc cancels the wait like any turn.
+- **Desktop, web and mobile**: a banner on the session from the snapshot's additive `outage` field
+  (provider, model, `since_unix`, `next_try_unix`, `until_unix`, `attempts`, `reason`); `activity`
+  reads `provider down — waiting`.
+- **Print and stream-json**: one line per probe (`provider_outage` / `provider_recovered` system
+  events in stream-json).
+- **Push**: one push when an outage passes two minutes (`<provider> down since 10:18, retrying
+  until 18:18`) and one on recovery, at most one episode per turn, held while a client is attached
+  exactly like the other pushes.
+- **Giving up** ends the turn with the new stop reason `provider_down` and a normal failed-turn
+  note. `continue` resumes it; `/goal` pauses (resumable) instead of counting the turn as no
+  progress.
+
+Not covered: subagents keep their own failover loop without the long wait.
+
+**Gateway routing failures and silent waits.** A gateway that is up but cannot route the request
+(`503 No provider route is available`, `502 provider_routes_exhausted`, `upstream unavailable`,
+`no healthy upstream`, `provider unavailable`) is `ProviderError::Overloaded`, not
+`NoModelAccess`: the phrase list (`GATEWAY_ROUTE_MARKERS` in `error_policy.rs`) is checked before
+the model-access markers, because the same body can carry a `model_not_available` code. A body with an explicit `model_not_found` code stays permanent (new-api answers a mistyped model with `503 No available channel for model X`), unless the gateway says "try again" or it is the exact "No provider route is available" sentence. Only 401/402/403
+and the model owner's own "model not found / does not exist or you do not have access" end a pinned
+turn at once. An overloaded error never counts toward the "rejected twice" rule. Every outage wait
+of 3 s or more (a shorter one on the first retry and every fifth) is announced with
+`announce_outage_wait`, in the chat and as a `warning` line in `--output-format stream-json`:
+`m: provider busy (503 no provider route), retrying in 20s (attempt 3, 2m10s of 10m budget used)`,
+or `provider unreachable (no response from the model — no data for 120s)` for a stalled stream.
+Before this, only the halfway point of the outage budget was announced, so an unattended run could
+sit for five minutes with no output. A provider that connects but yields nothing is cut by the
+first-event watchdog (`mesh.first_event_timeout_secs`, 120 s) and then waits like any outage; the
+total silence is bounded by `mesh.pin_outage_wait_secs`.
 
 **What the backoff warning says, and token throttles** (`crates/forge-core/src/throttle_recovery.rs`).
 The warning carries the provider's own reason, `rate limited (Bedrock: Too many tokens, please
@@ -1381,6 +1506,8 @@ All in `crates/forge-config/src/lib.rs` (`MeshConfig`, line 1213):
 | `rate_limit_wait_secs` | 75 | Longest in-turn wait for the best model's rate-limit reset (`lib.rs:1317`) |
 | `pin_failover` | `false` | Escape hatch: allow cross-model failover off a pin (§9) (`lib.rs:1292`) |
 | `pin_outage_wait_secs` | 600 | Pinned transient-outage wait budget; 0 disables (§9) (`lib.rs:1301`) |
+| `outage_wait_secs` | 28800 | How long a turn keeps re-sending its request after the hot backoff while the provider is down (8 h); 0 disables (§9) |
+| `headless_outage_wait` | `false` | A headless `forge run` waits out an outage like chat does; off, it fails fast with `provider_down`. `--wait-for-outage` for one run |
 | `subagents.inherit_pin` | `true` | When a pin is active, subagents inherit it strictly (§9) (`crates/forge-config/src/lib.rs` `SubagentsConfig`) |
 | `subagents.inherit_pin` (per session) | — | `/subagents free\|pinned` overrides the default for one session; persisted (§9.1) |
 | `adaptive_effort` | `true` | Low reasoning effort for the step after a successful read-only tool round (adaptive-effort.md) |

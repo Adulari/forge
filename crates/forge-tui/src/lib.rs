@@ -4,7 +4,8 @@
 //! ratatui+crossterm interactive renderer is the next increment behind this same trait.
 
 pub use forge_types::{
-    Answer, ConfirmOutcome, Presenter, PresenterEvent, QChoice, Question, ReplayItem, NO_ANSWER,
+    Answer, ConfirmOutcome, ConfirmReply, Presenter, PresenterEvent, QChoice, Question, ReplayItem,
+    RuleSuggestion, NO_ANSWER,
 };
 pub use question_form::{parse_structured_answers, FormOutcome, QuestionForm};
 
@@ -27,6 +28,16 @@ pub mod app;
 mod app_btw;
 mod app_remote;
 pub use app_btw::BtwOverlay;
+pub mod agents_menu;
+pub mod anywhere_menu;
+pub mod ci_menu;
+pub mod import_menu;
+pub mod issues_menu;
+pub mod queue_menu;
+mod session_delete;
+pub mod ship_menu;
+pub mod workspace_menu;
+pub use session_delete::{DeleteKeyOutcome, SessionDeleteDialog};
 mod arg_parse;
 pub mod board;
 mod commands;
@@ -34,38 +45,62 @@ pub mod config_editor;
 mod copy_mark;
 mod driver;
 mod git_location;
+pub mod goal_status;
 mod headless;
 mod heartbeat_args;
 mod help;
-pub mod init_wizard;
+pub mod ide;
 mod json_result;
 mod keybind_configurator;
 pub mod keybinds;
+pub mod notes_overlay;
+pub mod onboarding;
+mod outage_text;
 mod overlays;
+pub use outage_text::{outage_line, recovered_line};
 mod peer_message;
 pub mod perf;
 mod picker;
+mod print_presenter;
 mod prompt_history;
+pub mod run_menu;
+mod stash_args;
 pub mod theme;
 pub use prompt_history::PromptHistory;
 mod refine_args;
 mod render;
+mod result_totals;
 pub mod select;
 mod stream_json;
+mod stream_json_message;
 pub mod throughput;
-pub use json_result::{error_result_line, JsonResultPresenter};
-pub use stream_json::StreamJsonPresenter;
+mod usage_source;
+pub use json_result::{error_result_line, error_result_line_with, JsonResultPresenter};
+pub use print_presenter::PrintPresenter;
+mod shell_mode;
+pub use shell_mode::bang_command;
+pub use stream_json::{StreamInit, StreamInitSlot, StreamJsonPresenter};
+pub use usage_source::{ModelUsage, UsageSlot, UsageSource};
+pub mod diff_overlay;
+pub mod history_overlay;
+pub mod jobs_overlay;
+pub mod project_offer;
+mod qr_overlay;
+pub mod session_strip;
+pub mod sidebar;
 mod surface;
 mod transcript;
 mod tui;
+pub mod update_card;
 mod voice;
 mod workflow_view;
 pub use app::{
     banner_lines, handle_key, input_cursor_up, insert_voice_transcript, lattice_view_lines,
     page_file, print_banner_direct, render_mesh_overlay, render_usage_overlay,
-    render_voice_overlay, ActivityKind, ActivityStatus, App, IdleInterrupt, InputOutcome, KeyKind,
-    MeshCandRow, MeshOverlay, MeshQuotaRow, OutputAction, OutputView, TranscriptRow,
-    TranscriptView, UsageOverlay, UsagePaceNote, VoiceOverlay, VoicePhase,
+    render_voice_overlay, ActivityKind, ActivityStatus, App, ChildKey, Deferred, DeferredInbox,
+    IdleInterrupt, InputOutcome, KeyKind, MeshCandRow, MeshOverlay, MeshQuotaRow, OutputAction,
+    OutputView, PanelKey, TranscriptRow, TranscriptView, UsageOverlay, UsagePaceNote, VoiceOverlay,
+    VoicePhase,
 };
 pub use app_remote::{
     picker_kind_wire, DiffFileSnapshot, DiffHunkSnapshot, DiffSnapshot, OverlayRowSnapshot,
@@ -73,16 +108,17 @@ pub use app_remote::{
 };
 pub use commands::{
     arg_values, at_token_at, filter_commands, parse_command, slash_token_at, AtPathPicker, AtToken,
-    Command, CommandAction, HeartbeatAction, Palette, PaletteEntry, Picker, PickerKind, PickerRow,
-    RefineAction, RemoteMode, SlashToken, StatuslineAction, WorkflowAction, COMMANDS,
+    Command, CommandAction, GoalControl, HeartbeatAction, Palette, PaletteEntry, Picker,
+    PickerKind, PickerRow, RefineAction, RemoteMode, SlashToken, StashOp, StatuslineAction,
+    WorkflowAction, COMMANDS,
 };
 pub use config_editor::{ConfigAction, ConfigEditor, RowKind, SettingRow};
 pub use driver::{
-    frame_wait, install_panic_restore, ChannelPresenter, InputEvent, MouseKind, Tui, UiMsg,
+    edit_in_external_editor, external_editor_command, frame_wait, install_panic_restore,
+    on_terminate, run_editor_on, ChannelPresenter, InputEvent, MouseKind, Tui, UiMsg,
 };
 pub use headless::HeadlessPresenter;
 pub use help::{run_help, HelpTab};
-pub use init_wizard::{BridgeItem, ProviderItem, WizardInput, WizardOutcome};
 pub use keybind_configurator::run_keybind_configurator;
 /// A styled scrollback line, re-exported so binaries can route out-of-band output to the right
 /// sink (native scrollback inline, or the transcript log full-screen) without depending on ratatui.
@@ -146,7 +182,8 @@ mod stream_json_tests {
 
         let raw = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
         let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
-        assert_eq!(lines.len(), 6, "one NDJSON object per emit; got:\n{raw}");
+        // The final answer never streamed here, so it is sent as its own assistant message.
+        assert_eq!(lines.len(), 7, "one NDJSON object per message; got:\n{raw}");
 
         // Every line is valid JSON.
         let parsed: Vec<serde_json::Value> = lines
@@ -176,10 +213,13 @@ mod stream_json_tests {
             parsed[3]["message"]["content"][0]["id"],
             parsed[4]["message"]["content"][0]["tool_use_id"]
         );
+        assert_eq!(parsed[5]["type"], "assistant");
+        assert_eq!(parsed[5]["message"]["content"][0]["text"], "done");
         // terminal result event.
-        assert_eq!(parsed[5]["type"], "result");
-        assert_eq!(parsed[5]["result"], "done");
-        assert_eq!(parsed[5]["stop_reason"], "final_answer");
+        assert_eq!(parsed[6]["type"], "result");
+        assert_eq!(parsed[6]["result"], "done");
+        assert_eq!(parsed[6]["stop_reason"], "final_answer");
+        assert!(parsed[6]["usage"].is_object() && parsed[6]["num_turns"].is_u64());
         assert_eq!(
             parsed[3]["message"]["content"][0]["id"],
             parsed[4]["message"]["content"][0]["tool_use_id"]

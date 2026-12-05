@@ -2,98 +2,13 @@
 
 use super::*;
 use crate::failure_verdict::{
-    any_credentials_available, classify_attempt_failure, failure_verdict,
+    any_credentials_available, classify_attempt_failure, failure_verdict, in_set_advance_reason,
+    pinned_failure_error, rejected_model_error,
 };
 use crate::model_stream::handle_stream_event;
 
-/// Advance `chain` to the next model this turn may dispatch, applying the live subscription
-/// pacing verdict: a model in `paced_held` is parked in `deferred_held` instead of dispatched,
-/// so failover exhausts every non-held candidate (free or on-pace subscription, in rank order)
-/// first. Returns `None` when only held models remain.
-async fn advance_to_next_usable(
-    session: &mut Session,
-    chain: &mut std::vec::IntoIter<String>,
-    paced_held: &[String],
-    skip_provider: Option<&str>,
-    freshly_benched: Option<&forge_types::ModelHealth>,
-    skip_reserved: bool,
-    deferred_held: &mut Vec<String>,
-) -> Result<Option<String>, CoreError> {
-    for next in chain.by_ref() {
-        if forge_config::is_model_disabled(&next, &session.config.mesh.disabled) {
-            continue;
-        }
-        if skip_provider.is_some_and(|p| forge_config::provider_of(&next) == p) {
-            continue;
-        }
-        // A CLI bridge already known to have no credentials — from its own credential file, or
-        // because it printed its own sign-in prompt earlier in this process — cannot serve this
-        // hop. Skipping it saves a subprocess launch that can only fail the same way.
-        //
-        // Set only by the CLI's own login machinery ("please sign in", an OAuth prompt), never by
-        // this loop's auth classification (`one_auth_error_benches_only_the_model_not_the_whole_provider`).
-        if forge_provider::bridge_credentials_known_absent(forge_config::provider_of(&next)) {
-            continue;
-        }
-        if session.skips_for_vision(&next) {
-            continue;
-        }
-        if skip_reserved && session.store.is_model_reserved(&next) {
-            continue;
-        }
-        // The original chain was built before this failure. Re-read health so an auth failure's
-        // new provider-wide bench immediately skips its sibling aliases in THIS turn.
-        if freshly_benched.is_some_and(|health| health.is_benched(&next)) {
-            continue;
-        }
-        if paced_held.iter().any(|held| held == &next) {
-            deferred_held.push(next);
-            continue;
-        }
-        match session.admit_failover_model(&next).await {
-            Ok(true) => return Ok(Some(next)),
-            Ok(false) => {
-                session.presenter.emit(PresenterEvent::Warning(format!(
-                    "skipped {next} (declined compaction) — trying the next model"
-                )));
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(None)
-}
-
-/// Take the best held model as a genuine LAST RESORT, once nothing non-held is left. Named as
-/// such in the routing rationale so the operator can see the pacing hold was overridden rather
-/// than ignored.
-async fn admit_paced_held(
-    session: &mut Session,
-    deferred_held: &mut Vec<String>,
-) -> Result<Option<String>, CoreError> {
-    while !deferred_held.is_empty() {
-        let next = deferred_held.remove(0);
-        match session.admit_failover_model(&next).await {
-            Ok(true) => return Ok(Some(next)),
-            Ok(false) => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(None)
-}
-
-/// One per-turn line naming what pacing kept the failover chain away from, so a hop that skipped
-/// an over-pace subscription is explainable after the fact.
-fn warn_paced_held_skips(session: &mut Session, deferred_held: &[String], warned: &mut bool) {
-    if *warned || deferred_held.is_empty() {
-        return;
-    }
-    *warned = true;
-    session.presenter.emit(PresenterEvent::Warning(format!(
-        "subscription pacing: skipped {} in failover — over pace on its window; \
-         trying non-held models first",
-        deferred_held.join(", ")
-    )));
-}
+mod failover_chain;
+use failover_chain::{admit_paced_held, advance_to_next_usable, warn_paced_held_skips};
 
 pub(super) const PACING_LAST_RESORT_RATIONALE: &str = "last resort: pacing hold overridden";
 
@@ -135,13 +50,16 @@ pub(super) async fn request_provider_response(
     pinned_rl_waited: &mut std::time::Duration,
     pinned_outage_attempts: &mut u32,
     pinned_outage_waited: &mut std::time::Duration,
-    pinned_outage_warned_halfway: &mut bool,
     pinned_outage_last_error: &mut Option<String>,
     step: usize,
 ) -> Result<(u64, forge_provider::ModelResponse), CoreError> {
+    crate::turn_trace::step_phase(step, "request");
     let tools_before = tools_ran.load(std::sync::atomic::Ordering::Relaxed);
     let mut attempted = std::collections::HashSet::new();
     let mut failures = Vec::new();
+    // Whether any failure of this round of the chain was something waiting cannot cure. Only a
+    // chain that failed wholly as an outage is waited out (outage_wait.rs).
+    let mut non_outage_failure = false;
     // Models the chain reached while subscription pacing holds them: parked here, tried only
     // once every non-held candidate is exhausted (see `admit_paced_held`).
     let mut deferred_held: Vec<String> = Vec::new();
@@ -150,6 +68,34 @@ pub(super) async fn request_provider_response(
     // Consecutive token throttles on this request, and the compactions spent on them. Local: both
     // describe one request's retries, not the turn.
     let mut throttles = throttle_recovery::TokenThrottles::default();
+    // The whole chain is down: wait for the head model on the slow schedule, then start the chain
+    // again from it. Dispatch does not consult the bench, so the head is always probed, and
+    // fallbacks rejoin as their short benches expire. The model's reservation is released first:
+    // another session queues on it for at most five minutes, and these sleeps run far longer.
+    macro_rules! wait_out_dead_chain {
+        ($e:expr, $d:expr, $reservation:ident) => {
+            drop($reservation);
+            if !non_outage_failure
+                && session
+                    .wait_out_outage(&$d.model, &$e, std::time::Duration::ZERO)
+                    .await
+            {
+                *active_model = $d.model.clone();
+                *chain = $d.fallbacks.clone().into_iter();
+                attempted.clear();
+                failures.clear();
+                deferred_held.clear();
+                *last_resort_used = false;
+                failover_hop = 0;
+                continue;
+            }
+            if !non_outage_failure {
+                if let Some(down) = session.provider_down_error(&$d.model, &$e) {
+                    return Err(down);
+                }
+            }
+        };
+    }
     let resp = loop {
         // Bound what we send to the active model's context window (fetched/heuristic), so a
         // long conversation can't overflow it — which otherwise fails the turn as
@@ -177,6 +123,10 @@ pub(super) async fn request_provider_response(
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs() as i64);
         let attempt_started = std::time::Instant::now();
+        // The recovery line belongs before the answer it unblocked, so the first stream event
+        // announces it instead of the end of the response.
+        let mut live_recovery = session.outage_since();
+        let recovery_announced = std::sync::atomic::AtomicBool::new(false);
         let result = if !explicit_pin && reservation.is_none() {
             Err(forge_provider::ProviderError::Unavailable(format!(
                 "model '{active_model}' is serving another session"
@@ -190,6 +140,7 @@ pub(super) async fn request_provider_response(
                 forge_config::provider_of(active_model)
             )))
         } else {
+            crate::error_report::note_request(active_model, session.temper().label());
             session.presenter.emit(PresenterEvent::ProviderRequest {
                 model: active_model.clone(),
                 step,
@@ -220,7 +171,21 @@ pub(super) async fn request_provider_response(
             let pending_observations = std::sync::Arc::clone(bridge_observations);
             let tools_unavailable = std::sync::Arc::clone(mcp_tools_unavailable);
             let suppress_assistant_text = verify_attempts > 0;
+            // A failed attempt's events belong to no response: each attempt starts a fresh trace.
+            *session.bridge_trace.lock().unwrap() = Default::default();
             let mut sink = |ev: StreamEvent| {
+                if let Some(since) = live_recovery.take() {
+                    let down = tokio::time::Instant::now().saturating_duration_since(since);
+                    presenter.emit(PresenterEvent::Warning(crate::outage_wait::recovery_text(
+                        active_model,
+                        down,
+                    )));
+                    presenter.emit(PresenterEvent::ProviderRecovered {
+                        model: active_model.clone(),
+                        down_secs: down.as_secs(),
+                    });
+                    recovery_announced.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 handle_stream_event(
                     ev,
                     presenter.as_mut(),
@@ -236,6 +201,7 @@ pub(super) async fn request_provider_response(
                     &verification,
                     &pending_observations,
                     &tools_unavailable,
+                    &session.bridge_trace,
                 );
             };
             let completion_opts = CompletionOptions {
@@ -245,45 +211,41 @@ pub(super) async fn request_provider_response(
                 presence_penalty: crate::repetition_presence_penalty(session.repetition_pressure),
                 checkpoint: Some(checkpoint_ctx.clone()),
                 prompt_cache_key: Some(cache_key),
-                max_output_tokens: None,
                 reuse_response_chain,
                 response_chain_prefix_tokens: completion_prefix_tokens(&sent, specs),
-                response_format: None,
                 require_tool_call: std::mem::take(&mut session.require_tool_call),
-                deny_data_collection: false,
+                echo_reasoning: session.config.harness.family_echoes_reasoning(active_model),
+                ..CompletionOptions::default()
             };
             let fut =
                 provider.complete_with(active_model, &sent, specs, &completion_opts, &mut sink);
-            let base_idle = stream_idle;
-            let stream_idle = crate::effective_stream_idle(&**provider, active_model, stream_idle);
+            let base_idle = crate::droid_loop::silence_window_in(&session.config, stream_idle);
+            let stream_idle = crate::effective_stream_idle(&**provider, active_model, base_idle);
             // CLI bridges own a longer idle budget (process spawn, MCP boot, `--resume` load), so
             // the first-event deadline must not undercut it.
+            let secs = session.config.mesh.first_event_timeout_secs;
+            let prompt = completion_opts.response_chain_prefix_tokens;
             let first_event = if stream_idle > base_idle {
                 stream_idle
             } else {
-                std::time::Duration::from_secs(session.config.mesh.first_event_timeout_secs)
+                crate::first_event_deadline(active_model, stream_idle, secs, prompt)
             };
-            crate::stream_with_first_event_timeout(
+            let guarded = crate::stream_with_first_event_timeout(
                 fut,
                 &activity,
                 Some(&active_tools),
                 stream_idle,
                 first_event,
+            );
+            crate::bridge_trace::until_killed(
+                guarded,
+                &session.bridge_trace,
+                forge_provider::is_cli_bridge(active_model),
             )
             .await
         };
         if let Err(error) = &result {
-            let error_kind = if error.is_auth() {
-                "auth"
-            } else if error.is_rate_limited() {
-                "rate_limited"
-            } else if error.is_context_overflow() {
-                "context_overflow"
-            } else if error.is_permanent() {
-                "permanent"
-            } else {
-                "transient"
-            };
+            let error_kind = crate::model_failure_record::error_kind(error);
             let _ = session.store.record_mesh_outcome(&MeshOutcome {
                 session_id: session.id.clone(),
                 model: active_model.clone(),
@@ -322,6 +284,10 @@ pub(super) async fn request_provider_response(
                 // runtime re-probes, so before this a wrong exclusion outlived every observation
                 // that contradicted it.
                 let _ = session.store.clear_health_after_success(active_model);
+                session.outage_recovered(
+                    active_model,
+                    recovery_announced.load(std::sync::atomic::Ordering::SeqCst),
+                );
                 if !r.content.is_empty() && r.wants_tools() {
                     session.presenter.emit(PresenterEvent::AssistantDone);
                 }
@@ -397,6 +363,7 @@ pub(super) async fn request_provider_response(
                 let permanent = e.is_permanent();
                 attempted.insert(active_model.clone());
                 failures.push(classify_attempt_failure(&e));
+                non_outage_failure |= !crate::outage_wait::is_outage(&e);
                 if permanent {
                     session.record_model_failure(active_model, &e, default_cooldown);
                 }
@@ -404,8 +371,7 @@ pub(super) async fn request_provider_response(
                 // a dropped stream) gets a short same-model retry. An `Unavailable`
                 // response is already a shared health signal: bench it and immediately
                 // advance the fallback chain instead of delaying every concurrent turn.
-                if *transient_retries < MAX_TRANSIENT_RETRIES
-                    && should_retry_same_model_transient(active_model, &e)
+                if session.same_model_retry_due(active_model, &e, *transient_retries)
                     && !e.is_permanent()
                     && !e.is_rate_limited()
                     && !e.is_context_overflow()
@@ -434,6 +400,7 @@ pub(super) async fn request_provider_response(
                 // so backing off would burn the whole outage budget on a lost cause.
                 let transient_outage =
                     !e.is_permanent() && !e.is_rate_limited() && !e.is_context_overflow();
+                let attended = session.presenter.is_attended();
                 match failover_policy(
                     pinned_turn,
                     session.config.mesh.pin_failover,
@@ -465,14 +432,7 @@ pub(super) async fn request_provider_response(
                         };
                         let attempt = *pinned_rl_attempts + 1;
                         let compacting = throttles.observe(&e);
-                        // Cheap jitter without a rand dependency: sub-second wall-clock
-                        // nanos.
-                        let jitter = f64::from(
-                            std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.subsec_nanos())
-                                .unwrap_or(0),
-                        ) / 1e9;
+                        let jitter = wall_clock_jitter();
                         let delay = pinned_backoff_delay(attempt, retry_after, jitter);
                         let budget = std::time::Duration::from_secs(PINNED_RL_TOTAL_WAIT_SECS);
                         if attempt <= PINNED_RL_MAX_ATTEMPTS && *pinned_rl_waited + delay <= budget
@@ -536,56 +496,51 @@ pub(super) async fn request_provider_response(
                         // `500 Internal server error` in 0.4s for a model served on a different
                         // endpoint, and a pinned turn sat in "recovering provider" for 6m47s).
                         // Surface the real text and fail the turn instead of burning the budget.
+                        let overloaded = e.is_overloaded();
                         let message = e.to_string();
-                        let fast = attempt_started.elapsed() <= DETERMINISTIC_REJECTION_WINDOW;
-                        let repeated =
-                            pinned_outage_last_error.as_deref() == Some(message.as_str());
-                        *pinned_outage_last_error = fast.then(|| message.clone());
-                        let reject_advance = fast && repeated && !chain.as_slice().is_empty();
-                        if fast && repeated && !reject_advance {
-                            session.presenter.emit(PresenterEvent::Warning(format!(
-                                "{active_model}: the provider rejected this model twice in a \
-                                 row ({message}) — not waiting for an outage that isn't one \
-                                 (pinned model; `/model` to unpin, or set \
-                                 `mesh.pin_failover = true` to allow mesh fallback)"
-                            )));
-                            return Err(e.into());
+                        // A refused connection or a failed lookup is instant and identical every
+                        // time too, but nothing answered: that is the network, never a refusal.
+                        let fast = attempt_started.elapsed() <= DETERMINISTIC_REJECTION_WINDOW
+                            && !e.is_unreachable();
+                        let repeated = !overloaded
+                            && pinned_outage_last_error.as_deref() == Some(message.as_str());
+                        *pinned_outage_last_error = (fast && !overloaded).then(|| message.clone());
+                        // One fast refusal of a pin no catalog lists is already the answer.
+                        let unverified = session.unverified_models.contains(active_model);
+                        let rejected = !overloaded && fast && (repeated || unverified);
+                        let reject_advance = rejected && !chain.as_slice().is_empty();
+                        if rejected && !reject_advance {
+                            return Err(rejected_model_error(active_model, &e, repeated, attended));
                         }
                         let attempt = *pinned_outage_attempts + 1;
-                        // Cheap jitter without a rand dependency: sub-second wall-clock
-                        // nanos.
-                        let jitter = f64::from(
-                            std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.subsec_nanos())
-                                .unwrap_or(0),
-                        ) / 1e9;
-                        // No server Retry-After for an outage — always the blind schedule.
-                        let delay = pinned_backoff_delay(attempt, None, jitter);
+                        let jitter = wall_clock_jitter();
+                        let delay = if overloaded {
+                            throttle_recovery::overload_delay(attempt, e.retry_after(), jitter)
+                        } else {
+                            pinned_backoff_delay(attempt, None, jitter)
+                        };
+                        // A busy gateway can take seconds to say so: that time is spent budget.
+                        let spent = attempt_started.elapsed() * u32::from(overloaded);
                         let budget = std::time::Duration::from_secs(
                             session.config.mesh.pin_outage_wait_secs,
                         );
-                        if !reject_advance && *pinned_outage_waited + delay <= budget {
+                        if !reject_advance
+                            && (!overloaded || attempt <= throttle_recovery::OVERLOAD_MAX_ATTEMPTS)
+                            && *pinned_outage_waited + delay + spent <= budget
+                        {
                             *pinned_outage_attempts = attempt;
-                            *pinned_outage_waited += delay;
-                            // One-shot warning the first time cumulative wait crosses 50%
-                            // of the budget: frequent enough that the user knows this is
-                            // still going, rare enough not to spam the scrollback across
-                            // many 60s-capped retries. Every retry still surfaces via the
-                            // status-bar ModelSearch event below, no scrollback spam.
-                            if !*pinned_outage_warned_halfway
-                                && pinned_outage_waited.as_secs_f64() >= budget.as_secs_f64() * 0.5
-                            {
-                                *pinned_outage_warned_halfway = true;
-                                let remaining = budget.saturating_sub(*pinned_outage_waited);
-                                session.presenter.emit(PresenterEvent::Warning(format!(
-                                    "{active_model}: provider unreachable — retrying \
-                                 pinned model for up to {}s more (a pin never \
-                                 switches models; `/model` to unpin, or set \
-                                 `mesh.pin_failover = true` to allow mesh fallback)",
-                                    remaining.as_secs().max(1)
-                                )));
-                            }
+                            *pinned_outage_waited += delay + spent;
+                            throttle_recovery::announce_outage_wait(
+                                session,
+                                active_model,
+                                &e,
+                                throttle_recovery::OutageWait {
+                                    delay,
+                                    attempt,
+                                    waited: *pinned_outage_waited,
+                                    budget,
+                                },
+                            );
                             session.presenter.emit(PresenterEvent::ModelSearch {
                                 model: active_model.clone(),
                                 retrying: true,
@@ -598,16 +553,29 @@ pub(super) async fn request_provider_response(
                         if !chain.as_slice().is_empty() {
                             session.presenter.emit(PresenterEvent::Warning(format!(
                                 "{active_model}: {} — moving to the next model in the pinned set",
-                                crate::failure_verdict::in_set_advance_reason(reject_advance)
+                                in_set_advance_reason(reject_advance, repeated)
                             )));
                             *pinned_outage_attempts = 0;
                             *pinned_outage_waited = std::time::Duration::ZERO;
                             *pinned_outage_last_error = None;
                         } else {
+                            // The hot budget is spent and nothing else can serve a pin: keep
+                            // re-sending the real request on the slow schedule until the
+                            // outage allowance ends (outage_wait.rs).
+                            if session
+                                .wait_out_outage(active_model, &e, *pinned_outage_waited)
+                                .await
+                            {
+                                continue;
+                            }
+                            if let Some(down) = session.provider_down_error(active_model, &e) {
+                                return Err(down);
+                            }
                             session.presenter.emit(PresenterEvent::Warning(format!(
-                                "{active_model}: still unreachable after \
+                                "{active_model}: still {} after \
                              {pinned_outage_attempts} backoff retries — failing the turn \
-                             (pinned model; cross-model failover disabled). `/model a,b` pins a SET and fails over WITHIN it, `/model` alone unpins, or `mesh.pin_failover = true` allows full mesh fallback"
+                             (pinned model; cross-model failover disabled). `/model a,b` pins a SET and fails over WITHIN it, `/model` alone unpins, or `mesh.pin_failover = true` allows full mesh fallback",
+                                if e.is_overloaded() { "busy" } else { "unreachable" }
                             )));
                             return Err(e.into());
                         }
@@ -617,7 +585,7 @@ pub(super) async fn request_provider_response(
                         // outage with `mesh.pin_outage_wait_secs = 0` (outage backoff
                         // disabled), can't serve this turn, and switching models is
                         // forbidden: surface the real error.
-                        return Err(e.into());
+                        return Err(pinned_failure_error(active_model, e, attended));
                     }
                 }
                 // Rate-limit on the current (best-ranked) model with a SHORT reset: WAIT for
@@ -731,6 +699,7 @@ pub(super) async fn request_provider_response(
                                 continue;
                             }
                             None => {
+                                wait_out_dead_chain!(e, d, reservation);
                                 let reason = e.reason();
                                 session.presenter.emit(PresenterEvent::Warning(format!(
                                     "{active_model} {reason} — model chain exhausted: {e}"
@@ -768,6 +737,7 @@ pub(super) async fn request_provider_response(
                         // doesn't exist. Mirror `advance_fallback`'s terminal warning and
                         // carry the error into the returned CoreError.
                         None => {
+                            wait_out_dead_chain!(e, d, reservation);
                             let reason = e.reason();
                             session.presenter.emit(PresenterEvent::Warning(format!(
                                 "{active_model} {reason} — model chain exhausted: {e}"
@@ -782,6 +752,34 @@ pub(super) async fn request_provider_response(
                     },
                 }
             }
+            // A pass with no failover (a guard or hook re-drive, architect mode's editor pass,
+            // `mesh.failover = false`) used to fail the whole turn on the first transient error,
+            // after the answer had already been given. There is no other model to hop to, so the
+            // same model is retried: 2 retries, 500 ms then 1 s (or the server's own pause).
+            Err(e)
+                if !failover_enabled
+                    && *transient_retries < MAX_TRANSIENT_RETRIES
+                    && matches!(
+                        e,
+                        forge_provider::ProviderError::Unavailable(_)
+                            | forge_provider::ProviderError::Overloaded { .. }
+                    )
+                    && !e.is_context_overflow() =>
+            {
+                *transient_retries += 1;
+                let backoff = e
+                    .retry_after()
+                    .map(|d| d.min(std::time::Duration::from_secs(30)))
+                    .unwrap_or_else(|| {
+                        std::time::Duration::from_millis(500u64 << (*transient_retries - 1))
+                    });
+                session.presenter.emit(PresenterEvent::ModelSearch {
+                    model: active_model.clone(),
+                    retrying: true,
+                });
+                tokio::time::sleep(backoff).await;
+                continue;
+            }
             Err(e) => {
                 // Paths that never enter the failover arm above — `mesh.failover = false`, or a
                 // re-run with no routing decision — still have to leave a health trace for a
@@ -795,6 +793,7 @@ pub(super) async fn request_provider_response(
             }
         }
     };
+    crate::turn_trace::step_phase(step, "response complete");
     Ok((tools_before, resp))
 }
 

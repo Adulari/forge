@@ -13,33 +13,90 @@ use forge_types::{
 use serde::{Deserialize, Serialize};
 
 mod adaptive_effort;
+pub mod advisor;
+pub mod ci_parity;
+pub mod expert;
+pub mod pr_watch;
+mod statusline_toggle;
+pub use statusline_toggle::WidgetToggle;
+mod agent_builtins;
 pub mod agents;
 pub mod browser;
+pub mod cc_rules;
+pub mod chat;
 pub mod codemode;
 mod commit_policy;
+mod compact_checkpoint;
+pub use compact_checkpoint::CompactConfig;
 mod compact_model;
 mod config_diagnostics;
+mod harness;
+pub mod scouts;
+pub mod setting_sources;
+pub mod skill_usage;
+mod system_prompt_overrides;
+use system_prompt_overrides::resolve_system_prompt_overrides;
+mod edit_mode;
 pub mod goal;
+mod hard_stop;
 mod harness_profile;
+mod hooks;
+mod install_notices;
+mod key_adoption;
+mod keybind_migration;
+mod keybindings_file;
+mod keybinds;
+pub mod model_family;
+mod tui_config;
+pub use tui_config::TuiConfig;
+mod progress_guard;
+pub use key_adoption::{adopt_parent_provider_keys, injected_provider_key_vars};
+pub mod account_sync;
+pub mod commit_language;
+pub mod host;
 mod lsp_diagnostics;
 pub mod mcp;
+pub use mcp::mcp_toml_problem;
+pub mod mcp_sync;
 pub mod notifications;
 pub mod oauth;
 mod paths;
+pub mod power;
 pub mod pr;
+pub mod pressure;
 pub mod preview;
 pub mod privacy;
+pub mod project_actions;
+mod project_dirs;
 pub mod project_trust;
 pub mod provider_oauth;
 pub mod quota_status;
+pub mod reporting;
 pub mod secret_health;
 pub mod secret_store;
+pub mod sessions;
+pub mod terminal;
 mod vision_fallback;
+mod workspace_state;
+pub mod worktree;
 pub use adaptive_effort::CACHE_SAFE_EFFORT_PROVIDERS;
 pub use agents::{agent_catalog, load_agents, load_agents_layered, map_tool_name, AgentDef};
 pub use commit_policy::CommitPolicy;
 pub use compact_model::CompactModel;
+pub use edit_mode::EditMode;
+pub use hard_stop::HardStop;
+pub use harness::{AutoRefineMode, HarnessConfig};
 pub use harness_profile::{resolve_harness_profile, HarnessProfile};
+pub use hooks::{cc_hooks_from_settings, is_regex_matcher, HookConfig, HookEvent, HookKind};
+pub use install_notices::{install_notice_seen, mark_install_notice_seen, CLI_BRIDGE_TERMS};
+pub use keybindings_file::{
+    keybindings_path, overlay_tui, read_keybindings_file, write_app_overrides,
+    write_keybindings_file, KeybindingsFile,
+};
+pub use keybinds::{
+    default_leader, remove_keybind, write_keybind, write_keybind_preset, KeyCombo, KeySequence,
+    KeybindPreset, KeybindsConfig, UNBOUND_KEY,
+};
 pub use lsp_diagnostics::LspDiagnosticsMode;
 pub use mcp::{
     discover_import_sources, embeds_credentials, import_mcp_json, load_mcp_toml,
@@ -53,11 +110,18 @@ pub use oauth::{
     OAuthAccountStore, OAuthConfig, OAuthTokens, Pkce, ProtectedResourceMetadata,
 };
 pub use paths::{
-    claude_dir, codex_dir, config_dir, cursor_dir, data_dir, home_dir,
-    mark_project_auto_setup_attempted, project_auto_setup_attempted, project_initialization,
-    ProjectInitialization,
+    claude_dir, codex_dir, config_dir, cursor_dir, daemon_state_file, data_dir, home_dir,
+    is_global_worktree_path, mark_project_auto_setup_attempted, project_auto_setup_attempted,
+    project_initialization, ProjectInitCache, ProjectInitialization,
 };
+pub use progress_guard::ProgressGuardMode;
+pub use project_dirs::{project_resource_dirs, repo_top};
+pub use scouts::ScoutsMode;
 pub use vision_fallback::VisionFallback;
+pub use workspace_state::{
+    adopt_legacy_state, legacy_state_subdir, prepare_workspace_state, state_subdir,
+    workspace_state_dir, workspace_state_root, STATE_DIR_ENV,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -116,6 +180,9 @@ pub struct Config {
     /// Git integration settings (co-authoring, hook installation).
     #[serde(default)]
     pub git: GitConfig,
+    /// Checkpoint compaction at a landed slice (`[compact]`).
+    #[serde(default)]
+    pub compact: CompactConfig,
     /// LSP-backed live diagnostics fed back into the turn after edits (lsp.md). Off = inert.
     #[serde(default)]
     pub lsp: LspConfig,
@@ -125,6 +192,9 @@ pub struct Config {
     /// Assay-gated auto-review of write turns before they finish (assay-gate.md). Off = inert.
     #[serde(default)]
     pub assay: AssayConfig,
+    /// PR Watch: the independent review gate in front of every merge (pr-review-gate.md).
+    #[serde(default)]
+    pub pr_watch: pr_watch::PrWatchConfig,
     /// Per-turn recap: a one-line AI-generated summary after each completed turn. On by default;
     /// disable in /config if you find it noisy.
     #[serde(default)]
@@ -143,13 +213,20 @@ pub struct Config {
     /// Local-LLM runtime (Ollama): which model to auto-start and whether to start it with Forge.
     #[serde(default)]
     pub local: LocalConfig,
-    /// Startup update check (GitHub releases). On by default; throttled to once a day.
+    /// Startup update check (GitHub releases). On by default; checked at most every 6 hours.
     #[serde(default)]
     pub update: UpdateConfig,
+    /// Worktree location, setup/cleanup commands and ignored-file copying (user config only).
+    #[serde(default)]
+    pub worktree: worktree::WorktreeConfig,
     /// Anonymous product-count telemetry. Enabled by default; no stable identifier or user
     /// content is ever sent. Disable here, with `FORGE_TELEMETRY=0`, or with `DO_NOT_TRACK=1`.
     #[serde(default)]
     pub telemetry: TelemetryConfig,
+    /// Automatic issue reports for Forge's own bugs: scrubbed, content-free, on by default.
+    /// `FORGE_NO_REPORTS=1` forces it off. See `docs/features/issue-reporting.md`.
+    #[serde(default)]
+    pub reporting: reporting::ReportingConfig,
     /// When true, Forge starts a sub-Forge session as an MCP server so the agent can use
     /// forge_chat / forge_assay as native tools (self-driving mode). Toggle with
     /// `forge self enable` / `forge self disable`. Off by default.
@@ -164,15 +241,36 @@ pub struct Config {
     /// Attach the browser tool to an existing logged-in browser (`[browser] attach`).
     #[serde(default)]
     pub browser: browser::BrowserConfig,
+    /// What Enter does with a prompt typed mid-turn (`[chat] follow_up = "steer" | "queue"`).
+    #[serde(default)]
+    pub chat: chat::ChatConfig,
     /// Public preview URLs for agent-started dev servers (`shell_job` expose).
     #[serde(default)]
     pub preview: preview::PreviewConfig,
+    /// Whether the host keeps itself awake while Forge works (`[power] keep_awake`).
+    #[serde(default)]
+    pub power: power::PowerConfig,
+    /// Ceilings on what one daemon runs at once (`[host] max_active_sessions` and friends).
+    #[serde(default)]
+    pub host: host::HostConfig,
+    /// Disk and memory pressure thresholds for the daemon's host (`[pressure]`).
+    #[serde(default)]
+    pub pressure: pressure::PressureConfig,
+    /// Which shell terminal tabs and the agent's shell tool use (`[terminal]`).
+    #[serde(default)]
+    pub terminal: terminal::TerminalConfig,
+    /// One-click dev scripts (`[[actions]]`), from the project's `.forge/config.toml`.
+    #[serde(default)]
+    pub actions: Vec<project_actions::ProjectActionConfig>,
     /// The `run_code` tool on the direct path (`[codemode]`).
     #[serde(default)]
     pub codemode: codemode::CodemodeConfig,
     /// How `open_pr` publishes pull requests (`[pr] publish_evidence_images`).
     #[serde(default)]
     pub pr: pr::PrConfig,
+    /// Idle unload and auto-archive of sessions (`[sessions]`).
+    #[serde(default)]
+    pub sessions: sessions::SessionsConfig,
     /// User-configurable keybind map (action → key combo). Defaults to the built-in map.
     #[serde(default)]
     pub keybinds: KeybindsConfig,
@@ -274,6 +372,11 @@ pub struct RemoteConfig {
     /// (`ngrok http --domain=<hostname> <port>`, needs a domain reserved on the ngrok account).
     #[serde(default)]
     pub tunnel_hostname: Option<String>,
+    /// An externally managed HTTPS origin that reaches this daemon (a reverse proxy, a Tailscale
+    /// Funnel, a fixed domain). When set, pairing links and QR codes point here instead of the
+    /// LAN address, and the daemon expects the proxy to terminate a trusted certificate.
+    #[serde(default)]
+    pub public_url: Option<String>,
     /// Directories the remote project browser may enumerate. Paths are canonicalized at daemon
     /// startup; missing/unreadable entries are ignored. The daemon working directory is always
     /// included even when this list is empty. Use this to expose a parent such as `~/Projects`
@@ -311,6 +414,22 @@ pub struct RemoteConfig {
     /// sessions read-only, as before.
     #[serde(default = "default_true")]
     pub interactive_local_sessions: bool,
+    /// Seconds a permission prompt or question may sit unanswered before its push is sent even
+    /// though a client is still attached (a desktop window left open all day would otherwise
+    /// swallow it for good). One more nudge follows at five times this delay if it is still
+    /// pending. `0` turns the escalation off: pushes then wait for the last client to detach.
+    #[serde(default = "default_push_escalate_secs")]
+    pub push_escalate_secs: u64,
+    /// Extra `Host` header values the daemon accepts on its token routes (exact names, or
+    /// `*.example.com`). IP literals, `localhost`, single-label names, `*.local`, `*.ts.net`, the
+    /// well-known tunnel domains and `tunnel_hostname` are always accepted; any other name is
+    /// refused so a DNS-rebinding page cannot reach the daemon through a hostname it controls.
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+    /// Reverse-proxy addresses whose `X-Forwarded-For` the daemon believes when it records a
+    /// client address in the remote audit log. Loopback is always trusted (tunnel agents).
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
 }
 
 // Hand-written, NOT derived. `Config` carries `#[serde(default)] pub remote: RemoteConfig`, so a
@@ -328,12 +447,20 @@ impl Default for RemoteConfig {
             port: None,
             tunnel_name: None,
             tunnel_hostname: None,
+            public_url: None,
             project_roots: Vec::new(),
             publish_local_runs: default_true(),
             publish_local_sessions: default_true(),
             interactive_local_sessions: default_true(),
+            push_escalate_secs: default_push_escalate_secs(),
+            allowed_hosts: Vec::new(),
+            trusted_proxies: Vec::new(),
         }
     }
+}
+
+fn default_push_escalate_secs() -> u64 {
+    180
 }
 
 /// `[anywhere]` config block for the optional managed companion.
@@ -345,13 +472,64 @@ pub struct AnywhereConfig {
     /// Stable user-facing name for this host. The service still assigns an opaque host ID.
     #[serde(default)]
     pub host_name: Option<String>,
-    /// Upload eligible encrypted journal records. Provider credentials and local-only records are
-    /// excluded regardless of this setting.
+    /// Upload eligible encrypted journal records (sessions, memory). Credentials are never part of
+    /// this stream; they travel only through `account_sync.keys`, which is off until this device
+    /// opts in.
     #[serde(default = "default_true")]
     pub sync: bool,
     /// Alternate service origin for local development. Release builds ignore this field.
     #[serde(default)]
     pub service_url: Option<String>,
+    /// Which parts of this machine's setup follow the account to the user's other devices. Every
+    /// category is per device and off by default.
+    #[serde(default)]
+    pub account_sync: AccountSyncConfig,
+    /// Let a paired device ship over the relay: commit a session's files, push, open the PR and
+    /// hand it to the merge queue (`POST /api/sessions/{id}/ship`, `POST /api/pr/watch`). Off by
+    /// default: commit and push from away from this machine is the owner's decision, and the
+    /// relay carries it with the owner's whole token, so it is switched here and never over the
+    /// relay itself.
+    #[serde(default)]
+    pub allow_ship_over_relay: bool,
+}
+
+/// `[anywhere.account_sync]`: per-device opt-ins for syncing setup across the account's machines.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccountSyncConfig {
+    /// Provider API keys and static MCP secrets. Rotating OAuth logins never sync, only a marker.
+    #[serde(default)]
+    pub keys: bool,
+    /// User skills, commands, agents and installed skill packs.
+    #[serde(default)]
+    pub skills: bool,
+    /// Portable preferences (theme, statusline, notifications, permission rules) and keybindings.
+    #[serde(default)]
+    pub settings: bool,
+    /// MCP server definitions from `mcp.toml`.
+    #[serde(default)]
+    pub mcp: bool,
+    /// The user-level `AGENTS.md`.
+    #[serde(default)]
+    pub instructions: bool,
+}
+
+impl AccountSyncConfig {
+    pub const CATEGORIES: [&'static str; 5] = ["keys", "skills", "settings", "mcp", "instructions"];
+
+    pub fn enabled(&self, category: &str) -> bool {
+        match category {
+            "keys" => self.keys,
+            "skills" => self.skills,
+            "settings" => self.settings,
+            "mcp" => self.mcp,
+            "instructions" => self.instructions,
+            _ => false,
+        }
+    }
+
+    pub fn any_enabled(&self) -> bool {
+        Self::CATEGORIES.iter().any(|c| self.enabled(c))
+    }
 }
 
 impl Default for AnywhereConfig {
@@ -361,6 +539,8 @@ impl Default for AnywhereConfig {
             host_name: None,
             sync: true,
             service_url: None,
+            account_sync: AccountSyncConfig::default(),
+            allow_ship_over_relay: false,
         }
     }
 }
@@ -380,7 +560,14 @@ impl AnywhereConfig {
 /// silently dropped by Figment/serde — the field just keeps its default, with no error and no
 /// warning — so `[anywhere] nabled = true` left the connector disabled with `forge anywhere
 /// doctor` reporting only "connector: not configured", no pointer at the real cause (#5).
-const ANYWHERE_KNOWN_KEYS: &[&str] = &["enabled", "host_name", "sync", "service_url"];
+const ANYWHERE_KNOWN_KEYS: &[&str] = &[
+    "enabled",
+    "host_name",
+    "sync",
+    "service_url",
+    "account_sync",
+    "allow_ship_over_relay",
+];
 
 /// Unrecognized keys in `raw_toml`'s `[anywhere]` table, each paired with the closest known key
 /// when the two are close enough (edit distance <= 2) to be a plausible typo.
@@ -655,140 +842,6 @@ pub enum PricingStat {
     Official,
 }
 
-/// When a hook fires.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HookEvent {
-    /// Before the tool runs; a non-zero exit blocks the call (stderr/stdout = the reason).
-    PreToolUse,
-    /// After the tool returns; output is surfaced as a note, exit code is advisory.
-    PostToolUse,
-    /// After the user submits a message, before the agent turn starts.
-    /// Hook receives `{"prompt": "<user message>"}` on stdin.
-    /// Exit 0 + non-empty stdout → stdout replaces the prompt.
-    /// Exit non-zero → turn is blocked; stderr/stdout shown as the reason.
-    UserPromptSubmit,
-    /// When a session starts (first turn or resume). Observe-only — exit code advisory.
-    /// Receives `{"session_id": "<id>", "event": "session_start"}` on stdin.
-    SessionStart,
-    /// When the session loop exits cleanly. Observe-only.
-    /// Receives `{"session_id": "<id>", "event": "session_end"}` on stdin.
-    SessionEnd,
-    /// The agent emitted a user-facing notification (e.g. a tool needs permission). Observe-only.
-    /// Claude-Code parity event (`Notification`).
-    Notification,
-    /// Just before context compaction runs (Claude-Code `PreCompact`). Observe-only.
-    PreCompact,
-    /// Just after context compaction completes. Observe-only. (Forge extension beyond CC, which
-    /// only fires `PreCompact`.)
-    PostCompact,
-    /// A turn is about to end (Claude-Code `Stop`). A hook that exits 2 or prints
-    /// `{"decision":"block","reason":…}` keeps the agent going with `reason` as its next
-    /// instruction, bounded by `stop_hook_max_blocks`.
-    Stop,
-    /// A subagent finished (Claude-Code `SubagentStop`). A block appends its reason to the
-    /// `spawn_agents` result the parent model reads.
-    SubagentStop,
-    /// A tool call is about to ask the user for permission (Claude-Code `PermissionRequest`). The
-    /// hook can answer for the user: allow (optionally with rewritten input) or deny (with a
-    /// message for the model, optionally interrupting the turn). No answer shows the prompt.
-    PermissionRequest,
-}
-
-impl HookEvent {
-    /// The Claude-Code event name for this hook (`PreToolUse`, `Notification`, …). Used to build
-    /// the CC stdin payload's `hook_event_name` and to translate CC settings.json config.
-    pub fn cc_name(self) -> &'static str {
-        match self {
-            HookEvent::PreToolUse => "PreToolUse",
-            HookEvent::PostToolUse => "PostToolUse",
-            HookEvent::UserPromptSubmit => "UserPromptSubmit",
-            HookEvent::SessionStart => "SessionStart",
-            HookEvent::SessionEnd => "SessionEnd",
-            HookEvent::Notification => "Notification",
-            HookEvent::PreCompact => "PreCompact",
-            HookEvent::PostCompact => "PostCompact",
-            HookEvent::Stop => "Stop",
-            HookEvent::SubagentStop => "SubagentStop",
-            HookEvent::PermissionRequest => "PermissionRequest",
-        }
-    }
-
-    /// Parse a Claude-Code event name into a [`HookEvent`]. `None` for an unknown name.
-    pub fn from_cc_name(name: &str) -> Option<HookEvent> {
-        Some(match name {
-            "PreToolUse" => HookEvent::PreToolUse,
-            "PostToolUse" => HookEvent::PostToolUse,
-            "UserPromptSubmit" => HookEvent::UserPromptSubmit,
-            "SessionStart" => HookEvent::SessionStart,
-            "SessionEnd" => HookEvent::SessionEnd,
-            "Notification" => HookEvent::Notification,
-            "PreCompact" => HookEvent::PreCompact,
-            "PostCompact" => HookEvent::PostCompact,
-            "Stop" => HookEvent::Stop,
-            "SubagentStop" => HookEvent::SubagentStop,
-            "PermissionRequest" => HookEvent::PermissionRequest,
-            _ => return None,
-        })
-    }
-}
-
-/// How a hook is evaluated (Claude-Code `type`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HookKind {
-    /// Run `command` through the OS shell (the default).
-    #[default]
-    Command,
-    /// Ask a model to judge the event: `prompt` (with `$ARGUMENTS` replaced by the event JSON) is
-    /// sent to a fast side-call model, which answers `{"ok": true}` or `{"ok": false, "reason"}`.
-    Prompt,
-    /// Like `prompt`, but a read-only subagent (read_file/search/glob/list_dir in the workspace)
-    /// investigates before answering.
-    Agent,
-}
-
-/// One `[[hooks]]` entry: a shell command (or a model, see [`HookKind`]) run around tool calls
-/// matching `matcher` and around session lifecycle events.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HookConfig {
-    pub event: HookEvent,
-    /// `command` (default), `prompt` or `agent`.
-    #[serde(default, rename = "type")]
-    pub kind: HookKind,
-    /// Tool-name filter for `pre_tool_use` / `post_tool_use`: absent or `"*"` = every tool;
-    /// otherwise a comma-separated list of exact tool names (e.g. `"shell"`).
-    /// Ignored for `user_prompt_submit`, `session_start`, `session_end`.
-    #[serde(default)]
-    pub matcher: Option<String>,
-    /// Shell command line (`command` hooks). Receives event data as JSON on stdin.
-    #[serde(default)]
-    pub command: String,
-    /// The instruction for a `prompt` / `agent` hook. `$ARGUMENTS` is replaced by the event JSON;
-    /// without it the JSON is appended.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt: Option<String>,
-    /// Model for a `prompt` / `agent` hook (`provider::model`). Default: the session's cheap
-    /// side-call model.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    /// Kill the hook after this many seconds (default 30).
-    #[serde(default = "default_hook_timeout")]
-    pub timeout_secs: u64,
-    /// Claude-Code compatibility mode. When true the hook speaks the CC protocol: it receives the
-    /// CC JSON payload on stdin (`{session_id, transcript_path, cwd, hook_event_name, tool_name,
-    /// tool_input, …}`) and its output is parsed CC-style (`{"decision":"block|approve","reason":…}`
-    /// / `hookSpecificOutput`) with exit-code 2 = block. The `matcher` is interpreted as a CC tool
-    /// matcher (`|`-separated names / `*`) against the CC tool-name alias. When false (default) the
-    /// hook keeps Forge's native protocol. Set automatically for hooks loaded from a CC settings.json.
-    #[serde(default)]
-    pub cc_compat: bool,
-}
-
-fn default_hook_timeout() -> u64 {
-    30
-}
-
 fn default_stop_hook_max_blocks() -> u32 {
     8
 }
@@ -835,113 +888,6 @@ pub fn forge_tool_from_cc(cc_tool: &str) -> &str {
         .into_iter()
         .next()
         .unwrap_or(cc_tool)
-}
-
-/// Claude Code treats a hook matcher as a regex. A matcher of plain names joined by `|` keeps its
-/// exact-name meaning; anything with another regex metacharacter (`.*`, `^Read$`, `mcp__.*`) is
-/// compiled and searched by `forge_core::hooks` (this crate has no regex dependency).
-pub fn is_regex_matcher(pattern: &str) -> bool {
-    pattern.chars().any(|c| ".*+?^$()[]{}\\".contains(c)) && pattern.trim() != "*"
-}
-
-impl HookConfig {
-    /// Whether this hook applies to `tool_name`. Native hooks use Forge's exact/comma-separated
-    /// matcher; CC-compat hooks treat the matcher as a `|`-separated CC matcher tested against both
-    /// the Forge tool name and its [`cc_tool_alias`] (so `"Write|Edit"` fires on `edit_file`).
-    pub fn matches(&self, tool_name: &str) -> bool {
-        match self.matcher.as_deref() {
-            None | Some("") | Some("*") => true,
-            Some(pattern) => {
-                if self.cc_compat {
-                    let alias = cc_tool_alias(tool_name);
-                    pattern.split('|').map(str::trim).any(|m| {
-                        m == "*"
-                            || m.eq_ignore_ascii_case(tool_name)
-                            || m.eq_ignore_ascii_case(alias)
-                    })
-                } else {
-                    pattern.split(',').any(|m| m.trim() == tool_name)
-                }
-            }
-        }
-    }
-}
-
-/// Translate a Claude-Code `settings.json` `hooks` object into a flat list of [`HookConfig`]s in
-/// CC-compat mode, so existing CC hook scripts run under Forge unmodified. The CC shape is:
-/// ```json
-/// { "PreToolUse": [ { "matcher": "Write|Edit",
-///                     "hooks": [ { "type": "command", "command": "./h.sh", "timeout": 10 } ] } ],
-///   "Notification": [ { "hooks": [ { "type": "command", "command": "notify" } ] } ] }
-/// ```
-/// `value` may be either the top-level settings object (we look up its `hooks` key) or the `hooks`
-/// object itself. `command`, `prompt` and `agent` hook types are read; unknown event names and
-/// other hook types are skipped.
-pub fn cc_hooks_from_settings(value: &serde_json::Value) -> Vec<HookConfig> {
-    let hooks_obj = value
-        .get("hooks")
-        .and_then(|h| h.as_object())
-        .or_else(|| value.as_object());
-    let Some(obj) = hooks_obj else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for (event_name, groups) in obj {
-        let Some(event) = HookEvent::from_cc_name(event_name) else {
-            continue;
-        };
-        let Some(groups) = groups.as_array() else {
-            continue;
-        };
-        for group in groups {
-            let matcher = group
-                .get("matcher")
-                .and_then(|m| m.as_str())
-                .filter(|m| !m.is_empty() && *m != "*")
-                .map(str::to_string);
-            let Some(entries) = group.get("hooks").and_then(|h| h.as_array()) else {
-                continue;
-            };
-            for entry in entries {
-                let kind = match entry.get("type").and_then(|t| t.as_str()) {
-                    Some("command") => HookKind::Command,
-                    Some("prompt") => HookKind::Prompt,
-                    Some("agent") => HookKind::Agent,
-                    _ => continue,
-                };
-                let command = entry.get("command").and_then(|c| c.as_str());
-                let prompt = entry.get("prompt").and_then(|c| c.as_str());
-                match kind {
-                    HookKind::Command if command.is_none() => continue,
-                    HookKind::Prompt | HookKind::Agent if prompt.is_none() => continue,
-                    _ => {}
-                }
-                // Claude Code's defaults: 60 s for a command or agent hook, 30 s for a prompt hook.
-                let timeout_secs =
-                    entry
-                        .get("timeout")
-                        .and_then(|t| t.as_u64())
-                        .unwrap_or(match kind {
-                            HookKind::Agent => 60,
-                            _ => default_hook_timeout(),
-                        });
-                out.push(HookConfig {
-                    event,
-                    kind,
-                    matcher: matcher.clone(),
-                    command: command.unwrap_or_default().to_string(),
-                    prompt: prompt.map(str::to_string),
-                    model: entry
-                        .get("model")
-                        .and_then(|m| m.as_str())
-                        .map(str::to_string),
-                    timeout_secs,
-                    cc_compat: true,
-                });
-            }
-        }
-    }
-    out
 }
 
 /// Settings for the Lattice code-intelligence subsystem.
@@ -1276,65 +1222,6 @@ pub struct ProjectConfig {
     pub auto_initialize: bool,
 }
 
-/// Interactive chat TUI rendering mode.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TuiConfig {
-    /// Render the chat on the alternate screen (full-screen), with a scrollable transcript and
-    /// the panels pinned at the bottom. Default: true. When false, the chat runs inline in the
-    /// terminal's native scrollback (a small pinned live region). The `--inline` / `--fullscreen`
-    /// flags on `forge chat` override this per-invocation.
-    #[serde(default = "default_tui_fullscreen")]
-    pub fullscreen: bool,
-    /// In full-screen mode, enable minimal mouse reporting (button + wheel, no motion tracking) so
-    /// the wheel scrolls the transcript. Default: true. Because motion tracking stays off, the
-    /// terminal's native click-drag text selection keeps working. Set false to disable mouse
-    /// reporting entirely (e.g. a terminal where any reporting blocks selection). No effect inline.
-    #[serde(default = "default_tui_mouse_capture")]
-    pub mouse_capture: bool,
-    /// Colour mode: `"auto"` (default; detects from `COLORFGBG`), `"dark"` or `"light"`. The
-    /// `FORGE_THEME` environment variable overrides it.
-    #[serde(default = "default_tui_auto")]
-    pub theme: String,
-    /// Colour depth: `"auto"` (default; detects from `NO_COLOR`, `COLORTERM` and `TERM`),
-    /// `"truecolor"`, `"256"`, `"16"` or `"none"`. The `FORGE_COLOR` environment variable
-    /// overrides it.
-    #[serde(default = "default_tui_auto")]
-    pub color: String,
-    /// Glyph set: `"auto"` (default; ASCII on the Linux console, `TERM=dumb` and non-UTF-8 or CJK
-    /// locales), `"unicode"` or `"ascii"`. The `FORGE_GLYPHS` environment variable overrides it.
-    #[serde(default = "default_tui_auto")]
-    pub glyphs: String,
-    /// Turn off animation (spinner colour cycling, rail cooling, flashes). Default: false. The
-    /// `FORGE_REDUCE_MOTION` environment variable and monochrome terminals also turn it off.
-    #[serde(default)]
-    pub reduce_motion: bool,
-}
-
-impl Default for TuiConfig {
-    fn default() -> Self {
-        Self {
-            fullscreen: default_tui_fullscreen(),
-            mouse_capture: default_tui_mouse_capture(),
-            theme: default_tui_auto(),
-            color: default_tui_auto(),
-            glyphs: default_tui_auto(),
-            reduce_motion: false,
-        }
-    }
-}
-
-fn default_tui_auto() -> String {
-    "auto".to_string()
-}
-
-fn default_tui_fullscreen() -> bool {
-    true
-}
-
-fn default_tui_mouse_capture() -> bool {
-    true
-}
-
 /// Local-LLM runtime settings. Forge runs local models through Ollama (exposed in the mesh as
 /// `ollama::<tag>`). Off by default — nothing starts unless the user opts in.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1370,9 +1257,15 @@ fn default_local_endpoint() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateConfig {
     /// Check GitHub releases on startup and notify when a newer version exists. Default: true.
-    /// Throttled to once per day; the env var `FORGE_NO_UPDATE_CHECK=1` also disables it.
+    /// Checked at most every 6 hours, and offered as an in-app card (or a prompt in plain chat); the env var `FORGE_NO_UPDATE_CHECK=1` also disables it.
     #[serde(default = "default_update_check")]
     pub check: bool,
+    /// Install a newer release automatically on an interactive launch: a standalone install
+    /// swaps itself before the TUI opens, Homebrew/Scoop installs upgrade in the background, and
+    /// the `forge serve` daemon updates itself when idle. Default: true. `FORGE_NO_AUTO_UPDATE=1`
+    /// also disables it; `check = false` / `FORGE_NO_UPDATE_CHECK` disable everything.
+    #[serde(default = "default_update_check")]
+    pub auto: bool,
 }
 
 /// `[telemetry]` config block. Forge reports only fixed, anonymous counters; see
@@ -1401,6 +1294,7 @@ impl Default for UpdateConfig {
     fn default() -> Self {
         Self {
             check: default_update_check(),
+            auto: default_update_check(),
         }
     }
 }
@@ -1433,10 +1327,14 @@ pub struct GitConfig {
     /// asks the model to offer the user a push (Forge never pushes on its own). `0` disables it.
     #[serde(default = "default_push_nudge_ahead")]
     pub push_nudge_ahead: u32,
-    /// `unit` (default), `end`, or `never`: swaps the system prompt's version-control paragraph
-    /// and, for anything but `unit`, silences the commit/push reminders above.
+    /// `auto` (default: `unit` interactively, `end` for headless one-shot runs), `unit`, `end`, or
+    /// `never`: swaps the system prompt's version-control paragraph and, for anything but `unit`,
+    /// silences the commit/push reminders above.
     #[serde(default)]
     pub commit_policy: CommitPolicy,
+    /// Language the review dock's "generate commit message" button writes in (default English).
+    #[serde(default = "default_commit_language")]
+    pub commit_language: String,
 }
 
 impl Default for GitConfig {
@@ -1447,8 +1345,13 @@ impl Default for GitConfig {
             commit_nudge_edits: default_commit_nudge_edits(),
             push_nudge_ahead: default_push_nudge_ahead(),
             commit_policy: CommitPolicy::default(),
+            commit_language: default_commit_language(),
         }
     }
+}
+
+fn default_commit_language() -> String {
+    commit_language::DEFAULT_COMMIT_LANGUAGE.to_string()
 }
 
 fn default_commit_nudge() -> bool {
@@ -1566,7 +1469,7 @@ fn default_autofix_iterations() -> u32 {
     3
 }
 
-fn default_true() -> bool {
+pub(crate) fn default_true() -> bool {
     true
 }
 
@@ -1619,64 +1522,6 @@ fn default_assay_max_cost_usd() -> f64 {
     0.50
 }
 
-/// Continual Harness (`/refine`, port of prime-agent's `/refine`): the agent proposes durable
-/// edits to its own prompts/skills/subagents, persisted via forge-store's `harness_entry` /
-/// `harness_refinement` tables. `enabled` gates both context injection and the ability to apply
-/// edits; `auto_refine` separately gates whether a refinement pass ever runs unprompted.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HarnessConfig {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default)]
-    pub auto_refine: AutoRefineMode,
-    /// Turn interval for `auto_refine = "turns"`.
-    #[serde(default = "default_harness_auto_refine_turns")]
-    pub auto_refine_turns: u32,
-    /// Max harness entries injected into a turn's context.
-    #[serde(default = "default_harness_max_context_entries")]
-    pub max_context_entries: u32,
-    /// Max characters per injected harness entry; longer entries are truncated.
-    #[serde(default = "default_harness_max_entry_chars")]
-    pub max_entry_chars: u32,
-}
-
-impl Default for HarnessConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            auto_refine: AutoRefineMode::default(),
-            auto_refine_turns: default_harness_auto_refine_turns(),
-            max_context_entries: default_harness_max_context_entries(),
-            max_entry_chars: default_harness_max_entry_chars(),
-        }
-    }
-}
-
-/// When a refinement pass auto-triggers, if ever (ADR: Continual Harness).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum AutoRefineMode {
-    /// Refinement only runs when explicitly requested (`/refine`).
-    #[default]
-    Off,
-    /// Auto-trigger a refinement pass after every `/compact`.
-    Compact,
-    /// Auto-trigger a refinement pass every `auto_refine_turns` turns.
-    Turns,
-}
-
-fn default_harness_auto_refine_turns() -> u32 {
-    20
-}
-
-fn default_harness_max_context_entries() -> u32 {
-    12
-}
-
-fn default_harness_max_entry_chars() -> u32 {
-    2000
-}
-
 /// Settings for the slash-command + skill system.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandsConfig {
@@ -1713,6 +1558,12 @@ pub struct PermissionsConfig {
     /// recognise. Off means such a command always asks.
     #[serde(default = "default_true")]
     pub auto_classifier: bool,
+    /// `ask` temper: run shell commands the broker can prove read-only (`git status`, `ls`,
+    /// `cat file`, `grep -rn x src`) without a prompt, as Claude Code does. Deny and ask rules,
+    /// the secret-path rules and every other temper are unaffected; false makes every shell
+    /// command prompt again (ADR-0008).
+    #[serde(default = "default_true")]
+    pub auto_allow_read_only_shell: bool,
 }
 
 impl Default for PermissionsConfig {
@@ -1720,6 +1571,7 @@ impl Default for PermissionsConfig {
         Self {
             rules: Vec::new(),
             auto_classifier: true,
+            auto_allow_read_only_shell: true,
         }
     }
 }
@@ -1947,6 +1799,7 @@ pub fn builtin_deny_rules() -> Vec<PermissionRule> {
         // so they need the same secrets-glob floor.
         deny("search", &secrets),
         deny("glob", &secrets),
+        deny("lsp", &secrets),
         // Secrets must also be blocked for write/edit/delete — overwriting a .env or deleting an
         // SSH key is as dangerous as reading it. Also block /etc writes (system config tampering).
         deny("write_file", &{
@@ -2115,6 +1968,20 @@ pub struct MeshConfig {
     /// immediately with the real error, same as a permanent error (pinned-outage-resilience §1).
     #[serde(default = "default_pin_outage_wait_secs")]
     pub pin_outage_wait_secs: u64,
+    /// How long (seconds) a turn keeps waiting for a DOWN provider after the hot backoff above is
+    /// spent, so an overnight run survives an outage of hours: the turn re-sends its own request
+    /// every 15s doubling to 5 min until the provider answers, then carries on where it was. A
+    /// pinned turn enters this after `pin_outage_wait_secs`; an unpinned one when every model of
+    /// its chain failed as an outage. Also bounded by a run's `--max-minutes` / `/goal` deadline.
+    /// Default 8h. `0` disables it: the turn ends when the hot backoff does, as before.
+    #[serde(default = "default_outage_wait_secs")]
+    pub outage_wait_secs: u64,
+    /// Let a headless `forge run` wait out a provider outage for `outage_wait_secs` like chat, the
+    /// daemon and `/goal` do. Off by default: a script or CI job that cannot reach its provider
+    /// should fail fast with `end_reason = "provider_down"`, not sit for hours. `forge run
+    /// --wait-for-outage` opts a single run in.
+    #[serde(default)]
+    pub headless_outage_wait: bool,
     /// Default bench duration (seconds) when a transient failure (rate-limit / 5xx) gives no
     /// server `Retry-After`. Kept short because free-tier rate limits typically reset per MINUTE
     /// (NVIDIA NIM, Groq, Gemini RPM) — a long bench would strand the best free models and push
@@ -2161,19 +2028,38 @@ pub struct MeshConfig {
     /// than this falls through to failover. `0` disables in-turn waiting entirely.
     #[serde(default = "default_rate_limit_wait_secs")]
     pub rate_limit_wait_secs: u64,
-    /// Max model↔tool rounds in a single turn. This is a *runaway guard*, not a functional limit:
-    /// like Claude Code / Codex, the agent loop runs until the model stops calling tools — a turn
-    /// should normally finish well under this. Hitting it pauses the turn with a visible warning
-    /// (type `continue` to resume), never a silent stop. Raise for very long agentic turns.
+    /// Explicit cap on model↔tool rounds in one turn. `0` (the default) means none: like Claude
+    /// Code and Codex, the loop runs until the model stops calling tools, the person interrupts, or
+    /// the progress supervisor (`progress_guard`) sees a turn that is not getting anywhere. Set a
+    /// number only when you want a hard count: reaching it pauses an attended turn with a warning
+    /// (type `continue` to resume) and fails an unattended one. `--max-turns N` sets it per run.
+    /// The count is per turn, across every re-drive the turn makes.
     #[serde(default = "default_max_steps")]
     pub max_steps: usize,
-    /// Hard step ceiling for an UNATTENDED turn (headless `forge run`, a detached session, or
-    /// `--mode bypass`). Nobody can type `continue` there, so `max_steps` is a checkpoint — the
-    /// turn logs a warning with its token spend and keeps going until this ceiling, then ends with
-    /// an error naming the uncommitted work. Interactive sessions ignore this and pause at
-    /// `max_steps` as before.
+    /// Explicit cap on rounds for an UNATTENDED turn (headless `forge run`, a detached session, or
+    /// `--mode bypass`), where nobody can type `continue`. `0` (the default) means none; the
+    /// unattended safety net is progress-based (`idle_stop_steps`) and the spend ceilings. When
+    /// set it wins over `max_steps` on unattended turns; the turn ends with an error naming the
+    /// uncommitted work. Interactive sessions never read it.
     #[serde(default = "default_max_steps_unattended")]
     pub max_steps_unattended: usize,
+    /// What the progress supervisor does to a turn that stopped making progress: `enforce` (the
+    /// default) nudges once and then ends the turn cleanly, `warn` only reports where it would
+    /// have stopped, `off` disables stops (loop nudges stay).
+    #[serde(default)]
+    pub progress_guard: ProgressGuardMode,
+    /// Steps without a file change, a closed task, a passing check or a steer after which the
+    /// supervisor asks the model to report what it found or make the change. Never stops a turn.
+    /// `0` disables the nudge. Default 60: the longest healthy stretch measured was 37.
+    #[serde(default = "default_idle_nudge_steps")]
+    pub idle_nudge_steps: usize,
+    /// Steps without any of those after which a HEADLESS turn (nobody watching: `forge run`, a
+    /// detached session, JSON output) is stopped. A person at a terminal is never stopped by this,
+    /// even in `--mode bypass`: they can see the turn and press escape. A headless turn that does
+    /// nothing but wait on a job that never finishes is stopped on the same switch, after 96 wait
+    /// steps. `0` disables both. Default 200.
+    #[serde(default = "default_idle_stop_steps")]
+    pub idle_stop_steps: usize,
     /// Cumulative input tokens a single turn may consume before it is ended with an error, on any
     /// surface. The step cap alone does not bound cost (one runaway turn burned 7.0M input tokens
     /// inside 100 steps). `0` disables the ceiling.
@@ -2192,6 +2078,12 @@ pub struct MeshConfig {
     /// no-op without a cached dataset / API key (falls back to the heuristic).
     #[serde(default = "default_benchmark_ranking")]
     pub benchmark_ranking: bool,
+    /// Fetch the published benchmark mirror (forge.adulari.dev, then GitHub) when no
+    /// Artificial Analysis key is set. Default true. Set false to keep Forge off the network for
+    /// benchmarks: ranking then uses the snapshot bundled with the binary (or your own key). The
+    /// `FORGE_BENCHMARK_MIRROR=0` environment variable does the same without editing config.
+    #[serde(default = "default_benchmark_mirror")]
+    pub benchmark_mirror: bool,
     /// "Max-resolve" mode: run a bounded, evidence-grounded completeness pass before a code-change
     /// turn finishes. CLI bridges re-check every stated requirement. Direct providers run the
     /// additional final-diff and related-production-sibling search only for prompts that explicitly
@@ -2209,13 +2101,15 @@ pub struct MeshConfig {
     /// runs are affected, so interactive use never sees it. Set false to disable even for bench.
     #[serde(default = "default_nudge_empty_diff")]
     pub nudge_empty_diff: bool,
-    /// Existing-tests-are-spec guard (quality guards wave 4): when a headless code-change run
-    /// (`bench swe` marks the session as expecting a code change) is about to complete with the
-    /// working diff MODIFYING existing test files, stash those test edits and push back ONCE —
-    /// hidden evaluation runs the ORIGINAL tests, so rewriting their expectations converts a
-    /// near-solve into a guaranteed fail (the xarray-3364 forensic). New test files are fine
-    /// (common practice); only modifications to tracked tests trip the guard. Default true;
-    /// only code-change runs are affected, so interactive use never sees it.
+    /// Existing-tests guard (quality guards wave 4): when a code-change run (`bench swe`, a
+    /// worktree build session), an unattended "keep the tests green" run, or a request that says
+    /// to leave the existing tests alone is about to complete, edits to tracked test files are
+    /// sorted. Edits that hide a failure (a deleted test file, removed assertions, an added
+    /// skip/xfail marker, an assertion that cannot fail, changed expectations with no code change
+    /// behind them) are put back and the model is pushed back ONCE; changed lines of an existing
+    /// test with a code change behind them stay and the model is asked once to justify them. New
+    /// test files and appended tests are fine. A request that says to leave the tests alone
+    /// restores any change. Default true.
     #[serde(default = "default_guard_test_edits")]
     pub guard_test_edits: bool,
     /// Timeout reconciliation window (quality guards wave 4): when the caller has set a turn
@@ -2296,6 +2190,9 @@ pub struct MeshConfig {
     /// disabled model never enters the catalog, so the mesh won't route to or fail over onto it.
     #[serde(default)]
     pub disabled: Vec<String>,
+    /// Model ids a picker pins above the rest. Pure presentation: routing ignores it.
+    #[serde(default)]
+    pub favorites: Vec<String>,
     /// Cap on the output tokens requested per completion. Providers otherwise default to a
     /// model's full max (often 65k), which a free / low-credit account can't afford — OpenRouter
     /// then returns HTTP 402 ("requested 65536 tokens, can only afford 669") and the model looks
@@ -2317,6 +2214,10 @@ pub struct MeshConfig {
     /// `forge memory` command still works for manual entries).
     #[serde(default = "default_auto_memory")]
     pub auto_memory: bool,
+    /// Also capture memories after a one-shot `forge run` turn. Off by default: the capture is a
+    /// model call the process waits on before it exits (run after the result is printed).
+    #[serde(default)]
+    pub auto_memory_one_shot: bool,
     /// Route direct-API model calls through a local Headroom proxy (`headroom proxy`, the
     /// context-optimization layer) so its compression/caching applies to Forge's traffic
     /// (docs/features/token-savings.md). `off` (default — measured on Forge's own traffic the
@@ -2432,17 +2333,25 @@ fn default_max_output_tokens() -> u32 {
     0
 }
 
-/// Default per-turn step cap (runaway guard). 100 model↔tool rounds is far above what a normal
-/// agentic turn needs — the loop ends naturally when the model stops calling tools — while still
-/// bounding a model stuck in a tool-call loop. Configurable via `mesh.max_steps`.
+/// No step cap by default (`0`). Before the progress supervisor this was 100 (a pause on attended turns, a warning on
+/// unattended ones), which interrupted productive turns and bounded nothing about spend: the loop
+/// ends when the model stops, the person interrupts, or the progress supervisor sees a stall.
 fn default_max_steps() -> usize {
-    100
+    0
 }
 
-/// Default hard step ceiling for unattended turns (4× the soft cap). Configurable via
-/// `mesh.max_steps_unattended`.
+/// No unattended step ceiling by default (`0`; it was 400). The unattended safety net is the
+/// progress supervisor's idle stop plus the spend ceilings.
 fn default_max_steps_unattended() -> usize {
-    400
+    0
+}
+
+fn default_idle_nudge_steps() -> usize {
+    60
+}
+
+fn default_idle_stop_steps() -> usize {
+    200
 }
 
 /// Default per-turn cumulative input-token ceiling. Configurable via `mesh.max_turn_input_tokens`.
@@ -2455,6 +2364,10 @@ fn default_subscription_conserve() -> bool {
 }
 
 fn default_benchmark_ranking() -> bool {
+    true
+}
+
+fn default_benchmark_mirror() -> bool {
     true
 }
 
@@ -2504,7 +2417,8 @@ fn default_bridge_turn_token_cap() -> u64 {
 
 /// The Artificial Analysis Data API key (ADR-0011), for benchmark-driven ranking. Read from
 /// `ARTIFICIALANALYSIS_API_KEY` first, then the `artificialanalysis` keyring/file entry. `None`
-/// disables the live fetch (ranking falls back to a cached dataset, then the heuristic).
+/// skips the direct fetch (ranking uses the Forge mirror, then the bundled snapshot, then the
+/// heuristic).
 pub fn benchmark_api_key() -> Option<String> {
     if let Ok(k) = std::env::var("ARTIFICIALANALYSIS_API_KEY") {
         if !k.is_empty() {
@@ -2512,6 +2426,25 @@ pub fn benchmark_api_key() -> Option<String> {
         }
     }
     secret_store::get("artificialanalysis").filter(|k| !k.is_empty())
+}
+
+/// Secret-store slot holding the long-lived token from `claude setup-token`, for the claude-cli
+/// bridge. Set with `forge auth claude_oauth_token`.
+pub const CLAUDE_OAUTH_TOKEN_SLOT: &str = "claude_oauth_token";
+
+/// The long-lived Claude Code OAuth token the claude bridge authenticates with:
+/// `CLAUDE_CODE_OAUTH_TOKEN` from the environment first, then the [`CLAUDE_OAUTH_TOKEN_SLOT`]
+/// secret. Unlike the interactive login in `~/.claude/.credentials.json` it never refreshes, so
+/// the bridge can use it without rotating anything the user's own `claude` depends on.
+pub fn claude_oauth_token() -> Option<String> {
+    let env = std::env::var("CLAUDE_CODE_OAUTH_TOKEN").ok();
+    env.map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .or_else(|| {
+            secret_store::get(CLAUDE_OAUTH_TOKEN_SLOT)
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+        })
 }
 
 fn default_failover() -> bool {
@@ -2541,6 +2474,10 @@ fn default_rate_limit_wait_secs() -> u64 {
     // Covers the common per-minute free-tier reset (NIM/Groq/Gemini ~60s) plus slack; a longer
     // (hourly/daily) quota exceeds this and falls through to failover instead of blocking the turn.
     75
+}
+
+fn default_outage_wait_secs() -> u64 {
+    8 * 60 * 60
 }
 
 fn default_pin_outage_wait_secs() -> u64 {
@@ -2726,8 +2663,11 @@ pub enum ClassifierKind {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct BudgetBehavior {
     /// Refuse model calls once a cap is exceeded (overridable per-turn via
-    /// `FORGE_BUDGET_OVERRIDE=1`). Default true.
-    pub hard_stop: bool,
+    /// `FORGE_BUDGET_OVERRIDE=1`). `true` stops everywhere, `false` only warns on the USD caps, and
+    /// `"auto"` (the default) stops an unattended turn and only warns an attended one: the person
+    /// at an attended turn sees the spend and can interrupt. Session, daily, weekly and monthly
+    /// caps are enforced either way.
+    pub hard_stop: HardStop,
     /// A cap downshifts/stops even an explicitly pinned model. Default true. (Model pinning
     /// is not yet a feature; this is forward-compatible config.)
     pub cap_overrides_pin: bool,
@@ -2770,7 +2710,7 @@ fn default_session_cap_usd() -> f64 {
 impl Default for BudgetBehavior {
     fn default() -> Self {
         Self {
-            hard_stop: true,
+            hard_stop: HardStop::Auto,
             cap_overrides_pin: true,
             turn_warn_usd: default_turn_warn_usd(),
             turn_cap_usd: default_turn_cap_usd(),
@@ -2832,6 +2772,8 @@ pub enum StatuslineWidget {
     QuotaPace,
     /// MCP server count "⌬ N mcp" (only when servers are connected)
     McpStatus,
+    /// Account-sync health "sync ✓" / "sync 2↑" / "sync !" (hidden while Anywhere account sync is off)
+    AnywhereSync,
     /// Tier bracket only "[tier]"
     Tier,
     /// Current project/repo directory name "⚑ repo"
@@ -2879,6 +2821,28 @@ pub struct StatuslineConfig {
     /// unchanged. `forge import claude` fills this from CC's `statusLine.command`.
     #[serde(default)]
     pub command: Option<String>,
+    /// Hide the account-sync badge that otherwise appears on its own while any account-sync
+    /// category is on and no `anywhere_sync` widget is configured. `/statusline toggle sync`
+    /// flips it.
+    #[serde(default)]
+    pub hide_sync_badge: bool,
+}
+
+impl StatuslineConfig {
+    /// True when `widget` sits in any configured segment.
+    pub fn lists(&self, widget: &StatuslineWidget) -> bool {
+        self.left
+            .iter()
+            .chain(&self.center)
+            .chain(&self.right)
+            .chain(self.extra_rows.iter().flatten())
+            .any(|w| w == widget)
+    }
+
+    /// The sync badge shows by itself: not listed anywhere, and not switched off.
+    pub fn auto_sync_badge(&self) -> bool {
+        !self.hide_sync_badge && !self.lists(&StatuslineWidget::AnywhereSync)
+    }
 }
 
 fn default_sl_left() -> Vec<StatuslineWidget> {
@@ -2903,91 +2867,8 @@ impl Default for StatuslineConfig {
             separator: default_sl_separator(),
             extra_rows: Vec::new(),
             command: None,
+            hide_sync_badge: false,
         }
-    }
-}
-
-/// A key combination: a key name plus modifier flags.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
-pub struct KeyCombo {
-    /// Key name: a single character (e.g. "c", "k", ","), or a named key
-    /// ("up", "down", "left", "right", "enter", "esc", "backspace", "delete",
-    /// "pageup", "pagedown", "home", "end", "tab", "f1"–"f12"); names are case-insensitive.
-    pub key: String,
-    #[serde(default)]
-    pub ctrl: bool,
-    #[serde(default)]
-    pub alt: bool,
-    #[serde(default)]
-    pub shift: bool,
-}
-
-/// Configurable keybind map: action name → key combination.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct KeybindsConfig {
-    #[serde(default)]
-    pub binds: std::collections::BTreeMap<String, KeyCombo>,
-}
-
-impl Default for KeybindsConfig {
-    fn default() -> Self {
-        let bind = |key: &str, ctrl: bool, alt: bool, shift: bool| KeyCombo {
-            key: key.to_string(),
-            ctrl,
-            alt,
-            shift,
-        };
-        let mut binds = std::collections::BTreeMap::new();
-        binds.insert("interrupt".into(), bind("c", true, false, false));
-        binds.insert("command_palette".into(), bind("/", false, false, false));
-        binds.insert("command_center".into(), bind("k", true, false, false));
-        binds.insert("skip_model".into(), bind("k", true, false, true));
-        binds.insert("tier_up".into(), bind("up", true, false, false));
-        binds.insert("tier_down".into(), bind("down", true, false, false));
-        binds.insert("toggle_reasoning".into(), bind("r", true, false, false));
-        binds.insert("toggle_tool_card".into(), bind("t", true, false, false));
-        binds.insert("undo".into(), bind("z", true, false, false));
-        binds.insert("compact".into(), bind("l", true, false, false));
-        binds.insert("model_picker".into(), bind("m", false, true, false));
-        binds.insert("effort_cycle".into(), bind("e", false, true, false));
-        binds.insert("temper_cycle".into(), bind("t", false, true, false));
-        binds.insert("keybind_config".into(), bind(",", true, false, false));
-        binds.insert("new_session".into(), bind("n", true, false, false));
-        binds.insert("copy_last".into(), bind("c", true, false, true));
-        binds.insert("scroll_up".into(), bind("pageup", false, false, false));
-        binds.insert("scroll_down".into(), bind("pagedown", false, false, false));
-        binds.insert("help".into(), bind("f1", false, false, false));
-        binds.insert("checkpoint".into(), bind("s", true, false, false));
-        binds.insert("reload".into(), bind("r", false, true, false));
-        // Ctrl+V: free in the default keymap (paste arrives via bracketed-paste as a distinct
-        // terminal event, never as a Ctrl+V keystroke) — see voice.md.
-        binds.insert("voice".into(), bind("v", true, false, false));
-        binds.insert("kill_line_forward".into(), bind("k", false, true, false));
-        Self { binds }
-    }
-}
-
-/// Resolve the one default-key collision introduced by the command center. Config files deep-merge
-/// over defaults, so an older persisted default can retain `skip_model = Ctrl+K` alongside the new
-/// command center binding. Move only that legacy default; any other user-selected binding remains
-/// untouched and can still be adjusted in the keybind editor.
-fn migrate_legacy_keybinds(keybinds: &mut KeybindsConfig) {
-    let ctrl_k = KeyCombo {
-        key: "k".to_string(),
-        ctrl: true,
-        alt: false,
-        shift: false,
-    };
-    if keybinds.binds.get("command_center") == Some(&ctrl_k)
-        && keybinds.binds.get("skip_model") == Some(&ctrl_k)
-    {
-        keybinds.binds.insert(
-            "skip_model".to_string(),
-            KeyCombo {
-                shift: true,
-                ..ctrl_k
-            },
-        );
     }
 }
 
@@ -3055,6 +2936,8 @@ impl Default for Config {
                 failover: default_failover(),
                 pin_failover: false,
                 pin_outage_wait_secs: default_pin_outage_wait_secs(),
+                outage_wait_secs: default_outage_wait_secs(),
+                headless_outage_wait: false,
                 failover_cooldown_secs: default_failover_cooldown_secs(),
                 rate_limit_wait_secs: default_rate_limit_wait_secs(),
                 stream_idle_timeout_secs: default_stream_idle_timeout_secs(),
@@ -3063,9 +2946,13 @@ impl Default for Config {
                 free_model_cap_tokens: default_free_model_cap_tokens(),
                 max_steps: default_max_steps(),
                 max_steps_unattended: default_max_steps_unattended(),
+                progress_guard: ProgressGuardMode::default(),
+                idle_nudge_steps: default_idle_nudge_steps(),
+                idle_stop_steps: default_idle_stop_steps(),
                 max_turn_input_tokens: default_max_turn_input_tokens(),
                 subscription_conserve: default_subscription_conserve(),
                 benchmark_ranking: default_benchmark_ranking(),
+                benchmark_mirror: default_benchmark_mirror(),
                 verify_completeness: default_verify_completeness(),
                 nudge_empty_diff: default_nudge_empty_diff(),
                 guard_test_edits: default_guard_test_edits(),
@@ -3082,9 +2969,11 @@ impl Default for Config {
                 bridge_models: HashMap::new(),
                 subscriptions: HashMap::new(),
                 disabled: Vec::new(),
+                favorites: Vec::new(),
                 max_output_tokens: default_max_output_tokens(),
                 credit_mode: CreditMode::Normal,
                 auto_memory: default_auto_memory(),
+                auto_memory_one_shot: false,
                 headroom: default_headroom_toggle(),
                 headroom_url: None,
                 auto_orchestrate: false,
@@ -3108,23 +2997,34 @@ impl Default for Config {
             hooks: Vec::new(),
             stop_hook_max_blocks: default_stop_hook_max_blocks(),
             git: GitConfig::default(),
+            compact: CompactConfig::default(),
             lsp: LspConfig::default(),
             autofix: AutofixConfig::default(),
             assay: AssayConfig::default(),
+            pr_watch: pr_watch::PrWatchConfig::default(),
             recap: RecapConfig::default(),
             suggest: SuggestConfig::default(),
             project: ProjectConfig::default(),
             tui: TuiConfig::default(),
             local: LocalConfig::default(),
             update: UpdateConfig::default(),
+            worktree: worktree::WorktreeConfig::default(),
             telemetry: TelemetryConfig::default(),
+            reporting: reporting::ReportingConfig::default(),
             self_mcp: false,
             statusline: StatuslineConfig::default(),
             notifications: notifications::NotificationsConfig::default(),
             browser: browser::BrowserConfig::default(),
+            chat: chat::ChatConfig::default(),
             preview: preview::PreviewConfig::default(),
+            power: power::PowerConfig::default(),
+            host: host::HostConfig::default(),
+            pressure: pressure::PressureConfig::default(),
+            terminal: terminal::TerminalConfig::default(),
+            actions: Vec::new(),
             codemode: codemode::CodemodeConfig::default(),
             pr: pr::PrConfig::default(),
+            sessions: sessions::SessionsConfig::default(),
             keybinds: KeybindsConfig::default(),
             providers: ProvidersConfig::default(),
             system_prompt_overrides: HashMap::new(),
@@ -3191,13 +3091,18 @@ impl Config {
                 .iter()
                 .filter_map(RuleConfig::to_rule),
         );
+        if !self.permissions.auto_allow_read_only_shell {
+            rules.push(forge_types::read_only_shell_opt_out_rule());
+        }
         rules
     }
 }
 
 /// The command/skill discovery sources, scope-tagged: user scope (`<config>/forge/{commands,
-/// skills}`, present only when a config dir resolves) then project scope (`./.forge/{commands,
-/// skills}`). Project wins on a name collision (see `forge_skills::Catalog`).
+/// skills}`, present only when a config dir resolves) then project scope (`.forge/{commands,
+/// skills}` in the working directory and each parent up to the repository top, nearest first, see
+/// [`project_resource_dirs`]). Project wins on a name collision, and among project directories the
+/// nearest one does (see `forge_skills::Catalog`).
 pub fn command_sources() -> forge_skills::Sources {
     command_sources_in(std::path::Path::new("."))
 }
@@ -3217,34 +3122,17 @@ pub fn command_sources_in(root: &std::path::Path) -> forge_skills::Sources {
             path: dir.join("skills"),
         });
     }
-    commands.push(ScopedDir {
-        scope: Scope::Project,
-        path: root.join(".forge/commands"),
-    });
-    skills.push(ScopedDir {
-        scope: Scope::Project,
-        path: root.join(".forge/skills"),
-    });
-    forge_skills::Sources { commands, skills }
-}
-
-fn merge_mcp_servers(destination: &mut Vec<McpServerConfig>, incoming: Vec<McpServerConfig>) {
-    for server in incoming {
-        if let Some(existing) = destination.iter_mut().find(|item| item.name == server.name) {
-            *existing = server;
-        } else {
-            destination.push(server);
-        }
+    for dir in project_resource_dirs(root) {
+        commands.push(ScopedDir {
+            scope: Scope::Project,
+            path: dir.join(".forge/commands"),
+        });
+        skills.push(ScopedDir {
+            scope: Scope::Project,
+            path: dir.join(".forge/skills"),
+        });
     }
-}
-
-/// Why the MCP file at `path` would be ignored, or `None` when it is absent or parses. The
-/// loader only logs a malformed file, so a listing that shows "no servers" uses this to say why.
-pub fn mcp_toml_problem(path: &std::path::Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    toml::from_str::<McpConfig>(&text)
-        .err()
-        .map(|error| error.message().to_string())
+    forge_skills::Sources { commands, skills }
 }
 
 fn merge_mcp_toml(config: &mut McpConfig, path: &std::path::Path) {
@@ -3276,7 +3164,7 @@ fn merge_mcp_toml(config: &mut McpConfig, path: &std::path::Path) {
                 if has_key("max_reconnect_attempts") {
                     config.max_reconnect_attempts = mcp.max_reconnect_attempts;
                 }
-                merge_mcp_servers(&mut config.servers, mcp.servers);
+                mcp::merge_mcp_servers(&mut config.servers, mcp.servers);
                 if has_allow {
                     config.allow = mcp.allow;
                 }
@@ -3362,9 +3250,22 @@ pub fn compact_cap_for(model: &str) -> Option<u64> {
             .map(|c| c.compact_cap)
             .unwrap_or_else(|_| default_compact_cap())
     });
-    by_model_or_provider(configured, model)
-        .copied()
-        .filter(|cap| *cap > 0)
+    resolve_compact_cap(configured, model)
+}
+
+/// SubQ Savant's whole point is a 4M-token window at a flat $0.10/M ($0.01/M cached); the global
+/// 217,600 ceiling would fold it at 5% of that window. 3.2M is the window's own 80% trigger, so
+/// the window decides. This lives in code rather than in [`default_compact_cap`] because a user
+/// who writes ANY `[compact_cap]` table replaces that default wholesale — and the window must be
+/// honoured with no config at all.
+const SUBQ_COMPACT_CAP: u64 = 3_200_000;
+
+fn resolve_compact_cap(configured: &HashMap<String, u64>, model: &str) -> Option<u64> {
+    match by_model_or_provider(configured, model) {
+        // An explicit entry wins, and an explicit `0` opts back out to the global ceiling.
+        Some(cap) => Some(*cap).filter(|cap| *cap > 0),
+        None => (provider_of(model) == "subq").then_some(SUBQ_COMPACT_CAP),
+    }
 }
 
 /// Permission rules accumulate across scopes (Claude Code semantics): a figment merge replaces
@@ -3391,7 +3292,7 @@ fn accumulate_permission_rules(
 
 /// Replace `path` with `contents` via a synced temp file and rename, so a crash, a full disk or
 /// an interrupt leaves the previous file intact instead of a truncated, unparsable config.
-pub(crate) fn write_atomic(
+pub fn write_atomic(
     path: impl AsRef<std::path::Path>,
     contents: impl AsRef<[u8]>,
 ) -> std::io::Result<()> {
@@ -3446,7 +3347,8 @@ fn has_permission_rules(table: &toml::Table) -> bool {
 
 /// Load configuration with full layered precedence (lowest -> highest):
 /// built-in defaults -> user config -> project `./.forge/config.toml` -> `FORGE_*` env.
-/// An untrusted project contributes only its safe subset (docs/features/project-trust.md).
+/// An untrusted project contributes only its safe subset (docs/features/project-trust.md), and
+/// `--setting-sources` can leave out the user or project layer ([`setting_sources`]).
 pub fn load() -> Result<Config, ConfigError> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     load_in(&cwd)
@@ -3461,7 +3363,9 @@ pub fn load_in(root: &std::path::Path) -> Result<Config, ConfigError> {
 
     // `file_exact`, not `file`: figment's `file` searches every parent directory, so a stray
     // `~/.forge/config.toml` silently became the project config of every directory under `$HOME`.
-    let user_config = config_dir().map(|dir| dir.join("config.toml"));
+    let layers = setting_sources::setting_sources();
+    let user_dir = config_dir().filter(|_| layers.user);
+    let user_config = user_dir.as_ref().map(|dir| dir.join("config.toml"));
     // `file_exact` errors on a missing file where `file` skipped it, so guard on existence.
     if let Some(path) = user_config.as_ref().filter(|p| p.is_file()) {
         fig = fig.merge(Toml::file_exact(path));
@@ -3472,18 +3376,26 @@ pub fn load_in(root: &std::path::Path) -> Result<Config, ConfigError> {
     let trusted = project_trust::is_trusted(&cwd);
     let mut ignored = Vec::new();
     let mut project_has_rules = false;
-    if trusted && project_config.is_file() {
+    if layers.project && trusted && project_config.is_file() {
         fig = fig.merge(Toml::file_exact(project_config));
         project_has_rules =
             project_layer(project_config, true).is_some_and(|(t, _)| has_permission_rules(&t));
-    } else if let Some((table, dropped)) = project_layer(project_config, false) {
+    } else if let Some((table, dropped)) = layers
+        .project
+        .then(|| project_layer(project_config, false))
+        .flatten()
+    {
         project_has_rules = has_permission_rules(&table);
         ignored.extend(dropped);
         let text = toml::to_string(&table).map_err(|e| ConfigError::Write(e.to_string()))?;
         fig = fig.merge(Toml::string(&text));
     }
     // `FORGE_TELEMETRY=0` is the telemetry opt-out flag (read in forge-cli), not a `[telemetry]` table.
-    fig = fig.merge(Env::prefixed("FORGE_").ignore(&["telemetry"]).split("__"));
+    fig = fig.merge(
+        Env::prefixed("FORGE_")
+            .ignore(&["telemetry", "no_reports", "reporting_url", "reporting_dir"])
+            .split("__"),
+    );
 
     let mut config: Config = fig.extract().map_err(|error| {
         let mut files: Vec<&Path> = Vec::new();
@@ -3497,38 +3409,43 @@ pub fn load_in(root: &std::path::Path) -> Result<Config, ConfigError> {
         }
     })?;
     accumulate_permission_rules(&mut config, user_config.as_deref(), project_has_rules);
+    config.harness.explicit_flags = model_family::explicit_harness_flags(
+        user_config.as_deref(),
+        (layers.project && trusted).then_some(project_config),
+    );
     if !trusted {
         config
             .permissions
             .rules
             .extend(project_trust::user_rules_for(&cwd));
     }
-    migrate_legacy_keybinds(&mut config.keybinds);
+    keybinds::normalize(&mut config.keybinds);
+    keybindings_file::overlay_user_file(&mut config.keybinds);
     resolve_system_prompt_overrides(&mut config)?;
     // Project-local `.forge/mcp.toml` is the dedicated home for MCP server declarations; when
     // present it sets the whole `[mcp]` section (overriding any `[mcp]` in config.toml). Keeping
     // it a separate file matches Claude-Code's `.mcp.json` convention and keeps server lists out
     // of the main config.
-    if let Some(dir) = config_dir() {
+    if let Some(dir) = user_dir.as_ref() {
         merge_mcp_toml(&mut config.mcp, &dir.join("mcp.toml"));
     }
     let project_mcp_buf = root.join(".forge/mcp.toml");
     let project_mcp = project_mcp_buf.as_path();
-    if trusted {
+    if layers.project && trusted {
         merge_mcp_toml(&mut config.mcp, project_mcp);
-    } else if project_mcp.is_file() && !load_mcp_toml(project_mcp).servers.is_empty() {
+    } else if layers.project
+        && project_mcp.is_file()
+        && !load_mcp_toml(project_mcp).servers.is_empty()
+    {
         ignored.push("MCP servers (.forge/mcp.toml)".to_string());
     }
 
     // Claude-Code-compatible hooks: a `settings.json` (user config dir + project `.forge/`) can
     // declare hooks in CC's event-nested shape. They're appended (CC-compat mode) so existing CC
     // hook scripts run unmodified alongside any native `[[hooks]]`. User scope first, project last.
-    let mut cc_paths = Vec::new();
-    if let Some(dir) = config_dir() {
-        cc_paths.push(dir.join("settings.json"));
-    }
+    let mut cc_paths: Vec<PathBuf> = user_dir.iter().map(|d| d.join("settings.json")).collect();
     let project_settings = root.join(".forge/settings.json");
-    cc_paths.push(project_settings.clone());
+    cc_paths.extend(layers.project.then(|| project_settings.clone()));
     for path in cc_paths {
         if let Ok(text) = std::fs::read_to_string(&path) {
             match serde_json::from_str::<serde_json::Value>(&text) {
@@ -3552,11 +3469,8 @@ pub fn load_in(root: &std::path::Path) -> Result<Config, ConfigError> {
     // cannot tell those apart from the shipped cold-start seed, and only a file-set tier is an
     // explicit user instruction strong enough to override auto-discovery (forge-mesh
     // `candidates_for_tier`; docs/features/mesh-routing.md §3.1).
-    let mut model_config_paths = Vec::new();
-    if let Some(dir) = config_dir() {
-        model_config_paths.push(dir.join("config.toml"));
-    }
-    model_config_paths.push(root.join(".forge/config.toml"));
+    let mut model_config_paths: Vec<PathBuf> = user_config.iter().cloned().collect();
+    model_config_paths.extend(layers.project.then(|| project_config_buf.clone()));
     for path in model_config_paths {
         if let Ok(text) = std::fs::read_to_string(&path) {
             for tier in configured_model_tiers(&text) {
@@ -3569,9 +3483,11 @@ pub fn load_in(root: &std::path::Path) -> Result<Config, ConfigError> {
 
     if let Some(path) = user_config.as_deref().filter(|p| p.is_file()) {
         config_diagnostics::warn_unknown_keys(path);
+        config_diagnostics::warn_legacy_step_limits(path);
     }
-    if trusted && project_config.is_file() {
+    if layers.project && trusted && project_config.is_file() {
         config_diagnostics::warn_unknown_keys(project_config);
+        config_diagnostics::warn_legacy_step_limits(project_config);
     }
 
     // A typo in `[anywhere]` (e.g. `nabled` for `enabled`) is otherwise silent: Figment/serde drop
@@ -3583,42 +3499,6 @@ pub fn load_in(root: &std::path::Path) -> Result<Config, ConfigError> {
     }
 
     Ok(config)
-}
-
-/// Resolve `@path` system-prompt overrides. A value beginning with `@` names a file whose contents
-/// become the prompt (so large or shared prompts can live in a file instead of being inlined).
-/// `~/…` expands to the home directory, a bare relative path resolves against the Forge config
-/// directory, and an absolute path is used as-is. Inline values (no leading `@`) are left untouched.
-fn resolve_system_prompt_overrides(config: &mut Config) -> Result<(), ConfigError> {
-    let base = config_dir();
-    let overrides = std::mem::take(&mut config.system_prompt_overrides);
-    let mut resolved = HashMap::new();
-    for (provider, value) in overrides {
-        let Some(path_str) = value.strip_prefix('@') else {
-            resolved.insert(provider, value);
-            continue;
-        };
-        let path = resolve_prompt_path(path_str, base.as_deref());
-        let contents = std::fs::read_to_string(&path)
-            .map_err(|e| ConfigError::PromptFile(path.display().to_string(), e.to_string()))?;
-        resolved.insert(provider, contents);
-    }
-    config.system_prompt_overrides = resolved;
-    Ok(())
-}
-
-fn resolve_prompt_path(raw: &str, base: Option<&Path>) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
-    }
-    let path = PathBuf::from(raw);
-    if path.is_absolute() {
-        path
-    } else {
-        base.map(|b| b.join(&path)).unwrap_or(path)
-    }
 }
 
 /// The `[mesh.models]` tier keys one config file's text sets, in file order. Empty for a file
@@ -3785,23 +3665,6 @@ fn set_top_level_permission_mode(existing: &str, mode: &str) -> String {
     body
 }
 
-/// Persist a single keybind to `[keybinds.binds]` in the user config TOML, preserving all other keys.
-pub fn write_keybind(action: &str, combo: &KeyCombo) -> Result<PathBuf, ConfigError> {
-    let dir = config_dir().ok_or(ConfigError::NoConfigDir)?;
-    std::fs::create_dir_all(&dir).map_err(|e| ConfigError::Write(e.to_string()))?;
-    let path = dir.join("config.toml");
-    let mut doc = toml_write::load_doc(&path)?;
-    let binds = toml_write::table_at(&mut doc, &["keybinds", "binds"]);
-    let mut combo_t = toml_edit::InlineTable::new();
-    combo_t.insert("key", combo.key.as_str().into());
-    combo_t.insert("ctrl", combo.ctrl.into());
-    combo_t.insert("alt", combo.alt.into());
-    combo_t.insert("shift", combo.shift.into());
-    toml_write::put(binds, action, toml_edit::Item::Value(combo_t.into()));
-    toml_write::save_doc(&path, &doc)?;
-    Ok(path)
-}
-
 /// Append a `[[permissions.rules]]` allow entry for `tool` to the project `.forge/config.toml`.
 /// Creates the file (and `.forge/` dir) if absent. Idempotent at the file level — duplicate
 /// entries are harmless (first match wins in the permission broker).
@@ -3813,6 +3676,8 @@ pub fn append_allow_rule(tool: &str) -> std::io::Result<()> {
 /// every call of `tool`). Shell must always be scoped: a bare `allow = "*"` for shell approves
 /// every later command in that project, which is how 40 such rules once ended up auto-approving
 /// everything under `$HOME`.
+pub const RUNTIME_ALWAYS_REASON: &str = "user answered 'always' at runtime prompt";
+
 pub fn append_allow_rule_in(
     root: &std::path::Path,
     tool: &str,
@@ -3838,7 +3703,7 @@ pub fn append_allow_rule_in(
                 allow: Some(allow),
                 ask: None,
                 deny: None,
-                reason: None,
+                reason: Some(RUNTIME_ALWAYS_REASON.into()),
             },
         );
     }
@@ -3850,7 +3715,9 @@ pub fn append_allow_rule_in(
         let quoted: Vec<String> = patterns.iter().map(|p| format!("{p:?}")).collect();
         format!("[{}]", quoted.join(", "))
     };
-    let entry = format!("\n[[permissions.rules]]\ntool = {tool:?}\nallow = {allow}\n");
+    let entry = format!(
+        "\n[[permissions.rules]]\ntool = {tool:?}\nallow = {allow}\nreason = {RUNTIME_ALWAYS_REASON:?}\n"
+    );
     use std::io::Write;
     std::fs::OpenOptions::new()
         .create(true)
@@ -3861,6 +3728,7 @@ pub fn append_allow_rule_in(
 
 // ----------------------------------------------------------------------------------------------
 mod editor;
+mod editor_harness;
 mod endpoint_check;
 mod provider_registry;
 mod provider_reload;
@@ -3970,6 +3838,7 @@ pub fn search_provider_label(provider: &str) -> &'static str {
 /// Export keyring-stored search keys into the environment so the `web_search` tool (which
 /// reads `BRAVE_API_KEY`) sees them. Mirrors [`inject_provider_keys`]; best-effort.
 pub fn inject_search_keys() {
+    finish_warming_secrets();
     for (provider, var) in SEARCH_ENV_VARS {
         if std::env::var(var).is_ok() {
             continue;
@@ -4260,17 +4129,10 @@ pub fn delete_secret(key: &str) -> Result<bool, ConfigError> {
     secret_store::delete(key)
 }
 
-/// Make stored keys visible to the provider client (genai reads keys from the environment): for
-/// each known provider with no env var set, inject the PRIMARY stored key. Only the first key is
-/// injected — the keyring may hold a newline-separated list of several, and the env var must be a
-/// single key; the provider client rotates across the full list separately (see `api_keys`).
-/// Best-effort — providers without a stored key are simply left unset.
-pub fn inject_provider_keys() {
-    // Variables this function itself populated. Tracked so a re-run (a long-running session
-    // noticing `forge auth` in another terminal) can refresh or clear them, while a variable the
-    // user exported is never touched.
-    static INJECTED: std::sync::Mutex<std::collections::BTreeSet<String>> =
-        std::sync::Mutex::new(std::collections::BTreeSet::new());
+/// Every (provider, env var) pair a key can be injected for, and the providers whose secret has to
+/// be asked of the secret store because no environment variable already answers.
+fn provider_secret_lookups() -> (Vec<(&'static str, &'static str)>, Vec<&'static str>) {
+    use key_adoption::INJECTED;
     let injected = |var: &str| {
         INJECTED
             .lock()
@@ -4286,9 +4148,6 @@ pub fn inject_provider_keys() {
         .into_iter()
         .map(|a| (AZURE_NS, a.env_var.as_str()));
     let all: Vec<(&str, &str)> = native.chain(custom).chain(azure).collect();
-    // ~144 serial secret-store lookups (a D-Bus round trip each) cost 218 ms before the first
-    // frame. Ask for them in parallel; `secret_store::get` memoizes, so the loop below then only
-    // reads the cache.
     let to_lookup: Vec<&str> = all
         .iter()
         .filter(|(p, var)| {
@@ -4298,9 +4157,15 @@ pub fn inject_provider_keys() {
         })
         .map(|(p, _)| *p)
         .collect();
+    (all, to_lookup)
+}
+
+/// Read each provider's secret on up to eight threads. The read cache in `secret_store` keeps the
+/// answers, so whoever asks next gets them without another round trip.
+fn lookup_secrets_in_parallel(providers: &[&str]) {
     std::thread::scope(|scope| {
-        let per_thread = to_lookup.len().div_ceil(8).max(1);
-        for chunk in to_lookup.chunks(per_thread) {
+        let per_thread = providers.len().div_ceil(8).max(1);
+        for chunk in providers.chunks(per_thread) {
             scope.spawn(move || {
                 for provider in chunk {
                     let _ = secret_store::get(provider);
@@ -4308,6 +4173,67 @@ pub fn inject_provider_keys() {
             });
         }
     });
+}
+
+/// Start reading the stored provider and search-API secrets on a detached thread, so the
+/// round trips to the secret service overlap whatever the caller does before
+/// [`inject_provider_keys`] and its lookups find them cached. Reads only: nothing is injected, no
+/// environment variable is touched. Call it as early in a start-up as the process is allowed to
+/// spawn a thread.
+pub fn warm_provider_secrets() {
+    let spawned = std::thread::Builder::new()
+        .name("forge-secret-warm".into())
+        .spawn(|| {
+            let (_, mut lookups) = provider_secret_lookups();
+            lookups.extend(
+                SEARCH_ENV_VARS
+                    .iter()
+                    .filter(|(_, var)| std::env::var(var).is_err())
+                    .map(|(provider, _)| *provider),
+            );
+            lookup_secrets_in_parallel(&lookups);
+        });
+    if let Ok(handle) = spawned {
+        *WARMING_SECRETS.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+}
+
+static WARMING_SECRETS: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
+    std::sync::Mutex::new(None);
+
+/// Wait for [`warm_provider_secrets`] to finish. The injectors set environment variables, which
+/// must not overlap another thread's secret-service calls (they read the environment), so they
+/// wait here first; with the warm-up started early there is nothing left to wait for.
+fn finish_warming_secrets() {
+    let handle = WARMING_SECRETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(handle) = handle {
+        let _ = handle.join();
+    }
+}
+
+/// Make stored keys visible to the provider client (genai reads keys from the environment): for
+/// each known provider with no env var set, inject the PRIMARY stored key. Only the first key is
+/// injected — the keyring may hold a newline-separated list of several, and the env var must be a
+/// single key; the provider client rotates across the full list separately (see `api_keys`).
+/// Best-effort — providers without a stored key are simply left unset.
+pub fn inject_provider_keys() {
+    use key_adoption::INJECTED;
+    finish_warming_secrets();
+    let injected = |var: &str| {
+        INJECTED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(var)
+    };
+    let user_set = |var: &str| env_set(var) && !injected(var);
+    let (all, to_lookup) = provider_secret_lookups();
+    // ~144 serial secret-store lookups (a D-Bus round trip each) cost 218 ms before the first
+    // frame. Ask for them in parallel; `secret_store::get` memoizes, so the loop below then only
+    // reads the cache.
+    lookup_secrets_in_parallel(&to_lookup);
     for (provider, var) in all {
         // Keyless custom providers (local servers) carry an empty env_var — nothing to inject.
         if var.is_empty() || user_set(var) {
@@ -4339,11 +4265,11 @@ pub fn inject_provider_keys() {
             None => {}
         }
     }
+    key_adoption::mark_resolved();
 }
 
 #[cfg(test)]
 mod tests {
-
     #[test]
     fn tui_look_settings_default_to_auto_and_parse_from_toml() {
         let cfg = TuiConfig::default();
@@ -4428,6 +4354,9 @@ compact_model = "auto"
         assert_eq!(parsed.privacy, shipped.privacy);
         assert_eq!(parsed.preview, shipped.preview);
         assert_eq!(parsed.codemode, shipped.codemode);
+        assert!(parsed.harness.edit_errors && parsed.harness.arg_coercion);
+        assert!(!parsed.harness.read_shaping);
+        assert!(!parsed.harness.script_parallel && !parsed.harness.shell_autobackground);
         assert_eq!(parsed.pr, shipped.pr);
     }
 
@@ -4486,6 +4415,16 @@ models = {}
         .expect("a config without min_tier parses");
         assert_eq!(plain.mesh.min_tier, None);
         assert_eq!(Config::default().mesh.min_tier, None);
+    }
+
+    #[test]
+    fn push_escalation_defaults_to_three_minutes_and_zero_disables_it() {
+        let whole: Config =
+            toml::from_str("permission_mode = \"accept-edits\"\n[mesh]\nmodels = {}\n").unwrap();
+        assert_eq!(whole.remote.push_escalate_secs, 180);
+        assert_eq!(RemoteConfig::default().push_escalate_secs, 180);
+        let off: RemoteConfig = toml::from_str("push_escalate_secs = 0\n").unwrap();
+        assert_eq!(off.push_escalate_secs, 0);
     }
 
     #[test]
@@ -4877,104 +4816,6 @@ auto = "local"
     }
 
     #[test]
-    fn keybinds_default_has_all_actions() {
-        let kb = KeybindsConfig::default();
-        assert_eq!(kb.binds.len(), 23);
-        assert_eq!(
-            kb.binds["interrupt"],
-            KeyCombo {
-                key: "c".into(),
-                ctrl: true,
-                alt: false,
-                shift: false
-            }
-        );
-        assert_eq!(
-            kb.binds["copy_last"],
-            KeyCombo {
-                key: "c".into(),
-                ctrl: true,
-                alt: false,
-                shift: true
-            }
-        );
-        assert_eq!(
-            kb.binds["tier_up"],
-            KeyCombo {
-                key: "up".into(),
-                ctrl: true,
-                alt: false,
-                shift: false
-            }
-        );
-        assert_eq!(
-            kb.binds["help"],
-            KeyCombo {
-                key: "f1".into(),
-                ctrl: false,
-                alt: false,
-                shift: false
-            }
-        );
-        assert_eq!(
-            kb.binds["command_center"],
-            KeyCombo {
-                key: "k".into(),
-                ctrl: true,
-                alt: false,
-                shift: false
-            }
-        );
-    }
-
-    /// A partial `[keybinds.binds]` override in the user TOML must DEEP-MERGE over the serialized
-    /// defaults (keeping the other 21 binds), not replace the whole map. `write_keybind` writes a
-    /// single bind, so a replace would unbind everything else — this guards that regression.
-    #[test]
-    fn partial_keybind_override_deep_merges_over_defaults() {
-        use figment::providers::{Format, Toml};
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("c.toml");
-        std::fs::write(
-            &path,
-            "[keybinds.binds.toggle_reasoning]\nkey = \"x\"\nctrl = true\nalt = false\nshift = false\n",
-        )
-        .unwrap();
-        let fig = Figment::from(Serialized::defaults(Config::default())).merge(Toml::file(&path));
-        let cfg: Config = fig.extract().unwrap();
-        // The override took effect…
-        assert_eq!(cfg.keybinds.binds["toggle_reasoning"].key, "x");
-        // …and every other default bind survived the merge.
-        assert_eq!(cfg.keybinds.binds.len(), 23);
-        assert_eq!(cfg.keybinds.binds["interrupt"].key, "c");
-        assert_eq!(cfg.keybinds.binds["help"].key, "f1");
-    }
-
-    #[test]
-    fn legacy_ctrl_k_skip_binding_moves_to_shifted_chord() {
-        let mut keybinds = KeybindsConfig::default();
-        keybinds.binds.insert(
-            "skip_model".into(),
-            KeyCombo {
-                key: "k".into(),
-                ctrl: true,
-                alt: false,
-                shift: false,
-            },
-        );
-        migrate_legacy_keybinds(&mut keybinds);
-        assert_eq!(
-            keybinds.binds["skip_model"],
-            KeyCombo {
-                key: "k".into(),
-                ctrl: true,
-                alt: false,
-                shift: true,
-            }
-        );
-    }
-
-    #[test]
     fn config_leaves_discovers_scalars_and_skips_complex_sections() {
         let value = serde_json::to_value(Config::default()).unwrap();
         let mut leaves = Vec::new();
@@ -5065,14 +4906,8 @@ auto = "local"
     #[test]
     fn hook_matcher_filters_by_tool_name() {
         let mk = |m: Option<&str>| HookConfig {
-            event: HookEvent::PreToolUse,
-            kind: Default::default(),
             matcher: m.map(String::from),
-            command: "true".into(),
-            prompt: None,
-            model: None,
-            timeout_secs: 30,
-            cc_compat: false,
+            ..HookConfig::new(HookEvent::PreToolUse, "true")
         };
         assert!(mk(None).matches("shell"), "no matcher = all tools");
         assert!(mk(Some("*")).matches("anything"));
@@ -5484,6 +5319,32 @@ auto = "local"
     }
 
     #[test]
+    fn the_read_only_shell_auto_allow_is_on_by_default_and_the_setting_reaches_the_rules() {
+        let on = Config::default();
+        assert!(on.permissions.auto_allow_read_only_shell);
+        assert!(forge_types::auto_allow_read_only_shell_enabled(
+            &on.permission_rules()
+        ));
+
+        let off: Config = Figment::from(Serialized::defaults(Config::default()))
+            .merge(Toml::string(
+                "[permissions]\nauto_allow_read_only_shell = false",
+            ))
+            .extract()
+            .unwrap();
+        assert!(!off.permissions.auto_allow_read_only_shell);
+        let rules = off.permission_rules();
+        assert!(!forge_types::auto_allow_read_only_shell_enabled(&rules));
+        // The marker rule names no real tool, so it can never match (or deny) a call.
+        let marker = rules
+            .iter()
+            .find(|r| r.tool == forge_types::NO_AUTO_ALLOW_READ_ONLY_SHELL)
+            .unwrap();
+        assert_eq!(marker.source, RuleSource::Configured);
+        assert!(marker.tool.starts_with('@'));
+    }
+
+    #[test]
     fn builtin_denies_present_with_empty_config() {
         let rules = Config::default().permission_rules();
         assert!(
@@ -5656,7 +5517,7 @@ reason = "no privilege escalation"
             ]}]
         }});
         let hooks = cc_hooks_from_settings(&settings);
-        assert_eq!(hooks.len(), 3, "{hooks:?}");
+        assert_eq!(hooks.len(), 4, "{hooks:?}");
         assert_eq!(hooks[0].event, HookEvent::PermissionRequest);
         assert!(hooks[0].matches("shell"));
         let prompt = hooks.iter().find(|h| h.kind == HookKind::Prompt).unwrap();
@@ -5865,6 +5726,7 @@ reason = "no privilege escalation"
             separator: " | ".to_string(),
             extra_rows: vec![vec![StatuslineWidget::RepoName]],
             command: Some("~/.claude/statusline.sh".to_string()),
+            hide_sync_badge: false,
         };
         let serialized = toml::to_string(&cfg).unwrap();
         let parsed: StatuslineConfig = toml::from_str(&serialized).unwrap();
@@ -5888,10 +5750,24 @@ reason = "no privilege escalation"
             separator: default_sl_separator(),
             extra_rows: vec![],
             command: None,
+            hide_sync_badge: false,
         };
         let serialized = toml::to_string(&cfg).unwrap();
         let parsed: StatuslineConfig = toml::from_str(&serialized).unwrap();
         assert_eq!(parsed.left, cfg.left);
+    }
+
+    #[test]
+    fn the_sync_badge_is_automatic_until_listed_or_hidden() {
+        let mut cfg = StatuslineConfig::default();
+        assert!(cfg.auto_sync_badge());
+        cfg.hide_sync_badge = true;
+        assert!(!cfg.auto_sync_badge());
+        cfg.hide_sync_badge = false;
+        cfg.extra_rows = vec![vec![StatuslineWidget::AnywhereSync]];
+        assert!(!cfg.auto_sync_badge(), "a listed widget renders itself");
+        let parsed: StatuslineConfig = toml::from_str("left = []").unwrap();
+        assert!(!parsed.hide_sync_badge, "old configs keep the badge");
     }
 
     #[test]
@@ -6079,6 +5955,49 @@ reason = "no privilege escalation"
         assert!(qwencloud.seed_models.is_empty());
         // The native-provider collision was rejected (not added as a custom row).
         assert!(find("openai").is_none());
+    }
+
+    #[test]
+    fn subq_is_not_folded_at_the_global_ceiling_even_when_the_user_has_a_compact_cap_table() {
+        let owners_table = HashMap::from([("bedrock".to_string(), 1_000_000)]);
+        assert_eq!(
+            resolve_compact_cap(&owners_table, "subq::subq-savant-1.4"),
+            Some(3_200_000)
+        );
+        assert_eq!(resolve_compact_cap(&owners_table, "openai::gpt-5.6"), None);
+        // An explicit entry wins; `0` opts back out to the global ceiling.
+        let pinned = HashMap::from([("subq".to_string(), 500_000)]);
+        assert_eq!(
+            resolve_compact_cap(&pinned, "subq::subq-savant-1.4"),
+            Some(500_000)
+        );
+        let opted_out = HashMap::from([("subq".to_string(), 0)]);
+        assert_eq!(
+            resolve_compact_cap(&opted_out, "subq::subq-savant-1.4"),
+            None
+        );
+    }
+
+    #[test]
+    fn subq_is_built_in_and_the_owners_temporary_custom_block_does_not_duplicate_it() {
+        let cp = custom_provider("subq").expect("subq registered");
+        assert_eq!(cp.endpoint, "https://api.subq.ai/v1/");
+        assert_eq!(cp.env_var, "SUBQ_API_KEY");
+        assert!(!cp.free);
+        assert_eq!(cp.seed_models, &["subq-savant-1.4"]);
+        assert!(known_key_providers().any(|p| p == "subq"));
+
+        // The machine-local `[[providers.custom]] namespace = "subq"` block used before the
+        // built-in row existed: it loses to the built-in, leaving exactly one row.
+        let reg = build_custom_registry(&[RuntimeCustomProvider {
+            namespace: "subq".into(),
+            endpoint: "https://api.subq.ai/v1/".into(),
+            env_var: "SUBQ_API_KEY".into(),
+            free: false,
+            label: "".into(),
+            seed_models: vec!["subq-savant-1.4".into()],
+        }]);
+        assert_eq!(reg.iter().filter(|p| p.namespace == "subq").count(), 1);
     }
 
     #[test]

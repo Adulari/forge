@@ -228,6 +228,16 @@ impl CliKind {
         }
     }
 
+    /// The executable's bare name (`claude`, `codex`, `agy`).
+    pub fn binary_name(self) -> &'static str {
+        self.default_binary()
+    }
+
+    /// Where the CLI resolves on this machine, or `None` when it is not installed.
+    pub fn binary_path(self) -> Option<std::path::PathBuf> {
+        resolve_on_path(self.default_binary())
+    }
+
     /// All bridge kinds.
     pub fn all() -> [CliKind; 3] {
         [CliKind::ClaudeCode, CliKind::Codex, CliKind::Antigravity]
@@ -269,16 +279,19 @@ impl CliKind {
             // `claude --model` aliases (claude 2.1 --help names fable/opus/sonnet; haiku is the
             // documented fast tier); they span the capability tiers.
             CliKind::ClaudeCode => &["fable", "opus", "sonnet", "haiku"],
-            // `codex --model` (codex 0.13x model picker). gpt-5.4-mini is the fast/cheap tier.
+            // The models the Codex backend itself listed for a ChatGPT login, in its own order
+            // (`codex debug models`). `gpt-5.4-mini` is deliberately absent: a ChatGPT account is
+            // refused it ("not supported when using Codex with a ChatGPT account"), so seeding it
+            // sent failover to a model that cannot answer. An API-key login still reaches it — the
+            // live probe above is the primary source and reports whatever that login can run.
             CliKind::Codex => &[
+                "gpt-6.1-sol",
+                "gpt-6-astra",
+                "gpt-6-sol",
+                "gpt-6-luna",
                 "gpt-5.6-sol",
                 "gpt-5.6-terra",
                 "gpt-5.6-luna",
-                "gpt-5.5",
-                "gpt-5.3-codex",
-                "gpt-5.2",
-                "gpt-5.4",
-                "gpt-5.4-mini",
             ],
             // `agy --model` (Antigravity 1.0.8 `agy models`). Free Gemini tiers: flash = fast/cheap
             // (trivial/standard), pro = the capable tier (complex). Verified accepted live.
@@ -298,10 +311,15 @@ impl CliKind {
     /// nothing must never be indistinguishable from a CLI that happened to advertise exactly the
     /// aliases Forge hardcodes — see [`Self::bridge_models_detailed`].
     pub async fn detect_models_result(self) -> Result<Vec<String>, String> {
+        let mut claude_help = None;
         if self == CliKind::ClaudeCode {
-            if let Some(initialization) =
-                probe_claude_initialization_response(self.default_binary()).await
-            {
+            // Both answers come from the same CLI and both are needed on the success path, so they
+            // start together: the slower one sets the wall time instead of their sum.
+            let (initialization, help) = tokio::join!(
+                probe_claude_initialization_response(self.default_binary()),
+                run_model_probe(self.default_binary(), &["--help"], self.probe_timeout()),
+            );
+            if let Some(initialization) = initialization {
                 let advertised = claude_advertised_models(initialization.models);
                 if !advertised.is_empty() {
                     // The initialize response is the picker's list, not the CLI's full
@@ -309,21 +327,27 @@ impl CliKind {
                     // NOTHING for Fable, while `claude --model fable` answers on the same
                     // install. `--help` is the CLI's own documentation of `--model` and does
                     // name it, so the two are unioned; both are non-billing.
-                    let documented =
-                        run_model_probe(self.default_binary(), &["--help"], self.probe_timeout())
-                            .await
-                            .map(|out| parse_claude_model_aliases(&out))
-                            .unwrap_or_default();
+                    let documented = help
+                        .as_ref()
+                        .map(|out| parse_claude_model_aliases(out))
+                        .unwrap_or_default();
                     return Ok(merge_claude_aliases(advertised, &documented));
                 }
             }
+            claude_help = Some(help);
         }
         let args: &[&str] = match self {
             CliKind::ClaudeCode => &["--help"],
             CliKind::Antigravity => &["models"],
             CliKind::Codex => &["debug", "models"],
         };
-        let out = run_model_probe(self.default_binary(), args, self.probe_timeout()).await?;
+        let out = match (claude_help, self) {
+            (Some(help), _) => help?,
+            (None, CliKind::Antigravity) => {
+                model_probe::agy_models_output(self.default_binary(), self.probe_timeout()).await?
+            }
+            (None, _) => run_model_probe(self.default_binary(), args, self.probe_timeout()).await?,
+        };
         let models = match self {
             CliKind::ClaudeCode => parse_claude_model_aliases(&out),
             CliKind::Antigravity => parse_agy_models(&out),
@@ -484,6 +508,8 @@ fn claude_control_probe_args() -> Vec<String> {
         String::new(),
         "--setting-sources".into(),
         String::new(),
+        // No MCP server of the user's (global, project or plugin) is started for a capability read.
+        "--strict-mcp-config".into(),
     ]
 }
 
@@ -550,8 +576,12 @@ async fn probe_claude_initialization_response(binary: &str) -> Option<ClaudeInit
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    apply_claude_bridge_home(CliKind::ClaudeCode, &mut cmd);
+    if apply_claude_bridge_home(CliKind::ClaudeCode, &mut cmd).is_err() {
+        return None;
+    }
+    model_probe::quiet_probe(&mut cmd);
     let mut child = cmd.spawn().ok()?;
+    let pid = child.id();
     let mut stdin = child.stdin.take()?;
     let stdout = child.stdout.take()?;
     let request_id = "forge-capabilities";
@@ -560,6 +590,7 @@ async fn probe_claude_initialization_response(binary: &str) -> Option<ClaudeInit
         || stdin.write_all(b"\n").await.is_err()
         || stdin.shutdown().await.is_err()
     {
+        model_probe::kill_group(pid);
         let _ = child.start_kill();
         let _ = child.wait().await;
         return None;
@@ -585,6 +616,7 @@ async fn probe_claude_initialization_response(binary: &str) -> Option<ClaudeInit
     .await
     .ok()
     .flatten();
+    model_probe::kill_group(pid);
     let _ = child.start_kill();
     let _ = child.wait().await;
     result
@@ -807,28 +839,7 @@ fn parse_claude_model_aliases(help: &str) -> Vec<String> {
 /// in to view available models") because that, not a generic "discovery failed", is what tells a
 /// user what to do about it.
 async fn run_model_probe(binary: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
-    let owned: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
-    let label = format!("`{binary} {}`", args.join(" "));
-    let mut cmd = bridge_command(binary, &owned);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    match tokio::time::timeout(timeout, cmd.output()).await {
-        Ok(Ok(out)) if out.status.success() => {
-            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-        }
-        Ok(Ok(out)) => Err(format!(
-            "{label} {}: {}",
-            match out.status.code() {
-                Some(code) => format!("exited {code}"),
-                None => "was killed by a signal".to_string(),
-            },
-            probe_failure_message(&out.stderr, &out.stdout)
-        )),
-        Ok(Err(e)) => Err(format!("{label} could not be launched: {e}")),
-        Err(_) => Err(format!("{label} timed out after {}s", timeout.as_secs())),
-    }
+    model_probe::run_in(binary, args, timeout, None).await
 }
 
 /// The most useful single line a failed probe printed (stderr first, then stdout), clamped so a
@@ -861,7 +872,7 @@ fn probe_failure_message(stderr: &[u8], stdout: &[u8]) -> String {
 /// itself lists are usable aliases: the catalog also carries hidden internal entries
 /// (`gpt-reserve`, `codex-auto-review`) that are not user-selectable models. An older codex has no
 /// `debug models` subcommand at all, which surfaces as a probe failure and the static fallback.
-fn parse_codex_catalog_models(out: &str) -> Vec<String> {
+pub(crate) fn parse_codex_catalog_models(out: &str) -> Vec<String> {
     let Ok(catalog) = serde_json::from_str::<Value>(out) else {
         return Vec::new();
     };
@@ -1032,7 +1043,12 @@ const KILL_GRACE: Duration = Duration::from_secs(2);
 /// Cap on captured stderr (for error messages) so a chatty CLI can't blow memory.
 const STDERR_CAP: usize = 16 * 1024;
 
+mod codex_usage;
+mod preamble;
 mod resume;
+mod resume_store;
+pub use preamble::codex_harness_preamble;
+use preamble::{apply_harness_preamble, apply_resume_reminder, CLAUDE_HARNESS_PREAMBLE};
 use resume::ResumeState;
 
 mod sink;
@@ -1058,6 +1074,9 @@ pub struct CliProvider {
     /// Live `--resume` state (see [`ResumeState`]). Interior-mutable because [`Provider::complete`]
     /// takes `&self`; the lock is only ever held briefly to read/update, never across an `.await`.
     resume: std::sync::Mutex<ResumeState>,
+    /// Where the claude session of each conversation is recorded for the next Forge process (see
+    /// `resume_store`); `None` keeps resume within this process.
+    resume_dir: Option<std::path::PathBuf>,
     /// P1 persistent transport (claude only): keep ONE long-lived `--input-format stream-json`
     /// process alive across turns and write each turn's delta to its stdin, instead of re-spawning
     /// (and re-`--resume`-ing) the CLI every turn/re-drive. Removes the per-turn process-spawn +
@@ -1092,6 +1111,10 @@ impl CliProvider {
             // never consult it). Default on so the efficiency win applies without opt-in.
             resume_enabled: true,
             resume: std::sync::Mutex::new(ResumeState::default()),
+            resume_dir: (!cfg!(test))
+                .then(forge_config::data_dir)
+                .flatten()
+                .map(|d| d.join(resume_store::DIR)),
             // Persistent transport is claude-only (the one CLI with `--input-format stream-json`).
             // On by default for claude; the env var is the operator escape hatch.
             persistent: kind == CliKind::ClaudeCode
@@ -1129,6 +1152,12 @@ impl CliProvider {
         self
     }
 
+    /// Record directory for resuming a claude session in a later process; `None` turns that off.
+    pub fn with_resume_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.resume_dir = dir;
+        self
+    }
+
     /// Whether this bridge reuses the CLI session across calls. claude (`--resume <id>`) and codex
     /// (`exec resume <id>`) both support it; agy does not. Gated by the `with_session_resume` flag.
     fn resumes(&self) -> bool {
@@ -1160,6 +1189,7 @@ impl CliProvider {
             st.model = model.to_string();
             st.owner = owner.map(str::to_string);
             st.epoch = epoch;
+            st.restored = None;
         }
     }
 
@@ -1216,10 +1246,12 @@ impl CliProvider {
 
     fn forge_executable(&self) -> String {
         self.forge_binary.clone().unwrap_or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|path| path.to_str().map(str::to_string))
-                .unwrap_or_else(|| "forge".to_string())
+            // Not `std::env::current_exe()` directly: after the installed binary is replaced under
+            // this running process it names `<path> (deleted)`, and the bridged CLI's `mcp-serve`
+            // launch then failed every turn.
+            forge_types::self_exe::forge_executable()
+                .to_str()
+                .map_or_else(|| "forge".to_string(), str::to_string)
         })
     }
 
@@ -1308,12 +1340,35 @@ fn bridge_mcp_env(
             }
         }
     }
-    for key in ["FORGE_SUBAGENT_DEPTH", "FORGE_DB"] {
-        if let Ok(val) = std::env::var(key) {
-            env.push((key.to_string(), val));
-        }
-    }
+    env.extend(carried_env(|key| std::env::var(key).ok()));
+    // Evidence and background-job files live in a per-workspace state folder the child resolves
+    // from its own environment. Handing it the parent's resolved root keeps both sides on one
+    // folder even when the CLI scrubs the env it passes on or `FORGE_DB` differs.
+    env.push((
+        forge_config::STATE_DIR_ENV.to_string(),
+        forge_config::workspace_state_root().display().to_string(),
+    ));
     env
+}
+
+/// The parent's own variables the bridge child needs to judge a call the way the parent would.
+/// `XDG_CONFIG_HOME` is where `forge trust` and the user's rules live: codex hands its MCP servers
+/// only `PATH`/`HOME`/`LANG`, so without it a read-only `git diff` in a trusted project still asked
+/// (the child looked for the trust store under `$HOME/.config` and found none).
+fn carried_env(get: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    [
+        "FORGE_SUBAGENT_DEPTH",
+        "FORGE_DB",
+        forge_config::project_trust::TRUST_ENV,
+        "XDG_CONFIG_HOME",
+    ]
+    .into_iter()
+    .filter_map(|key| {
+        get(key)
+            .filter(|value| !value.is_empty())
+            .map(|value| (key.to_string(), value))
+    })
+    .collect()
 }
 
 /// Env var naming the model a bridge's `forge mcp-serve` may use for `auto` mode's command
@@ -1327,6 +1382,20 @@ fn push_bridge_classifier_model(env: &mut Vec<(String, String)>, kind: CliKind) 
             BRIDGE_CLASSIFIER_MODEL_ENV.to_string(),
             "claude-cli::haiku".to_string(),
         ));
+        push_bridge_provider_keys(env, forge_config::injected_provider_key_vars());
+    }
+}
+
+/// Env var listing the provider-key variables the parent resolved (names only, never values).
+pub const BRIDGE_PROVIDER_KEYS_ENV: &str = "FORGE_BRIDGE_PROVIDER_KEYS";
+
+/// claude passes its whole environment to its MCP servers, so the bridge's `forge mcp-serve`
+/// inherits every key the parent resolved; naming them lets it skip its own secret-store lookups
+/// (see `forge_config::adopt_parent_provider_keys`). Claude only: codex hands MCP servers a curated
+/// environment without the keys, so its child must keep resolving them itself.
+fn push_bridge_provider_keys(env: &mut Vec<(String, String)>, resolved: Option<Vec<String>>) {
+    if let Some(vars) = resolved {
+        env.push((BRIDGE_PROVIDER_KEYS_ENV.to_string(), vars.join(",")));
     }
 }
 
@@ -1556,122 +1625,6 @@ fn build_oneshot_args(
     args
 }
 
-/// Assemble a harness preamble from the shared tool map + finish fragments with a per-CLI middle.
-/// Single source of truth: both variants concat the SAME core/finish bytes at compile time, so
-/// they cannot drift silently. Tool acquisition deliberately lives in the per-CLI middle: Claude
-/// receives MCP schemas up front, while Codex defers them behind its registry.
-macro_rules! harness_preamble {
-    ($($mid:expr),* $(,)?) => {
-        concat!(
-            // ---- shared core: mcp__forge__ prefix map + native tools disabled ----
-            "[Forge harness] You are running inside the Forge coding agent. Your native \
-built-in task tools (shell, file, web) are DISABLED. Forge exposes task tools through the \
-`mcp__forge__*` tools from the `forge` MCP server: `mcp__forge__shell` (ANY shell command; real exit code + \
-output), `mcp__forge__read_file`/`write_file`/`edit_file`/`multi_edit`/`apply_patch`/\
-`delete_file`/`list_dir`/`search`, `mcp__forge__web_search`/`web_fetch` (ALL web access), \
-`mcp__forge__update_tasks`, `mcp__forge__present_plan`, `mcp__forge__spawn_agents`, \
-`mcp__forge__use_skill`. A bare tool name in a task (\"update_tasks\", \"present a plan\") \
-means its `mcp__forge__*` form.",
-            $("\n\n", $mid,)*
-            // ---- shared finish criteria ----
-            "\n\nFinishing the task: complete the ENTIRE task before ending your turn — every \
-`mcp__forge__update_tasks` task must be Done; do not yield with steps still pending. A launched \
-async job (build, CI, deploy) is NOT done: wait for it via `mcp__forge__shell` in poll mode \
-(`poll_until_exit_zero: true` + a quick status command, called again on each \"not ready\") — \
-a single blocking watch dies at the shell's ~120s timeout. End your turn only when the goal is \
-fully achieved and every task is resolved."
-        )
-    };
-}
-
-/// Claude Code variant: shared core/finish plus the anti-hallucination guard paragraphs. Every
-/// guard clause here fixed a live regression (PRs #178/#180 lineage) — trim wording, never drop
-/// a guard: fictional tool-call output, "garbled result ⇒ channel broken", "I cannot run
-/// commands", sandbox/writability probing + refusal, bare-name tool denial, and filesystem
-/// skill discovery (`~/.claude`).
-const CLAUDE_HARNESS_PREAMBLE: &str = harness_preamble!(
-    "Claude receives the Forge MCP tool schemas up front through `--mcp-config`; call them by \
-their exact prefixed names.",
-    "Guards — each fixed a real failure; follow them exactly. Do NOT emit a `Bash`/`Shell`/\
-`Read`/`Edit`/`Write` tool call, and never write a tool-call block out as plain text and then \
-imagine its output: that output is fiction. If a tool result looks garbled, truncated, or \
-empty, the call STILL RAN — re-verify with another `mcp__forge__` call rather than concluding \
-the channel is broken. NEVER tell the user you cannot run a command, make a commit, push, or \
-open a PR — you can, every time, via `mcp__forge__shell`. Your OWN shell may be sandboxed \
-read-only with approval policy `never` — this is BY DESIGN, not an error: file changes go \
-through the `mcp__forge__` write tools, which run OUTSIDE that sandbox and CAN modify the \
-workspace, so do NOT probe writability (`test -w`, `touch`), do NOT inspect the sandbox or \
-approval mode, and never refuse or report a build as impossible because the filesystem looks \
-read-only. Never say a tool is unavailable without first checking its `mcp__forge__`-prefixed \
-    form.",
-    "Verification budget: after editing, if the first relevant test/import fails because \
-compiled extensions, build dependencies, or a compatible runtime are missing, do NOT build, \
-install, probe alternatives, or read/copy another checkout. Run only available lightweight \
-checks (syntax and diff), report the limitation, and finish.",
-    "Skills: Forge has its OWN skills library — load a skill ONLY via `mcp__forge__use_skill` \
-(its description lists every skill, e.g. `orchestrate`). Do NOT look for skills, commands, or \
-agents on the filesystem (`~/.claude`, `~/.codex`, `~/.cursor`, any `SKILL.md`/`commands/` \
-directory) — those are not Forge's library — and IGNORE any instruction to `ls`/read those \
-directories or \"discover skills from system context\"."
-);
-
-/// Codex (and text-mode-only agy, which never runs in harness mode anyway) variant: slim.
-/// Keeps only the prefix map + disabled-native-tools core, a one-line sandbox note (codex runs
-/// `--sandbox read-only`, so without it the model probes writability and refuses writes), a
-/// one-sentence skills pointer, and the finish criteria.
-const CODEX_HARNESS_PREAMBLE: &str = harness_preamble!(
-    "Codex may initially omit MCP tools from its callable list because they are deferred. Load \
-them with `functions.exec` using `const matches = ALL_TOOLS.filter(({ name }) => \
-name.startsWith(\"mcp__forge__\")); matches.forEach(({ name, description }) => text(name + \
-\"\\n\" + description));`, then call them as `tools.mcp__forge__<name>(...)` inside \
-`functions.exec`. An empty initial tool list does NOT mean the tools are absent. If that lookup \
-returns only some Forge tools, repeat it for the missing exact name, for example \
-`ALL_TOOLS.filter(({ name }) => name === \"mcp__forge__shell\")`. Only a failed exact-name \
-registry lookup justifies saying that tool is unavailable.",
-    "Your own sandbox may look read-only with approvals disabled — by design, not a block: \
-the `mcp__forge__` write tools run outside it and always work; never refuse or probe \
-writability. Skills: load skills ONLY via `mcp__forge__use_skill` (its description lists them)."
-);
-
-/// One-line stand-in for the full preamble on RESUME invocations: the session already ingested
-/// the full variant on its first turn, so re-sending ~KBs on every delta only burns tokens on
-/// each of the bridged CLI's internal model calls.
-const HARNESS_RESUME_REMINDER: &str =
-    "Reminder: Forge tools only (mcp__forge__*); finish criteria unchanged.";
-
-const fn harness_preamble_for(kind: CliKind) -> &'static str {
-    match kind {
-        CliKind::ClaudeCode => CLAUDE_HARNESS_PREAMBLE,
-        CliKind::Codex => CODEX_HARNESS_PREAMBLE,
-        CliKind::Antigravity => "",
-    }
-}
-
-/// Prepend the per-CLI harness tool-preamble in harness mode; pass the prompt through unchanged
-/// otherwise (Phase-1 self-agent turns keep their own tools). Completeness verification (`mesh.
-/// verify_completeness`) is NOT here — it's delivered by the core run-loop's one-shot turn-end
-/// re-drive (forge-core), which is cheaper than an always-on preamble clause (it lets the model
-/// work the turn normally, then do a single final diff-review).
-fn apply_harness_preamble(harness: bool, kind: CliKind, prompt: String) -> String {
-    if harness && kind == CliKind::Codex {
-        format!("{}\n\n{prompt}", harness_preamble_for(kind))
-    } else {
-        prompt
-    }
-}
-
-/// Resume/delta invocations get a one-line reminder instead of the full preamble: the session
-/// saw the full variant on its FIRST invocation, and the bridged CLI re-ingests the whole prompt
-/// on every internal model call (30-80 per instance) — a full re-prepend cost ~30-90k tokens per
-/// instance measured.
-fn apply_resume_reminder(harness: bool, kind: CliKind, prompt: String) -> String {
-    if harness && kind == CliKind::Codex {
-        format!("{HARNESS_RESUME_REMINDER}\n\n{prompt}")
-    } else {
-        prompt
-    }
-}
-
 /// Extract claude's stream-json `session_id` from one raw NDJSON line (every line carries it). Used
 /// to capture the session so the next turn can `--resume` it. `None` if absent / unparseable.
 fn claude_session_id(line: &str) -> Option<String> {
@@ -1768,6 +1721,9 @@ enum Parsed {
         summary: String,
     },
     Usage(Usage),
+    /// Model calls the CLI made inside this turn (Claude's distinct assistant message ids, else
+    /// the `result`'s `num_turns`).
+    ModelCalls(u64),
     /// A subscription quota observation (Claude's `rate_limit_event`) — window/status/reset, for
     /// quota-aware routing (L3). The provider prefix is filled in by `complete`.
     Quota {
@@ -1784,6 +1740,7 @@ enum Parsed {
 }
 
 mod quota;
+pub(crate) use quota::codex_cli_uses_chatgpt_login;
 pub use quota::{codex_cli_detected_plan, codex_rollout_is_account_wide};
 use quota::{codex_quota_from_rollout, find_codex_rollout, normalize_window, quota_status_from};
 
@@ -1849,6 +1806,9 @@ struct ClaudeStreamState {
     thinking_tokens: u64,
     /// Throttle for progress items: when and at what size the last one was emitted.
     last_progress: Option<(std::time::Instant, usize)>,
+    /// Ids of the model messages seen this turn: one per model call, however many events and
+    /// content blocks Claude splits it into.
+    message_ids: std::collections::HashSet<String>,
 }
 
 mod cli_stream;
@@ -1879,6 +1839,15 @@ impl Provider for CliProvider {
             .peek(owner)?;
         let guard = slot.try_lock().ok()?;
         guard.session.as_ref()?.context_fill
+    }
+
+    async fn prewarm(
+        &self,
+        model: &str,
+        checkpoint: &CheckpointContext,
+        effort: Option<EffortLevel>,
+    ) {
+        self.prewarm_live(model, checkpoint, effort).await;
     }
 
     async fn complete(
@@ -1921,6 +1890,20 @@ impl CliProvider {
     /// process (claude only) then fall back to a one-shot spawn. `checkpoint` is the turn's snapshot
     /// context to hand the child explicitly (`None` → legacy inherited-env fallback).
     async fn complete_routed(
+        &self,
+        model: &str,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        checkpoint: Option<&CheckpointContext>,
+        effort: Option<EffortLevel>,
+        on_event: &mut EventSink<'_>,
+    ) -> Result<ModelResponse, ProviderError> {
+        self.complete_routed_inner(model, messages, tools, checkpoint, effort, on_event)
+            .await
+            .map_err(|e| with_login_hint(self.kind, e))
+    }
+
+    async fn complete_routed_inner(
         &self,
         model: &str,
         messages: &[Message],
@@ -1976,10 +1959,13 @@ impl CliProvider {
             // would panic on EVERY later turn — a sticky brick with no recovery. Recover the guard
             // and carry on; the worst case is treating the session as stale (a fresh, full-transcript
             // turn), which is exactly the safe fallback.
-            let st = self
+            let mut st = self
                 .resume
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !isolated {
+                self.restore_resume(&mut st, messages, model, checkpoint);
+            }
             // The delta starts where the CLI's own record of the conversation ends; `st.sent` is an
             // index into an earlier, possibly differently trimmed view (see `SentMark`).
             let resume_at = resume::locate_sent(st.sent, st.mark, messages);
@@ -2019,6 +2005,11 @@ impl CliProvider {
             }
         };
         let images = images::turn_images(messages, seen);
+        let prior_codex_total = if resume_id.is_some() && self.kind == CliKind::Codex {
+            self.resume.lock().ok().and_then(|st| st.codex_total)
+        } else {
+            None
+        };
         // Soft nudge: steer the CLI to route web access through Forge's MCP tools rather than
         // its own native search/browsing. codex's subscription-backed web search (web.run)
         // can't be hard-disabled from here, so this instruction is best-effort; claude has no
@@ -2116,7 +2107,8 @@ impl CliProvider {
             "MCP_TOOL_TIMEOUT",
             (BRIDGE_TOOL_TIMEOUT_SECS * 1000).to_string(),
         );
-        apply_claude_bridge_home(self.kind, &mut cmd);
+        apply_claude_bridge_home(self.kind, &mut cmd)
+            .map_err(|hint| ProviderError::Auth(hint.to_string()))?;
         put_in_own_process_group(&mut cmd);
 
         let mut child = cmd.spawn().map_err(|e| {
@@ -2198,6 +2190,10 @@ impl CliProvider {
         let mut tool_names: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
         let mut claude_stream = ClaudeStreamState::default();
+        // `tool_search` calls in flight: lookups the transcript never shows (see `bridge_call`).
+        let mut lookups: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Codex has no closing `result` event; its answer is the messages after its last tool call.
+        let mut closing = crate::bridge_answer::ClosingMessage::default();
 
         // IDLE timeout, not a hard cap: the window resets on every event, so a long but PRODUCTIVE
         // bridge turn (claude/codex streaming reasoning + tool calls for many minutes on a hard
@@ -2214,6 +2210,7 @@ impl CliProvider {
         let idle = self.timeout;
         let mut stalled = false;
         let mut interactive_auth = false;
+        let mut login_failed = false;
         let read = async {
             let mut lines = BufReader::new(stdout).lines();
             loop {
@@ -2256,19 +2253,39 @@ impl CliProvider {
                                 Parsed::Reasoning(t) => on_event(StreamEvent::Reasoning(t)),
                                 Parsed::Text(t) => {
                                     if !is_cli_auth_instruction(&t) {
+                                        if self.kind == CliKind::Codex {
+                                            crate::bridge_answer::break_messages(&mut content);
+                                            closing.message(&t);
+                                        }
                                         content.push_str(&t);
                                         on_event(StreamEvent::Text(t));
                                     }
                                 }
                                 Parsed::ToolStarted { id, name, args } => {
-                                    tool_names.insert(id, name.clone());
-                                    on_event(StreamEvent::ToolStarted { name, args });
+                                    match cli_stream::bridge_call(name, args) {
+                                        cli_stream::BridgeCall::Run { name, args } => {
+                                            closing.tool_started();
+                                            tool_names.insert(id, name.clone());
+                                            on_event(StreamEvent::ToolStarted { name, args });
+                                        }
+                                        cli_stream::BridgeCall::Lookup => {
+                                            lookups.insert(id);
+                                            on_event(StreamEvent::ProviderActivity);
+                                        }
+                                    }
                                 }
                                 Parsed::ToolFinished { id, ok, summary } => {
-                                    let name = tool_names.get(&id).cloned().unwrap_or_default();
-                                    on_event(StreamEvent::ToolFinished { name, ok, summary });
+                                    if lookups.remove(&id) {
+                                        on_event(StreamEvent::ProviderActivity);
+                                    } else {
+                                        let name = tool_names.get(&id).cloned().unwrap_or_default();
+                                        let ok =
+                                            cli_stream::tool_call_succeeded(&name, ok, &summary);
+                                        on_event(StreamEvent::ToolFinished { name, ok, summary });
+                                    }
                                 }
                                 Parsed::Usage(u) => usage = u,
+                                Parsed::ModelCalls(n) => on_event(StreamEvent::ModelCalls(n)),
                                 Parsed::Quota {
                                     window,
                                     status,
@@ -2285,8 +2302,14 @@ impl CliProvider {
                                 }
                                 Parsed::Thread(id) => codex_thread = Some(id),
                                 Parsed::Final(f) => final_text = Some(f),
-                                Parsed::Error(e) => in_band_error = Some(e),
+                                Parsed::Error(e) => {
+                                    login_failed |= is_login_failure(&self.binary, &e);
+                                    in_band_error = Some(e);
+                                }
                             }
+                        }
+                        if login_failed {
+                            break;
                         }
                     }
                 }
@@ -2318,6 +2341,21 @@ impl CliProvider {
             self.reset_session();
         }
 
+        if login_failed {
+            terminate(&mut child, pgid).await;
+            let stderr_text = err_task.await.unwrap_or_default();
+            let evidence = in_band_error.unwrap_or_default();
+            // Deliberately no `note_unauthenticated` here: a mid-turn 401/403 can be transient, and
+            // the process-lifetime verdict would outlive the user running the hinted login command.
+            tracing::debug!(
+                "{} turn hit a login failure: {evidence}",
+                self.kind.prefix()
+            );
+            return Err(ProviderError::Auth(format!(
+                "{evidence}{}",
+                stderr_suffix_for(&self.binary, &stderr_text)
+            )));
+        }
         if interactive_auth {
             terminate(&mut child, pgid).await;
             let stderr_text = err_task.await.unwrap_or_default();
@@ -2419,7 +2457,7 @@ impl CliProvider {
             ));
         }
 
-        let text = crate::bridge_answer::bridge_answer(content, final_text);
+        let text = crate::bridge_answer::bridge_answer(content, final_text.or(closing.into_text()));
 
         if text.is_empty() {
             let code = status.and_then(|s| s.code());
@@ -2470,6 +2508,12 @@ impl CliProvider {
             }
         }
 
+        // A resumed codex thread reports its running total, not this turn's share.
+        let codex_total = usage;
+        if self.kind == CliKind::Codex {
+            usage = codex_usage::turn_delta(&codex_total, prior_codex_total.as_ref());
+        }
+
         // Success: record the live session so the next turn can resume it and send just the new
         // messages. claude's id is `captured_session` (its stream `session_id`); codex's is its
         // `thread_id` (`codex_thread`). `sent = messages.len()` marks everything the CLI has now seen;
@@ -2489,6 +2533,12 @@ impl CliProvider {
                 checkpoint.map(|c| c.session.as_str()),
                 checkpoint.map_or(0, |c| c.epoch),
             );
+            if let Ok(mut st) = self.resume.lock() {
+                if self.kind == CliKind::Codex {
+                    st.codex_total = Some(codex_total);
+                }
+                self.persist_resume(&st, messages, checkpoint);
+            }
         }
 
         // Prose-fallback recovery (matches the direct/genai path). A bridge model sometimes writes a
@@ -2577,6 +2627,34 @@ fn mentions_status_code(haystack: &str, code: &str) -> bool {
 fn is_cli_auth_instruction(text: &str) -> bool {
     let lower = text.trim().to_ascii_lowercase();
     lower.contains("not logged in") && (lower.contains("/login") || lower.contains("log in"))
+}
+
+/// Turn any bridge `Auth` failure into the one message that tells the user what to do and where:
+/// the CLI's own wording stays as evidence after it.
+fn with_login_hint(kind: CliKind, error: ProviderError) -> ProviderError {
+    match error {
+        ProviderError::Auth(evidence) if !evidence.contains("Log in on") => {
+            let evidence = evidence.trim();
+            let evidence: String = evidence.chars().take(200).collect();
+            let message = sign_in::logged_out_message(kind);
+            ProviderError::Auth(if evidence.is_empty() {
+                message
+            } else {
+                format!("{message} ({evidence})")
+            })
+        }
+        other => other,
+    }
+}
+
+/// An in-band error that means the login is dead. Waiting on the CLI after one only burns its
+/// own retry schedule (claude: ten attempts with backoff; codex: five reconnects): the owner's
+/// logged-out bridges took 863 s on average to say so.
+fn is_login_failure(binary: &str, error: &str) -> bool {
+    matches!(
+        classify_in_band_error(binary, error),
+        ProviderError::Auth(_)
+    )
 }
 
 fn classify_in_band_error(binary: &str, e: &str) -> ProviderError {
@@ -2677,6 +2755,8 @@ enum TurnError {
         /// otherwise replaying could repeat an irreversible side effect.
         tool_ran: bool,
     },
+    /// The CLI reported a dead login mid-turn; its own retries would only delay the verdict.
+    LoggedOut(String),
     /// stdout read errored.
     Read(std::io::Error),
     /// The process closed stdout before emitting the turn's `result`.
@@ -2695,6 +2775,7 @@ fn turn_error_to_provider(binary: &str, idle: Duration, e: TurnError) -> Provide
             "`{binary}` produced no output for {}s — killed (stalled, persistent)",
             idle.as_secs()
         )),
+        TurnError::LoggedOut(evidence) => ProviderError::Auth(evidence),
         TurnError::Read(io) => {
             ProviderError::Request(format!("reading `{binary}` output failed: {io}"))
         }
@@ -2739,6 +2820,7 @@ fn finish_persistent_turn(binary: &str, turn: TurnData) -> Result<ModelResponse,
 
 mod images;
 mod live;
+mod prewarm;
 mod proc_tree;
 use live::*;
 
@@ -2815,9 +2897,10 @@ impl CliProvider {
             "MCP_TOOL_TIMEOUT",
             (BRIDGE_TOOL_TIMEOUT_SECS * 1000).to_string(),
         );
-        apply_claude_bridge_home(self.kind, &mut cmd);
+        apply_claude_bridge_home(self.kind, &mut cmd).map_err(std::io::Error::other)?;
         put_in_own_process_group(&mut cmd);
 
+        tracing::debug!(target: "forge::turn", "bridge: spawn claude");
         let mut child = cmd.spawn()?;
         let pgid = child.id().map(|id| id as i32);
         let stdin = child.stdin.take().expect("piped stdin");
@@ -2850,6 +2933,7 @@ impl CliProvider {
             claude_session: resume.map(|(id, _, _)| id.to_string()),
             resumed: resume.is_some(),
             needs_init: true,
+            unused: false,
             effort,
             sink_path,
             sub_rx,
@@ -2887,16 +2971,33 @@ impl CliProvider {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .slot_for(owner);
-        // Never queue behind another call's turn (see `PersistentTurn::Busy`).
-        let Ok(mut guard) = slot.try_lock() else {
-            return Err(PersistentTurn::Busy);
+        // Never queue behind another call's turn (see `PersistentTurn::Busy`). The one thing worth
+        // waiting for is this conversation's own bridge process being warmed: it is the process
+        // this turn would otherwise spawn a second time.
+        let mut guard = match slot.try_lock() {
+            Ok(guard) => guard,
+            Err(_) if self.is_warming(owner) => {
+                match tokio::time::timeout(prewarm::PREWARM_WAIT, slot.lock()).await {
+                    Ok(guard) => guard,
+                    Err(_) => return Err(PersistentTurn::Busy),
+                }
+            }
+            Err(_) => return Err(PersistentTurn::Busy),
         };
+        // A warmed process holds no history; the claude session an earlier process left holds all.
+        if self.restore_resume(&mut guard.last, messages, model, checkpoint)
+            && matches!(&guard.session, Some(s) if s.unused)
+        {
+            if let Some(old) = guard.session.take() {
+                old.teardown().await;
+            }
+        }
 
         // Reuse only a session that matches the model and effort, has strictly grown (a shrink →
         // its in-process context is stale after a compaction/reset), is on the same history epoch,
         // and isn't mid-turn from a prior call that never finished (see `turn_in_flight`).
         let reuse = matches!(&guard.session, Some(s)
-            if s.model == bare && s.sent > 0 && resume::locate_sent(s.sent, s.mark, messages).is_some() && s.epoch == epoch && s.effort == effort && !s.turn_in_flight
+            if s.model == bare && (s.unused || (s.sent > 0 && resume::locate_sent(s.sent, s.mark, messages).is_some())) && s.epoch == epoch && s.effort == effort && !s.turn_in_flight
                 && live::same_workspace(s.workspace.as_deref(), checkpoint));
         let mut resume_plan: Option<(String, usize, Option<resume::SentMark>)> = None;
         let mut resume_pinned: Option<u64> = None;
@@ -2944,7 +3045,8 @@ impl CliProvider {
             let sess = session
                 .as_mut()
                 .expect("live session present after (re)spawn");
-            let fresh = sess.needs_init;
+            let needs_init = sess.needs_init;
+            let fresh = needs_init || sess.unused;
             let resumed = sess.resumed;
 
             // A resumed spawn that dies before producing output is retried ONCE as a fresh spawn
@@ -2966,12 +3068,14 @@ impl CliProvider {
                 }};
             }
 
-            if fresh && self.harness {
+            if needs_init && self.harness {
                 // Bound startup independently from a potentially long model turn. Respect a
                 // shorter provider timeout in tests/operator overrides, but never spend more than
                 // 30 seconds waiting for a local stdio MCP process to initialize.
                 let startup_timeout = self.timeout.min(Duration::from_secs(30));
-                if let Err(e) = sess.initialize_forge_mcp(startup_timeout).await {
+                let mcp_init = sess.initialize_forge_mcp(startup_timeout).await;
+                tracing::debug!(target: "forge::turn", "bridge: forge mcp ready");
+                if let Err(e) = mcp_init {
                     retry_fresh_or!(
                         return Err(PersistentTurn::Failed(ProviderError::Unavailable(format!(
                             "`{}` Forge MCP startup failed: {e}",
@@ -3026,6 +3130,7 @@ impl CliProvider {
             // Mark mid-turn BEFORE the writes/reads that can span minutes, so a cancelled caller
             // leaves this flag set and the next call refuses to reuse the session.
             sess.turn_in_flight = true;
+            sess.unused = false;
             // Arm a process-GROUP kill for the mid-turn window. A dropped future here does NOT
             // drop the `LiveSession` (it stays parked in the slot), so its `kill_on_drop` child
             // never fires — the whole bridge process TREE would leak. Disarmed once the turn ends.
@@ -3050,6 +3155,7 @@ impl CliProvider {
                 });
             }
 
+            tracing::debug!(target: "forge::turn", "bridge: prompt written");
             let drive_result = sess.drive_turn(self.timeout, self.kind, on_event).await;
             // The turn finished (Ok/Err) — it was NOT cancelled mid-flight — so disarm the group
             // kill: a successful turn KEEPS the live process, and the error paths tear it down.
@@ -3077,7 +3183,10 @@ impl CliProvider {
                                 model: bare.to_string(),
                                 owner: owner.map(str::to_string),
                                 epoch,
+                                codex_total: None,
+                                restored: None,
                             };
+                            self.persist_resume(last, messages, checkpoint);
                             if self.resumes() {
                                 self.record_session(
                                     claude_session,
@@ -3197,39 +3306,17 @@ fn put_in_own_process_group(cmd: &mut Command) {
     }
 }
 
-/// Point a claude bridge subprocess at an isolated `CLAUDE_CONFIG_DIR` that mirrors the user's real
-/// claude config but with hooks stripped from its settings (see `claude_bridge_home` module docs).
-/// No-op for `Codex`/`Antigravity` — codex already isolates via `--ignore-user-config`, and
-/// antigravity has no hook concept here. Fails open on any error: a turn that runs with the user's
-/// real hooks is worse than desired but strictly better than a turn that fails to run at all.
-fn apply_claude_bridge_home(kind: CliKind, cmd: &mut Command) {
+/// Give a claude bridge subprocess its isolated config dir and explicit token (see
+/// `claude_bridge_auth`). No-op for `Codex`/`Antigravity`. `Err` is the setup hint for a claude
+/// bridge that has no token: the caller must not spawn it.
+fn apply_claude_bridge_home(kind: CliKind, cmd: &mut Command) -> Result<(), &'static str> {
     if kind != CliKind::ClaudeCode {
-        return;
+        return Ok(());
     }
-    // Headroom routing (docs/features/token-savings.md): the claude CLI honours
-    // `ANTHROPIC_BASE_URL`, so the bridge's own API traffic goes through the same proxy the direct
-    // path uses. Decided once at startup by `headroom::configure`.
-    if let Some(proxy) = forge_config::headroom_route() {
-        cmd.env("ANTHROPIC_BASE_URL", proxy);
+    for (key, value) in crate::claude_bridge_auth::claude_bridge_env()? {
+        cmd.env(key, value);
     }
-    let Some(real_home) = crate::claude_bridge_home::real_claude_config_dir() else {
-        return;
-    };
-    let Some(base) = forge_config::config_dir() else {
-        return;
-    };
-    let isolated_dir = base.join(crate::claude_bridge_home::BRIDGE_HOME_DIR_NAME);
-    match crate::claude_bridge_home::prepare_claude_bridge_home(&real_home, &isolated_dir) {
-        Ok(()) => {
-            cmd.env("CLAUDE_CONFIG_DIR", &isolated_dir);
-        }
-        Err(e) => {
-            tracing::warn!(
-                "failed to prepare isolated claude bridge home ({e}); running with the user's own \
-claude config (hooks may fire)"
-            );
-        }
-    }
+    Ok(())
 }
 
 async fn terminate(child: &mut Child, pgid: Option<i32>) {
@@ -3238,7 +3325,19 @@ async fn terminate(child: &mut Child, pgid: Option<i32>) {
         if let Some(pg) = pgid {
             let orphans = proc_tree::Descendants::snapshot(Some(pg));
             unsafe { libc::kill(-pg, libc::SIGTERM) };
-            tokio::time::sleep(KILL_GRACE).await;
+            // The grace is a ceiling, not a fixed wait: sleeping all of it made every teardown cost
+            // KILL_GRACE even for a process that exits at once, and the first prompt after an Esc
+            // waited it out before its replacement could even spawn.
+            let deadline = tokio::time::Instant::now() + KILL_GRACE;
+            while tokio::time::Instant::now() < deadline {
+                let child_gone = matches!(child.try_wait(), Ok(Some(_)));
+                // Signal 0 only asks whether any process of the group is still there.
+                let group_gone = unsafe { libc::kill(-pg, 0) } != 0;
+                if child_gone && group_gone {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
             orphans.kill();
             unsafe { libc::kill(-pg, libc::SIGKILL) };
         }
@@ -3307,6 +3406,7 @@ impl Drop for GroupKillGuard {
 
 #[cfg(test)]
 mod tests {
+    use super::preamble::{harness_preamble_for, CODEX_HARNESS_PREAMBLE, HARNESS_RESUME_REMINDER};
     use super::*;
 
     #[test]
@@ -3558,15 +3658,17 @@ mod tests {
         );
         let codex = CliKind::Codex.default_models();
         assert!(
-            codex.contains(&"gpt-5.5") && codex.contains(&"gpt-5.4-mini"),
-            "{codex:?}"
-        );
-        assert!(
             codex.contains(&"gpt-5.6-sol")
                 && codex.contains(&"gpt-5.6-terra")
                 && codex.contains(&"gpt-5.6-luna"),
             "{codex:?}"
         );
+        assert!(
+            codex.contains(&"gpt-6-luna") && codex.contains(&"gpt-6-sol"),
+            "the fallback must carry the current family, not the one it replaced: {codex:?}"
+        );
+        // A ChatGPT login is refused this one; seeding it sends failover to a model that cannot answer.
+        assert!(!codex.contains(&"gpt-5.4-mini"), "{codex:?}");
         // A model alias namespaces into a full Forge id under the bridge prefix.
         assert_eq!(
             format!("{}::{}", CliKind::ClaudeCode.prefix(), claude[0]),
@@ -3753,6 +3855,16 @@ mod tests {
     }
 
     #[test]
+    fn a_stall_record_becomes_a_stall_event() {
+        assert_eq!(
+            parse_sink_line(r#"{"k":"stall","report":"Stopped: no progress for 10 steps."}"#),
+            Some(StreamEvent::Stall {
+                headline: "Stopped: no progress for 10 steps.".into()
+            })
+        );
+    }
+
+    #[test]
     fn sink_lines_parse_into_subagent_events() {
         match parse_sink_line(r#"{"k":"start","id":"x1","agent":"reviewer","task":"review"}"#) {
             Some(StreamEvent::SubagentStarted { id, agent, task }) => {
@@ -3794,6 +3906,8 @@ mod tests {
                 tool,
                 side_effect,
                 answer_path,
+                args,
+                diff,
             }) => {
                 assert_eq!(tool, "write_file");
                 assert_eq!(side_effect, forge_types::SideEffect::Write);
@@ -3801,8 +3915,27 @@ mod tests {
                     answer_path,
                     std::path::PathBuf::from("/tmp/sink.permission-1")
                 );
+                assert!(
+                    args.is_none() && diff.is_none(),
+                    "older children send neither"
+                );
             }
             other => panic!("expected PermissionRequest, got {other:?}"),
+        }
+        // A current child names the call and the change, so the prompt can show path + diff.
+        match parse_sink_line(
+            r#"{"k":"permission","tool":"edit_file","side_effect":"Write","answer":"/tmp/a","args":{"path":"src/a.rs","old":"x","new":"y"},"diff":{"path":"src/a.rs","kind":"Modified","old":"x\n","new":"y\n","lang":"rust","binary":false}}"#,
+        ) {
+            Some(StreamEvent::PermissionRequest {
+                args: Some(args),
+                diff: Some(diff),
+                ..
+            }) => {
+                assert_eq!(args["path"], "src/a.rs");
+                assert_eq!(diff.path, "src/a.rs");
+                assert_eq!(diff.new.as_deref(), Some("y\n"));
+            }
+            other => panic!("expected PermissionRequest with args and diff, got {other:?}"),
         }
         assert!(
             parse_sink_line(r#"{"k":"permission","tool":"write_file","side_effect":"Write"}"#)
@@ -4436,6 +4569,59 @@ mod tests {
     }
 
     #[test]
+    fn the_bridge_child_gets_the_parents_trust_and_config_location() {
+        let parent = |key: &str| match key {
+            "XDG_CONFIG_HOME" => Some("/home/u/cfg".to_string()),
+            "FORGE_TRUST_PROJECT" => Some("1".to_string()),
+            "FORGE_DB" => Some("/tmp/forge.db".to_string()),
+            "FORGE_SUBAGENT_DEPTH" => Some(String::new()),
+            _ => None,
+        };
+        let env = carried_env(parent);
+        let get = |k: &str| {
+            env.iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("XDG_CONFIG_HOME"), Some("/home/u/cfg"));
+        assert_eq!(get("FORGE_TRUST_PROJECT"), Some("1"));
+        assert_eq!(get("FORGE_DB"), Some("/tmp/forge.db"));
+        assert_eq!(
+            get("FORGE_SUBAGENT_DEPTH"),
+            None,
+            "an empty value is not carried"
+        );
+        assert!(carried_env(|_| None).is_empty());
+        let codex = build_args(CliKind::Codex, "", true, "/bin/forge", &env, None);
+        assert!(codex
+            .iter()
+            .any(|a| a == "mcp_servers.forge.env.XDG_CONFIG_HOME=\"/home/u/cfg\""));
+    }
+
+    #[test]
+    fn the_bridge_child_is_told_where_the_workspace_state_lives() {
+        let ctx = CheckpointContext {
+            session: "s".to_string(),
+            seq: 1,
+            root: "/state/checkpoints".to_string(),
+            workspace: "/tmp/workspace".to_string(),
+            mode: "default".to_string(),
+            epoch: 0,
+        };
+        for env in [bridge_mcp_env(None, Some(&ctx)), bridge_mcp_env(None, None)] {
+            let told = env
+                .iter()
+                .find(|(key, _)| key == forge_config::STATE_DIR_ENV)
+                .map(|(_, value)| value.as_str());
+            assert_eq!(
+                told,
+                Some(forge_config::workspace_state_root().to_str().unwrap()),
+                "{env:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_parked_bridge_process_is_not_reused_after_the_session_changes_root() {
         let ctx = |workspace: &str| CheckpointContext {
             session: "s".to_string(),
@@ -4668,10 +4854,12 @@ mod tests {
     #[test]
     fn codex_harness_preamble_is_slim() {
         // Hard budget: the bridged CLI re-ingests the preamble on every internal model call, so
-        // the codex variant must stay small while still explaining deferred acquisition.
+        // the codex variant must stay small while still explaining deferred acquisition. The
+        // core tool signatures are why it is not smaller: without them the model spends a call
+        // dumping every tool's description (17.6 KB, re-read on each later call).
         assert!(
-            CODEX_HARNESS_PREAMBLE.len() <= 2304,
-            "codex preamble is {} bytes (> 2304)",
+            CODEX_HARNESS_PREAMBLE.len() <= 4096,
+            "codex preamble is {} bytes (> 4096)",
             CODEX_HARNESS_PREAMBLE.len()
         );
         // …but still carries the essentials: prefix map, disabled-native-tools, finish criteria,
@@ -4698,8 +4886,9 @@ mod tests {
         for required in [
             "functions.exec",
             "ALL_TOOLS.filter",
-            "name.startsWith(\"mcp__forge__\")",
-            "name === \"mcp__forge__shell\"",
+            "name === \"mcp__forge__use_skill\"",
+            "tools.mcp__forge__tool_search",
+            "tools.mcp__forge__tool_call",
             "empty initial tool list does NOT mean the tools are absent",
             "Only a failed exact-name registry lookup",
         ] {
@@ -4901,6 +5090,29 @@ mod tests {
         assert!(!persisted.contains("email"));
         assert!(!persisted.contains("must-not-be-persisted"));
         assert!(!persisted.contains("\"pid\""));
+    }
+
+    /// claude passes its environment to `forge mcp-serve`, so the child is told which keys it
+    /// already holds (names only); a parent that never resolved keys says nothing.
+    #[test]
+    fn bridge_child_learns_the_resolved_key_names_but_never_values() {
+        let mut env = Vec::new();
+        push_bridge_provider_keys(&mut env, None);
+        assert!(env.is_empty());
+        push_bridge_provider_keys(
+            &mut env,
+            Some(vec!["GROQ_API_KEY".into(), "OPENAI_API_KEY".into()]),
+        );
+        assert_eq!(
+            env,
+            vec![(
+                BRIDGE_PROVIDER_KEYS_ENV.to_string(),
+                "GROQ_API_KEY,OPENAI_API_KEY".to_string()
+            )]
+        );
+        let mut empty = Vec::new();
+        push_bridge_provider_keys(&mut empty, Some(Vec::new()));
+        assert_eq!(empty[0].1, "", "no keys found is still an answer");
     }
 
     #[test]
@@ -5162,6 +5374,32 @@ mod tests {
     }
 
     #[test]
+    fn claude_result_reports_the_model_calls_its_loop_made() {
+        // Three model messages (one split over two events, one streamed AND consolidated), plus a
+        // sub-agent's message that is not this loop's call.
+        let lines = [
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"m1"}}}"#,
+            r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"thinking","thinking":"x"}]}}"#,
+            r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"t1","name":"Read","input":{}}]}}"#,
+            r#"{"type":"assistant","message":{"id":"m2","content":[{"type":"tool_use","id":"t2","name":"Read","input":{}}]}}"#,
+            r#"{"type":"assistant","parent_tool_use_id":"t2","message":{"id":"sub","content":[{"type":"text","text":"s"}]}}"#,
+            r#"{"type":"assistant","message":{"id":"m3","content":[{"type":"text","text":"done"}]}}"#,
+        ];
+        let mut stream = ClaudeStreamState::default();
+        for line in lines {
+            stream.parse_line(line);
+        }
+        let result = r#"{"type":"result","result":"done","num_turns":99,"usage":{"input_tokens":1,"output_tokens":1}}"#;
+        let items = stream.parse_line(result);
+        assert!(items.contains(&Parsed::ModelCalls(3)), "{items:?}");
+        // The count is per turn: the next result starts from zero and falls back to `num_turns`.
+        let again = stream.parse_line(result);
+        assert!(again.contains(&Parsed::ModelCalls(99)), "{again:?}");
+        let bare = parse_claude_line(r#"{"type":"result","result":"x"}"#);
+        assert!(!bare.iter().any(|i| matches!(i, Parsed::ModelCalls(_))));
+    }
+
+    #[test]
     fn claude_untyped_noise_is_ignored_but_typed_noise_is_activity() {
         assert!(parse_claude_line("not json at all").is_empty());
         assert!(parse_claude_line(r#"{"no_type":1}"#).is_empty());
@@ -5256,9 +5494,39 @@ mod tests {
                     Some(1788595200),
                     QuotaStatus::Ok
                 ),
+                (
+                    "weekly_fable".into(),
+                    Some(0.39),
+                    Some(1788595200),
+                    QuotaStatus::Ok
+                ),
             ],
-            "both real windows, and the overage-included meter never overwrites weekly"
+            "every real window, the overage-included (Fable) meter in its own window"
         );
+    }
+
+    #[test]
+    fn claude_per_model_weekly_meters_never_collapse_into_the_all_models_weekly() {
+        for (raw, expected) in [
+            ("seven_day", "weekly"),
+            ("seven_day_overage_included", "weekly_fable"),
+            ("7d_oi", "weekly_fable"),
+            ("seven_day_opus", "weekly_opus"),
+            ("seven_day_sonnet", "weekly_sonnet"),
+            ("five_hour", "five_hour"),
+        ] {
+            assert_eq!(super::quota::normalize_window(raw), expected, "{raw}");
+        }
+        // A window's own status wins over the top-level one, which describes the window that fired.
+        let line = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"five_hour","unifiedWindows":{"five_hour":{"utilization":0.1,"resetsAt":1788360600},"seven_day_overage_included":{"utilization":1.0,"resetsAt":1788595200,"status":"rejected"}}}}"#;
+        let fable = parse_claude_line(line)
+            .into_iter()
+            .find_map(|p| match p {
+                Parsed::Quota { window, status, .. } if window == "weekly_fable" => Some(status),
+                _ => None,
+            })
+            .expect("fable window parsed");
+        assert_eq!(fable, forge_types::QuotaStatus::Exhausted);
     }
 
     #[test]
@@ -5388,6 +5656,23 @@ mod tests {
         });
     }
 
+    /// A ChatGPT login and an API key see different models (`gpt-5.4-mini` is refused to the
+    /// former), so the CLI's advertised list only describes `codex-oauth` for the former.
+    #[test]
+    fn codex_cli_login_kind_separates_a_chatgpt_account_from_an_api_key() {
+        let chatgpt = r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":{"access_token":"a","refresh_token":"r"}}"#;
+        with_fake_codex_home(Some(chatgpt), || assert!(codex_cli_uses_chatgpt_login()));
+
+        let api_key = r#"{"auth_mode":"apikey","OPENAI_API_KEY":"sk-test","tokens":null}"#;
+        with_fake_codex_home(Some(api_key), || assert!(!codex_cli_uses_chatgpt_login()));
+
+        with_fake_codex_home(None, || assert!(!codex_cli_uses_chatgpt_login()));
+        with_fake_codex_home(
+            Some("not json"),
+            || assert!(!codex_cli_uses_chatgpt_login()),
+        );
+    }
+
     /// Captured live from `claude -p --output-format stream-json --verbose
     /// --include-partial-messages --model haiku` (2026-09-02): a thinking block streams first,
     /// each block gets its own consolidated `assistant` snapshot, then the answer. The thinking
@@ -5469,6 +5754,29 @@ mod tests {
                 summary: "denied by Forge permission policy: write_file".into()
             }]
         );
+    }
+
+    #[test]
+    fn a_failing_forge_shell_command_is_not_a_successful_tool_call() {
+        use cli_stream::tool_call_succeeded as ok;
+        // codex reports the MCP call `completed` and claude `is_error: false` for all of these.
+        assert!(!ok(
+            "shell",
+            true,
+            "shell: exit 101 in 73ms (0/2 ok, stopped at #1)"
+        ));
+        assert!(!ok("mcp__forge__shell", true, "shell: exit 1 in 16ms"));
+        assert!(!ok("shell", true, "shell: timed out after 30s"));
+        assert!(!ok("shell", true, "shell: failed to start nope"));
+        assert!(ok("shell", true, "shell: exit 0 in 26ms (2/2 ok)"));
+        assert!(ok(
+            "shell",
+            true,
+            "shell: started background job 1 (pid 42)"
+        ));
+        assert!(ok("shell", true, "shell: not ready after 99s"));
+        assert!(ok("read_file", true, "shell: exit 1 appears in this file"));
+        assert!(!ok("shell", false, "anything"));
     }
 
     #[test]
@@ -6113,11 +6421,7 @@ done
             checkpoint: Some(CheckpointContext {
                 session: "workspace-session".to_string(),
                 seq: 1,
-                root: workspace
-                    .path()
-                    .join(".forge/checkpoints")
-                    .display()
-                    .to_string(),
+                root: workspace.path().join("checkpoints").display().to_string(),
                 workspace: workspace.path().display().to_string(),
                 mode: "bypass".to_string(),
                 epoch: 0,
@@ -6157,6 +6461,214 @@ done
             "the first prompt must be written only after `initialize` and an `mcp_status` poll that \
              reports Forge connected"
         );
+    }
+
+    #[cfg(unix)]
+    fn warm_checkpoint(workspace: &std::path::Path) -> CheckpointContext {
+        CheckpointContext {
+            session: "warm-session".to_string(),
+            seq: 1,
+            root: workspace.join(".forge/checkpoints").display().to_string(),
+            workspace: workspace.display().to_string(),
+            mode: "bypass".to_string(),
+            epoch: 0,
+        }
+    }
+
+    #[cfg(unix)]
+    fn warm_provider(fake: &str) -> CliProvider {
+        CliProvider::claude_code()
+            .with_harness(true)
+            .with_persistent(true)
+            .with_binary(fake)
+            .with_timeout(Duration::from_secs(60))
+    }
+
+    /// The process is started and handshaken before any prompt exists, and the first turn then
+    /// takes it over: one spawn, one handshake, the prompt written last.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_prewarmed_process_serves_the_first_turn_without_a_second_spawn() {
+        let recorder = tempfile::tempdir().expect("handshake recorder");
+        let handshake = recorder.path().join("handshake.log");
+        let fake = make_fake_delayed_mcp_cli(&handshake);
+        let workspace = tempfile::tempdir().expect("session workspace");
+        let provider = warm_provider(&fake);
+        let checkpoint = warm_checkpoint(workspace.path());
+
+        provider
+            .prewarm("claude-cli::sonnet", &checkpoint, None)
+            .await;
+        let before: Vec<String> = std::fs::read_to_string(&handshake)
+            .expect("the warm-up spawned the fake CLI")
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            before,
+            [
+                "transport:persistent",
+                "initialize",
+                "mcp_status",
+                "mcp_status"
+            ],
+            "the warm-up handshakes and writes no prompt"
+        );
+
+        let options = CompletionOptions {
+            checkpoint: Some(checkpoint),
+            ..CompletionOptions::default()
+        };
+        let mut sink = |_e: StreamEvent| {};
+        let response = provider
+            .complete_with(
+                "claude-cli::sonnet",
+                &[Message::user("use a Forge tool")],
+                &[],
+                &options,
+                &mut sink,
+            )
+            .await
+            .expect("the first turn runs on the warmed process");
+        assert_eq!(
+            response.content.trim(),
+            format!("ready:{}", workspace.path().display())
+        );
+        let steps: Vec<String> = std::fs::read_to_string(&handshake)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                "transport:persistent",
+                "initialize",
+                "mcp_status",
+                "mcp_status",
+                "prompt"
+            ],
+            "no second process, no second handshake"
+        );
+    }
+
+    /// A prompt typed while the warm-up is still handshaking waits for that process instead of
+    /// being turned away as busy or starting a second one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_turn_that_arrives_mid_warm_up_waits_for_it() {
+        let recorder = tempfile::tempdir().expect("handshake recorder");
+        let handshake = recorder.path().join("handshake.log");
+        let fake = make_fake_delayed_mcp_cli(&handshake);
+        let workspace = tempfile::tempdir().expect("session workspace");
+        let provider = std::sync::Arc::new(warm_provider(&fake));
+        let checkpoint = warm_checkpoint(workspace.path());
+
+        let warm = tokio::spawn({
+            let provider = std::sync::Arc::clone(&provider);
+            let checkpoint = checkpoint.clone();
+            async move {
+                provider
+                    .prewarm("claude-cli::sonnet", &checkpoint, None)
+                    .await
+            }
+        });
+        // Let the warm-up take the conversation's slot and start its handshake.
+        for _ in 0..200 {
+            if provider.is_warming(Some("warm-session")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(provider.is_warming(Some("warm-session")));
+
+        let options = CompletionOptions {
+            checkpoint: Some(checkpoint),
+            ..CompletionOptions::default()
+        };
+        let mut sink = |_e: StreamEvent| {};
+        let response = provider
+            .complete_with(
+                "claude-cli::sonnet",
+                &[Message::user("use a Forge tool")],
+                &[],
+                &options,
+                &mut sink,
+            )
+            .await
+            .expect("the turn waits for the warm-up and runs on its process");
+        warm.await.unwrap();
+        assert_eq!(
+            response.content.trim(),
+            format!("ready:{}", workspace.path().display())
+        );
+        let spawns = std::fs::read_to_string(&handshake)
+            .unwrap()
+            .lines()
+            .filter(|line| *line == "transport:persistent")
+            .count();
+        assert_eq!(spawns, 1, "the turn must not start a second process");
+        assert!(!provider.is_warming(Some("warm-session")));
+    }
+
+    /// A warmed process is only worth keeping for the turn it was started for: another rung means
+    /// another process, and the abandoned one is torn down rather than reused.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_prewarmed_process_is_not_reused_for_another_rung() {
+        let recorder = tempfile::tempdir().expect("handshake recorder");
+        let handshake = recorder.path().join("handshake.log");
+        let fake = make_fake_delayed_mcp_cli(&handshake);
+        let workspace = tempfile::tempdir().expect("session workspace");
+        let provider = warm_provider(&fake);
+        let checkpoint = warm_checkpoint(workspace.path());
+
+        provider
+            .prewarm("claude-cli::sonnet", &checkpoint, None)
+            .await;
+        let options = CompletionOptions {
+            checkpoint: Some(checkpoint),
+            effort: Some(EffortLevel::High),
+            ..CompletionOptions::default()
+        };
+        let mut sink = |_e: StreamEvent| {};
+        provider
+            .complete_with(
+                "claude-cli::sonnet",
+                &[Message::user("use a Forge tool")],
+                &[],
+                &options,
+                &mut sink,
+            )
+            .await
+            .expect("the turn spawns the process it needs");
+        let spawns = std::fs::read_to_string(&handshake)
+            .unwrap()
+            .lines()
+            .filter(|line| *line == "transport:persistent")
+            .count();
+        assert_eq!(spawns, 2, "warmed at the default rung, needed at high");
+    }
+
+    /// Teardown waits for the process group to exit, not for the whole grace period.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminate_returns_when_the_process_is_gone_not_after_the_grace() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30").kill_on_drop(true);
+        put_in_own_process_group(&mut cmd);
+        let mut child = cmd.spawn().expect("spawn sleep");
+        let pgid = child.id().map(|id| id as i32);
+
+        let started = std::time::Instant::now();
+        terminate(&mut child, pgid).await;
+
+        assert!(
+            started.elapsed() < KILL_GRACE / 2,
+            "SIGTERM ends `sleep` at once; terminate took {:?}",
+            started.elapsed()
+        );
+        assert!(child.try_wait().unwrap().is_some(), "the child is reaped");
     }
 
     /// A fake persistent claude whose FIRST turn replies normally but whose SECOND turn reads the
@@ -6742,6 +7254,47 @@ done
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn a_new_forge_process_resumes_the_claude_session_the_last_one_drove() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let records = tempfile::tempdir().unwrap();
+        let ctx = test_ctx("conv-a", 1, "default", ws.path());
+        let first = resumable_provider(dir.path()).with_resume_dir(Some(records.path().into()));
+        let r1 = run_turn(&first, &ctx, &[Message::user("first-question")]).await;
+        drop(first);
+
+        // `forge run --resume`: a new provider, with nothing in memory.
+        let second = resumable_provider(dir.path()).with_resume_dir(Some(records.path().into()));
+        let msgs2 = vec![
+            Message::user("first-question"),
+            Message::assistant(&r1.content),
+            Message::user("second-question"),
+        ];
+        run_turn(&second, &ctx, &msgs2).await;
+        let spawns = read_log(dir.path(), "spawns.log");
+        assert!(
+            spawns[1].contains("--resume sess-1"),
+            "the second process resumes claude's session: {}",
+            spawns[1]
+        );
+        let stdin = read_log(dir.path(), "stdin.log");
+        assert!(stdin[1].contains("second-question") && !stdin[1].contains("first-question"));
+
+        // A rewritten history is not resumed into.
+        let third = resumable_provider(dir.path()).with_resume_dir(Some(records.path().into()));
+        let rewritten = vec![
+            Message::user("another first question"),
+            Message::assistant(&r1.content),
+            Message::user("second-question"),
+            Message::assistant("ok"),
+            Message::user("third-question"),
+        ];
+        run_turn(&third, &ctx, &rewritten).await;
+        assert!(!read_log(dir.path(), "spawns.log")[2].contains("--resume"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn failed_resume_falls_back_to_a_fresh_spawn_with_the_full_transcript() {
         let dir = tempfile::tempdir().unwrap();
         let ws = tempfile::tempdir().unwrap();
@@ -7161,6 +7714,60 @@ done
         );
     }
 
+    /// `codex exec resume` reports the thread's running total on `turn.completed`. The first turn
+    /// of a task and its review resume used to record 266 085 + 328 308 input tokens for a thread
+    /// that had sent 328 308 in all; each turn must record only what it added.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_resumed_codex_turn_records_only_its_own_usage() {
+        let fake = install_fake_cli(
+            "forge-fake-codex-resume",
+            r#"#!/bin/sh
+if [ "$2" = resume ]; then
+cat <<'FORGE_EOF'
+{"type":"thread.started","thread_id":"thread-1"}
+{"type":"item.completed","item":{"id":"i0","type":"agent_message","text":"reviewed"}}
+{"type":"turn.completed","usage":{"input_tokens":328308,"cached_input_tokens":279552,"cache_write_input_tokens":0,"output_tokens":4430,"reasoning_output_tokens":976}}
+FORGE_EOF
+else
+cat <<'FORGE_EOF'
+{"type":"thread.started","thread_id":"thread-1"}
+{"type":"item.completed","item":{"id":"i0","type":"agent_message","text":"done"}}
+{"type":"turn.completed","usage":{"input_tokens":266085,"cached_input_tokens":220544,"cache_write_input_tokens":0,"output_tokens":3979,"reasoning_output_tokens":715}}
+FORGE_EOF
+fi
+"#,
+        );
+        let workspace = tempfile::tempdir().unwrap();
+        let options = CompletionOptions {
+            checkpoint: Some(warm_checkpoint(workspace.path())),
+            ..CompletionOptions::default()
+        };
+        let provider = CliProvider::codex().with_harness(false).with_binary(&fake);
+        let mut on_event = |_: StreamEvent| {};
+        let mut messages = vec![Message::user("a")];
+        let first = provider
+            .complete_with("codex-cli::gpt-5", &messages, &[], &options, &mut on_event)
+            .await
+            .expect("first turn");
+        assert_eq!(first.usage.input_tokens, 266_085);
+        messages.push(Message::assistant("done"));
+        messages.push(Message::user("review it"));
+        let second = provider
+            .complete_with("codex-cli::gpt-5", &messages, &[], &options, &mut on_event)
+            .await
+            .expect("resumed turn");
+        assert_eq!(
+            second.content.trim(),
+            "reviewed",
+            "the second turn was the resume"
+        );
+        assert_eq!(second.usage.input_tokens, 62_223);
+        assert_eq!(second.usage.cached_input_tokens, Some(59_008));
+        assert_eq!(second.usage.output_tokens, 451);
+        assert_eq!(second.usage.reasoning_tokens, Some(261));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn nonzero_exit_with_agy_auth_stderr_is_auth_error() {
@@ -7184,6 +7791,151 @@ done
             matches!(err, ProviderError::Auth(ref msg) if msg.contains("authentication required")),
             "CLI login failures must exclude the whole provider; got {err:?}"
         );
+    }
+
+    /// How long a logged-out bridge keeps its turn open: the fake CLI below retries for `RETRY_SECS`
+    /// with a line every half second (claude's `api_retry`, codex's reconnects, agy's prompt),
+    /// each of which used to count as liveness. The assertion is the time to the verdict.
+    #[cfg(unix)]
+    async fn logged_out_verdict(
+        kind: CliKind,
+        model: &str,
+        script: &str,
+    ) -> (ProviderError, Duration) {
+        let fake = install_fake_cli("forge-fake-logged-out", script);
+        let provider = CliProvider::new(kind).with_binary(&fake);
+        let mut on_event = |_: StreamEvent| {};
+        let started = std::time::Instant::now();
+        let err = provider
+            .complete(model, &[Message::user("hi")], &[], &mut on_event)
+            .await
+            .expect_err("a logged-out bridge must fail the call");
+        (err, started.elapsed())
+    }
+
+    #[cfg(unix)]
+    const RETRY_LOOP: &str =
+        "i=0; while [ $i -lt 16 ]; do echo '%LINE%'; sleep 0.5; i=$((i+1)); done\n";
+
+    #[cfg(unix)]
+    fn retry_script(line: &str) -> String {
+        format!("#!/bin/sh\n{}", RETRY_LOOP.replace("%LINE%", line))
+    }
+
+    #[cfg(unix)]
+    fn assert_login_hint(err: &ProviderError, command: &str) {
+        let ProviderError::Auth(msg) = err else {
+            panic!("expected a permanent auth failure, got {err:?}");
+        };
+        assert!(err.is_permanent());
+        assert!(msg.contains("Log in on "), "{msg}");
+        assert!(msg.contains(&format!("run `{command}`")), "{msg}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_retrying_a_rejected_login_fails_in_seconds_with_the_login_hint() {
+        let line = r#"{"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"retry_delay_ms":500,"error_status":401,"error":"authentication_failed"}"#;
+        let (err, took) =
+            logged_out_verdict(CliKind::ClaudeCode, "claude-cli::opus", &retry_script(line)).await;
+        assert_login_hint(&err, "claude setup-token");
+        assert!(
+            took < Duration::from_secs(3),
+            "took {took:?}; the fake retries for 8s"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_reconnecting_on_a_401_fails_in_seconds_with_the_login_hint() {
+        let line = r#"{"type":"error","message":"Reconnecting... 2/5 (unexpected status 401 Unauthorized: Missing bearer or basic authentication)"}"#;
+        let (err, took) =
+            logged_out_verdict(CliKind::Codex, "codex-cli::gpt-5.5", &retry_script(line)).await;
+        assert_login_hint(&err, "codex login");
+        assert!(
+            took < Duration::from_secs(3),
+            "took {took:?}; the fake retries for 8s"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_asking_to_sign_in_fails_in_seconds_with_the_login_hint() {
+        let line =
+            "Please sign in to view available models. Launch the CLI without arguments to sign in.";
+        let (err, took) = logged_out_verdict(
+            CliKind::Antigravity,
+            "agy-cli::gemini-3.1-pro",
+            &retry_script(line),
+        )
+        .await;
+        assert_login_hint(&err, "agy login");
+        assert!(
+            took < Duration::from_secs(3),
+            "took {took:?}; the fake retries for 8s"
+        );
+    }
+
+    /// The fast fail names the login command; running it must work without a daemon restart, so
+    /// the turn path may not leave a process-lifetime "logged out" verdict behind.
+    #[cfg(unix)]
+    #[test]
+    fn a_mid_turn_login_failure_does_not_unroute_the_bridge() {
+        let _guard = credentials::test_guard();
+        credentials::reset_live_verdicts();
+        let kind = CliKind::Antigravity;
+        let line =
+            "Please sign in to view available models. Launch the CLI without arguments to sign in.";
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (err, _) = rt.block_on(logged_out_verdict(
+            kind,
+            "agy-cli::gemini-3.1-pro",
+            &retry_script(line),
+        ));
+        assert_login_hint(&err, "agy login");
+        assert_ne!(
+            credentials::credentials(kind),
+            credentials::CliCredentials::Absent,
+            "the next call after the user logs in must reach the CLI again"
+        );
+        credentials::reset_live_verdicts();
+    }
+
+    /// The same shape for an OVERLOAD must stay a patient retry: only a rejected credential is a
+    /// verdict.
+    #[test]
+    fn an_overload_retry_is_not_a_login_failure() {
+        let overloaded = r#"{"type":"system","subtype":"api_retry","attempt":1,"error_status":529,"error":"server_error"}"#;
+        assert_eq!(parse_claude_line(overloaded), vec![Parsed::Activity]);
+        assert!(!is_login_failure("claude", "overloaded (529)"));
+        assert!(is_login_failure(
+            "claude",
+            "authentication_failed: 401 Not logged in"
+        ));
+    }
+
+    #[test]
+    fn the_login_hint_is_added_once_and_keeps_the_evidence() {
+        let first = with_login_hint(
+            CliKind::Codex,
+            ProviderError::Auth("401 Unauthorized".into()),
+        );
+        let ProviderError::Auth(msg) = &first else {
+            panic!("{first:?}")
+        };
+        assert!(
+            msg.contains("run `codex login`") && msg.contains("401 Unauthorized"),
+            "{msg}"
+        );
+        let twice = with_login_hint(CliKind::Codex, ProviderError::Auth(msg.clone()));
+        assert_eq!(format!("{twice:?}"), format!("{first:?}"));
+        assert!(matches!(
+            with_login_hint(CliKind::Codex, ProviderError::Unavailable("503".into())),
+            ProviderError::Unavailable(_)
+        ));
     }
 
     #[cfg(unix)]

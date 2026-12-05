@@ -1,3 +1,5 @@
+use unicode_width::UnicodeWidthStr;
+
 use super::*;
 use crate::theme::styles;
 
@@ -34,7 +36,15 @@ fn wrap_rows(input: &str, width: usize) -> Vec<InputRow> {
             for (i, c) in input[start..line_end].char_indices() {
                 let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
                 if cells + w > width {
-                    cut = Some(break_after.unwrap_or(start + i).max(start + 1));
+                    // A row holds at least one whole char: a wide char wider than the row still
+                    // gets a row of its own. Stepping one byte would split it and panic on the
+                    // next slice (CJK or emoji in a terminal 8 columns wide or less).
+                    let min_end = if i == 0 {
+                        start + c.len_utf8()
+                    } else {
+                        start + 1
+                    };
+                    cut = Some(break_after.unwrap_or(start + i).max(min_end));
                     break;
                 }
                 cells += w;
@@ -120,12 +130,30 @@ pub(crate) fn render_input(frame: &mut Frame, area: Rect, app: &App) {
     }
     // Cursor appearance: a solid brand block when focused, suppressed on the blink "off" frame,
     // and a dim hollow (underline) when the terminal window has lost focus.
+    use crate::app::CursorShape;
+    let shape = app.polish.cursor;
     let cursor_style = if app.unfocused {
         styles::muted().add_modifier(Modifier::UNDERLINED)
     } else if app.cursor_hidden {
         Style::default()
     } else {
-        styles::cursor()
+        match shape {
+            CursorShape::Block => styles::cursor(),
+            CursorShape::Underline => {
+                styles::brand().add_modifier(Modifier::UNDERLINED | Modifier::BOLD)
+            }
+            CursorShape::Bar => styles::brand().add_modifier(Modifier::BOLD),
+        }
+    };
+    // A bar has no cell to fill, so past the last character it is a thin glyph of its own.
+    let blank_cell = if shape == CursorShape::Bar && !app.unfocused && !app.cursor_hidden {
+        if crate::theme::glyphs::g().unicode {
+            "\u{258F}"
+        } else {
+            "|"
+        }
+    } else {
+        " "
     };
     let rows = wrap_rows(&app.input, text_width(area.width));
     let tokens = token_styles(&app.input);
@@ -170,7 +198,7 @@ pub(crate) fn render_input(frame: &mut Frame, area: Rect, app: &App) {
         }
         flush(&mut spans, &mut run, run_style);
         if row.last && cursor == row.end {
-            spans.push(Span::styled(" ", cursor_style));
+            spans.push(Span::styled(blank_cell, cursor_style));
         }
         text_lines.push(TextLine::from(spans));
     }
@@ -180,36 +208,58 @@ pub(crate) fn render_input(frame: &mut Frame, area: Rect, app: &App) {
                 format!("{} ", crate::theme::glyphs::g().prompt),
                 styles::brand().bold(),
             ),
-            Span::styled(" ", cursor_style),
+            Span::styled(blank_cell, cursor_style),
         ]));
     }
 
     // Ghost text on an empty prompt: the predicted next prompt (Tab accepts it), otherwise what
     // the prompt does right now. It never affects sizing or cursor math.
-    if app.input.is_empty() && app.prompt.is_none() {
-        let ghost = if app.busy {
-            Some(format!(
-                "queue a follow-up{}",
-                crate::theme::glyphs::g().ellipsis
-            ))
+    let inner = block.inner(area);
+    let bare_bang = app.input == "!";
+    if (app.input.is_empty() || bare_bang) && app.prompt.is_none() {
+        let ellipsis = crate::theme::glyphs::g().ellipsis;
+        let ghost = if bare_bang {
+            format!("e.g. {}", app.shell_example())
+        } else if let Some(ghost) = crate::app::child_view::composer_ghost(app) {
+            ghost
+        } else if app.busy {
+            format!("queue a follow-up{ellipsis}")
         } else {
             match &app.suggested_prompt {
-                Some(suggestion) => Some(format!("try: {suggestion}")),
-                None => Some(format!(
-                    "Message Forge{}",
-                    crate::theme::glyphs::g().ellipsis
-                )),
+                Some(suggestion) => format!("try: {suggestion}"),
+                None => {
+                    // The shell hint is the first thing to go on a narrow box: a clipped
+                    // "! runs a shell co" reads as a rendering bug, "Message Forge…" never does.
+                    let room = text_lines.first().map_or(0, |first| {
+                        (inner.width as usize)
+                            .saturating_sub(first.spans.iter().map(|s| s.content.width()).sum())
+                    });
+                    let base = format!("Message Forge{ellipsis}");
+                    let with_example = format!("{base} e.g. \"{}\"", app.prompt_example());
+                    let full = format!("{with_example}  ! runs a shell command");
+                    let with_shell = format!("{base}  ! runs a shell command");
+                    if full.width() <= room {
+                        full
+                    } else if with_shell.width() <= room {
+                        with_shell
+                    } else if with_example.width() <= room {
+                        with_example
+                    } else {
+                        base
+                    }
+                }
             }
         };
-        if let (Some(ghost), Some(first)) = (ghost, text_lines.first_mut()) {
+        if let Some(first) = text_lines.first_mut() {
+            let used: usize = first.spans.iter().map(|s| s.content.width()).sum();
+            let room = (inner.width as usize).saturating_sub(used);
             first.spans.push(Span::styled(
-                ghost,
+                super::list_view::fit(&ghost, room),
                 styles::faint().add_modifier(Modifier::ITALIC),
             ));
         }
     }
 
-    let inner = block.inner(area);
     let visible_rows = inner.height.max(1);
     let total_rows = text_lines.len() as u16;
     let cursor_row = input_cursor_row(&app.input, cursor, area.width);
@@ -238,10 +288,15 @@ pub(crate) fn render_input(frame: &mut Frame, area: Rect, app: &App) {
     );
 }
 
-/// The styled byte ranges of the buffer: a `/command` token on the first line in brand bold, and
-/// every `@path` mention in the `user` hue. A `//literal` escape stays plain.
+/// The styled byte ranges of the buffer: a `/command` token on the first line in brand bold, the
+/// `!` of a shell-mode line in the warning hue, and every `@path` mention in the `user` hue. A
+/// `//literal` escape stays plain.
 fn token_styles(input: &str) -> Vec<(usize, usize, Style)> {
     let mut out = Vec::new();
+    if crate::bang_command(input).is_some() {
+        out.push((0, 1, styles::warn().bold()));
+        return out;
+    }
     let first_line_end = input.find('\n').unwrap_or(input.len());
     let first = &input[..first_line_end];
     if let Some(tok) = crate::commands::slash_token_at(first, first.len()) {
@@ -287,4 +342,22 @@ pub(crate) fn input_spans(input: &str) -> Vec<Span<'static>> {
         out.push(Span::raw(input[at..].to_string()));
     }
     out
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::*;
+
+    #[test]
+    fn wide_chars_wider_than_the_row_never_split() {
+        for input in ["你好", "🙂🙂", "a你b", "你 好"] {
+            let rows = wrap_rows(input, 1);
+            for row in &rows {
+                assert!(input.is_char_boundary(row.start) && input.is_char_boundary(row.end));
+            }
+            let joined: String = rows.iter().map(|r| &input[r.start..r.end]).collect();
+            assert_eq!(joined, input, "{input:?}");
+        }
+        assert!(input_text_rows("你好", 8) >= 2);
+    }
 }

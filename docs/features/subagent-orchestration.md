@@ -232,7 +232,7 @@ pub enum SubagentStatus {
 pub struct SubagentSpec {
     pub task: String,                 // the child's user prompt
     pub system: Option<String>,       // optional role/instructions for the child
-    pub tools: Vec<String>,           // tool-name allowlist; empty = inherit a safe read-only set
+    pub tools: Vec<String>,           // tool-name allowlist; empty = every tool
     pub tier_hint: Option<TaskTier>,  // bias the Mesh (frontier for hard, trivial for narrow)
     pub budget_usd: Option<f64>,      // per-subagent cap; default = config.subagent_budget_usd
     pub result_schema: Option<serde_json::Value>, // JSON Schema for a structured result
@@ -414,3 +414,72 @@ that builds the specs, a synthesis system prompt, and a report renderer — no n
 Subagent batches print as a `◆ Agents` group with faint `├`/`└` branches and a count footer; the
 live list sits in the tasks and agents band (`Ctrl+O`), or the details rail from 150 columns. See
 `docs/features/tui-panels.md`.
+
+## Agent types
+
+`spawn_agents` takes an `agent` name. The types come from Forge's built-ins, then `~/.claude/agents`,
+`~/.forge/agents`, the project's `.claude/agents` and its `[mesh.subagents] agents_dir`, later layers
+replacing earlier ones by name (`forge_config::load_agents_layered`). `/agents` lists them with where
+each came from and what it sets. A name matches case-insensitively, so Claude Code's `Explore` and
+`Plan` reach the built-ins.
+
+Built-in types, replaceable by a file of the same name:
+
+| name | tools | tier | temper |
+| --- | --- | --- | --- |
+| `explore` | `read_file`, `list_dir`, `search`, `glob`, read-only `shell` | trivial | `plan` |
+| `plan` | same | mesh-routed | `plan` |
+| `general-purpose` | every tool (no file needed); what a request with no or an unknown `agent` gets | mesh-routed | the parent's |
+
+An agent file is Markdown with front matter (the body is the system prompt). Besides `name`,
+`description`, `tools`, `tier` and `model`, Claude Code's fields are read:
+
+| field | effect |
+| --- | --- |
+| `disallowedTools` | removed from the child's tool set, including the all-tools default; naming `spawn_agents` stops it recursing |
+| `permissionMode` | the child's temper, applied only when stricter than the parent's (`plan`, `default`); a wider mode is ignored so a cloned repo cannot widen what a child does unasked |
+| `maxTurns` | the child's model-step cap, never above `[mesh] max_steps` when that is set (it defaults to none); a child that stops getting anywhere is stopped by its own [progress ledger](progress-supervision.md) and returns its last words with `ok = false` |
+| `skills` | each listed skill's methodology is appended to the child's system prompt (skipped when the model could not load it: `disable-model-invocation`, or a project skill in an untrusted project) |
+| `effort` | the reasoning rung sent with the child's model calls, resolved against the routed model |
+| `isolation: worktree` | the child runs in its own git worktree even when `worktree_isolation` is off |
+| `mcpServers`, `color` | recorded and shown by `/agents`; children have no MCP tool surface yet, so servers are not connected |
+
+An agent file with no `tools:` field inherits every tool the session has, as in Claude Code; list `tools`
+to narrow it. A child never exceeds the parent's temper: under `plan` it cannot write, and the safety
+denylist always applies.
+
+When a child's call needs approval (the `default` temper's ask, `accept-edits` shell, `auto` doubts),
+the question goes to the parent's own prompt, labelled with the child (`general-purpose-ab12: write_file`),
+one at a time across siblings. "Allow for this session" on a non-shell tool covers the rest of that
+`spawn_agents` call. On the bridge the question is relayed through the parent's sink like a bridged
+call's. With nobody to ask (`forge run`, detached children) the call is refused and the tool result says
+so (`permission denied: ... no one can be asked here`), so the parent can report it and the user can
+rerun with `auto-edit` or `full`.
+
+Children edit the session's tree in place. With `[mesh.subagents] worktree_isolation` (or `isolation:
+worktree`) a write-capable child gets its own worktree whose changes are merged back into the tree when it
+finishes, and conflicts are reported in its result. A child in `plan` temper is never given a worktree.
+`context: fork` in a skill (see `command-skill-system.md`) runs the skill as one child of the type its
+`agent:` names.
+
+## Structured results
+
+`[harness] subagent_output_schema = true` lets the parent ask for data instead of prose (code:
+`crates/forge-core/src/subagent/structured.rs`, validator `crates/forge-tools/src/schema_check.rs`). Default off.
+
+- The parent gives `output_schema` on an agent, or at the top level for every agent without its own. The root
+  must be `{"type":"object"}`; supported keywords are `type` (a string or an array such as
+  `["string","null"]`), `properties`, `required`, `additionalProperties` (bool), `items` and `enum`, plus
+  `description`/`title`. Anything else is refused by name, before any child session exists. Limits: 4 KB, depth 8.
+- The child gets a `submit_result` tool whose parameters are the schema. Lossless shape slips are fixed first
+  (`"12"` to 12, `"true"` to true, JSON in a string, a lone scalar for an array). An invalid submission is
+  returned with `$.path: message` lines; there are at most 2 corrective attempts. A reply with no tool call is
+  accepted when it holds a matching JSON object, and is otherwise nudged once per retry.
+- A child that hits its step limit or the progress guard without a result gets one more call whose only tool is
+  `submit_result`; an accepted answer is `partial`.
+- A batch that requested a schema returns JSON, one row per line:
+  `{"agents":[{"index":1,"agent":"explore","status":"valid","attempts":1,"data":{...}}],"notes":[]}`.
+  `status` is `valid`, `partial`, `invalid` (with `errors` and a 1 KB `raw`), `text` (a child that ran without a
+  schema: bridged models, or a failover to one) or `error`. Over 64 KB the largest `data` is cut to 1 KB.
+  A blocking `subagent_stop` hook adds its reason to `notes`, so the result stays valid JSON.
+- The Bridge parent (`forge mcp-serve`) does not advertise `output_schema` yet, and detached children ignore it.

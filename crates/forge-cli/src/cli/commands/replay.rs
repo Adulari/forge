@@ -52,6 +52,18 @@ fn default_store_file_name() -> &'static str {
     }
 }
 
+/// The file [`open_store`] opens, canonicalized when it exists. The daemon records it in
+/// `serve-state.json` so a client only hands work to a daemon that owns the same store.
+pub(crate) fn resolved_store_path() -> std::path::PathBuf {
+    let path = match std::env::var("FORGE_DB") {
+        Ok(custom) => std::path::PathBuf::from(custom),
+        Err(_) => forge_config::data_dir()
+            .map(|dir| dir.join(default_store_file_name()))
+            .unwrap_or_else(|| std::path::PathBuf::from(".forge/forge.db")),
+    };
+    std::fs::canonicalize(&path).unwrap_or(path)
+}
+
 /// The data dir holds the session store and kept tool output: owner-only (0700), like the config
 /// dir that holds the secrets.
 #[cfg(not(test))]
@@ -69,7 +81,45 @@ fn restrict_data_dir(dir: &Path) {
     let _ = dir;
 }
 
+/// The file `open_store` resolves to, without opening it: the same `FORGE_DB`, data-dir and
+/// legacy-fallback order.
+pub(crate) fn store_path() -> std::path::PathBuf {
+    if let Ok(custom) = std::env::var("FORGE_DB") {
+        return std::path::PathBuf::from(custom);
+    }
+    #[cfg(test)]
+    return test_store_path();
+    #[cfg(not(test))]
+    match forge_config::data_dir() {
+        Some(dir) => dir.join(default_store_file_name()),
+        None => std::path::PathBuf::from(".forge/forge.db"),
+    }
+}
+
 pub(crate) fn open_store() -> Result<Store> {
+    if SHARE_STORE_HANDLES.load(std::sync::atomic::Ordering::Relaxed) {
+        open_store_with(|path| Store::open_shared(path))
+    } else {
+        open_store_with(|path| Store::open(path))
+    }
+}
+
+/// Set once by `forge chat`: one terminal session wants the same file for the resume lookup, the
+/// presence guard, the session and the pricing table within a few hundred milliseconds, and every
+/// one of those used to open, migrate and pool it again. From here on, handles opened while
+/// another is alive reuse its connections ([`Store::open_shared`]). The daemon hosts many
+/// sessions and keeps opening independent handles.
+static SHARE_STORE_HANDLES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn share_store_handles() {
+    SHARE_STORE_HANDLES.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn open_store_with(
+    open: impl Fn(&Path) -> std::result::Result<Store, forge_store::StoreError>,
+) -> Result<Store> {
+    let _opened = crate::startup_trace::Span::new("open_store");
     // The store lives in a stable per-user data dir so usage/budget and session history persist
     // across restarts and don't reset when `forge` is launched from a different directory (the
     // budget is global per FR-5). Fall back to the legacy cwd-local path only if no data dir
@@ -83,7 +133,7 @@ pub(crate) fn open_store() -> Result<Store> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).context("creating store directory")?;
         }
-        Store::open(&path).context("opening session store")?
+        open(&path).context("opening session store")?
     };
     #[cfg(not(test))]
     let store = if let Ok(custom) = std::env::var("FORGE_DB") {
@@ -91,7 +141,7 @@ pub(crate) fn open_store() -> Result<Store> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).context("creating store directory")?;
         }
-        Store::open(&path).context("opening session store")?
+        open(&path).context("opening session store")?
     } else if let Some(dir) = forge_config::data_dir() {
         std::fs::create_dir_all(&dir).context("creating data directory")?;
         restrict_data_dir(&dir);
@@ -102,10 +152,10 @@ pub(crate) fn open_store() -> Result<Store> {
         if !db.exists() && legacy.exists() {
             let _ = std::fs::copy(legacy, &db);
         }
-        Store::open(&db).context("opening session store")?
+        open(&db).context("opening session store")?
     } else {
         std::fs::create_dir_all(".forge").context("creating .forge directory")?;
-        Store::open(Path::new(".forge/forge.db")).context("opening session store")?
+        open(Path::new(".forge/forge.db")).context("opening session store")?
     };
     let anywhere_enabled = forge_config::load()
         .map(|config| config.anywhere.enabled && config.anywhere.sync)
@@ -129,24 +179,26 @@ pub(crate) enum ResumeMode {
 
 /// Resolve the `--continue` / `--resume` flags into a [`ResumeMode`].
 ///
-/// * `--continue`         → `Id(most_recent)` or a clean error when there are no sessions
+/// * `--continue`         → `Id(most_recent in this directory)`, or with `--all-dirs` the most
+///   recent of the whole store (like `claude -c`, which is per project); a clean error when none
 /// * `--resume <prefix>`  → resolve prefix → `Id`
 /// * `--resume` (bare)    → `Picker` (headless: bail with a clear message)
 /// * neither              → `Fresh`
 pub(crate) fn resolve_resume_mode(
     do_continue: bool,
+    all_dirs: bool,
     resume: Option<Option<String>>,
     store: &Store,
     plain: bool,
 ) -> Result<ResumeMode> {
     match (do_continue, resume) {
         (true, _) => {
-            let id = store
-                .most_recent_session_id()
-                .context("looking up most-recent session")?
-                .ok_or_else(|| {
-                    anyhow::anyhow!("no prior sessions — run `forge chat` to start one")
-                })?;
+            let directory = if all_dirs {
+                None
+            } else {
+                Some(current_workspace()?)
+            };
+            let id = most_recent_to_continue(store, directory.as_deref())?;
             ensure_not_daemon_driven(store, &id)?;
             unarchive_on_resume(store, &id);
             Ok(ResumeMode::Id(id))
@@ -169,11 +221,66 @@ pub(crate) fn resolve_resume_mode(
     }
 }
 
-/// Resolve a (possibly abbreviated) session id to a single full id, git-style.
+/// The session `--continue` reattaches: the most recent one whose workspace is `directory`, or
+/// the most recent of the whole store when `directory` is `None`.
+pub(crate) fn most_recent_to_continue(store: &Store, directory: Option<&str>) -> Result<String> {
+    let anywhere = store
+        .most_recent_session_id()
+        .context("looking up most-recent session")?;
+    let Some(directory) = directory else {
+        return anywhere
+            .ok_or_else(|| anyhow::anyhow!("no prior sessions — run `forge chat` to start one"));
+    };
+    match store
+        .most_recent_session_id_in(directory)
+        .context("looking up most-recent session in this directory")?
+    {
+        Some(id) => Ok(id),
+        None if anywhere.is_some() => anyhow::bail!(
+            "no prior session in {directory} — `--continue` is per directory; add `--all-dirs` \
+             for the most recent session anywhere, or pick one with `forge sessions` and \
+             `--resume <id>`"
+        ),
+        None => anyhow::bail!("no prior sessions — run `forge chat` to start one"),
+    }
+}
+
+/// The current directory in the form a new session records as its workspace (not canonicalised:
+/// on Windows that adds a `\\?\` prefix no recorded workspace carries).
+fn current_workspace() -> Result<String> {
+    Ok(std::env::current_dir()
+        .context("resolving the current directory")?
+        .display()
+        .to_string())
+}
+
+/// Resolve a (possibly abbreviated) session id to a single full id, git-style. A value that
+/// matches no id is tried as a session name (`forge run --name`); the newest such session wins.
 pub(crate) fn resolve_session(store: &Store, prefix: &str) -> Result<String> {
+    resolve_session_with(store, prefix, false)
+}
+
+/// [`resolve_session`] for irreversible actions: a name shared by several sessions is ambiguous
+/// instead of silently picking the newest.
+pub(crate) fn resolve_session_exact(store: &Store, prefix: &str) -> Result<String> {
+    resolve_session_with(store, prefix, true)
+}
+
+fn resolve_session_with(store: &Store, prefix: &str, unique_title: bool) -> Result<String> {
     let mut matches = store
         .matching_session_ids(prefix)
         .context("looking up session")?;
+    if matches.is_empty() {
+        let titled = store.count_sessions_titled(prefix.trim())?;
+        if unique_title && titled > 1 {
+            anyhow::bail!(
+                "'{prefix}' is ambiguous ({titled} sessions have that name) — use the session id"
+            );
+        }
+        if let Some(id) = store.newest_session_titled(prefix.trim())? {
+            return Ok(id);
+        }
+    }
     match matches.len() {
         0 => anyhow::bail!("no session matching '{prefix}' — see `forge sessions`"),
         1 => Ok(matches.remove(0)),
@@ -225,7 +332,12 @@ pub(crate) fn sessions(archived_only: bool, all: bool, unarchive: Option<&str>) 
             fmt_age(s.last_activity),
             s.message_count,
             s.total_cost_usd,
-            session_title(s.preview.as_deref()),
+            session_title(
+                s.title
+                    .as_deref()
+                    .filter(|t| !t.trim().is_empty())
+                    .or(s.preview.as_deref())
+            ),
         )
         .is_err()
         {
@@ -371,6 +483,72 @@ pub(crate) fn replay_cmd(
 /// it answers "would today's model/config solve this the same way?" — auditable and
 /// reproducible. Tools run under the normal permission mode, exactly as `forge run` does, so a
 /// re-run is no more privileged than re-typing the prompts yourself.
+/// `forge replay <id> --search <words>`: ranked hits over the session's whole history. A hit's
+/// seq is what the model's `recall` tool reads; `[` `]` mark the matched words.
+pub(crate) fn replay_search_cmd(
+    ids: &[String],
+    query: &str,
+    json: bool,
+    redact: bool,
+) -> Result<()> {
+    let [one] = ids else {
+        anyhow::bail!("--search takes exactly one session id");
+    };
+    let store = open_store()?;
+    let mut matches = store
+        .matching_session_ids(one)
+        .with_context(|| format!("resolving session {one}"))?;
+    let id = match matches.len() {
+        0 => anyhow::bail!("no session matches '{one}' — see `forge sessions`"),
+        1 => matches.remove(0),
+        n => anyhow::bail!("'{one}' is ambiguous ({n} sessions) — use more characters"),
+    };
+    let hits = store
+        .search_session_history(&id, query, 40)
+        .context("searching the session")?;
+    let redactor = redact.then(forge_core::redact::Redactor::from_environment);
+    let scrub = |text: &str| match &redactor {
+        Some(r) => r.redact(text).into_owned(),
+        None => text.to_string(),
+    };
+    if json {
+        let rows: Vec<serde_json::Value> = hits
+            .iter()
+            .map(|h| {
+                serde_json::json!({
+                    "seq": h.seq, "role": h.role, "folded": h.folded,
+                    "snippet": scrub(&h.snippet),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::json!({ "session_id": id, "hits": rows }));
+        return Ok(());
+    }
+    print!("{}", render_search_hits(&hits, query, &scrub));
+    Ok(())
+}
+
+fn render_search_hits(
+    hits: &[forge_store::FoldedHit],
+    query: &str,
+    scrub: &dyn Fn(&str) -> String,
+) -> String {
+    if hits.is_empty() {
+        return format!("nothing in this session matches \"{query}\"\n");
+    }
+    let mut out = format!("{} hit(s) for \"{query}\", best first:\n", hits.len());
+    for hit in hits {
+        let folded = if hit.folded { "  (folded)" } else { "" };
+        out.push_str(&format!(
+            "  #{:<6} {:<10}{folded}  {}\n",
+            hit.seq,
+            hit.role,
+            scrub(hit.snippet.trim())
+        ));
+    }
+    out
+}
+
 pub(crate) async fn replay_rerun_cmd(ids: &[String]) -> Result<()> {
     let [one] = ids else {
         anyhow::bail!("--rerun takes exactly one session id");
@@ -623,6 +801,34 @@ fn replay_preview(text: &str) -> String {
 }
 
 #[cfg(test)]
+mod search_tests {
+    use super::render_search_hits;
+
+    #[test]
+    fn hits_list_their_seq_role_and_whether_they_are_folded() {
+        let hits = vec![
+            forge_store::FoldedHit {
+                seq: 7,
+                role: "assistant".into(),
+                snippet: "settled on [backoff]".into(),
+                folded: true,
+            },
+            forge_store::FoldedHit {
+                seq: 90,
+                role: "user".into(),
+                snippet: "[backoff] again?".into(),
+                folded: false,
+            },
+        ];
+        let text = render_search_hits(&hits, "backoff", &|s| s.to_string());
+        assert!(text.starts_with("2 hit(s) for \"backoff\""), "{text}");
+        assert!(text.contains("#7") && text.contains("(folded)"), "{text}");
+        assert!(text.contains("#90") && !text.lines().last().unwrap().contains("folded"));
+        assert!(render_search_hits(&[], "zzz", &|s| s.to_string()).contains("nothing"));
+    }
+}
+
+#[cfg(test)]
 mod store_path_tests {
     use super::default_store_file_name;
 
@@ -691,6 +897,19 @@ mod fork_tree_tests {
 mod daemon_guard_tests {
     use super::*;
 
+    #[test]
+    fn delete_resolution_refuses_a_name_shared_by_several_sessions() {
+        let store = Store::open_in_memory().unwrap();
+        let first = store.create_session("/p", "Smith").unwrap();
+        store.set_session_title(&first, "fix tests").unwrap();
+        assert_eq!(resolve_session_exact(&store, "fix tests").unwrap(), first);
+        let second = store.create_session("/p", "Smith").unwrap();
+        store.set_session_title(&second, "fix tests").unwrap();
+        let err = resolve_session_exact(&store, "fix tests").unwrap_err();
+        assert!(err.to_string().contains("ambiguous"), "{err}");
+        assert_eq!(resolve_session(&store, "fix tests").unwrap(), second);
+    }
+
     fn state(pid: u32) -> crate::serve::ServeState {
         crate::serve::ServeState {
             pid,
@@ -699,6 +918,7 @@ mod daemon_guard_tests {
             base_url: "http://127.0.0.1:1/t".into(),
             token: "t".into(),
             started_at: 0,
+            store_path: None,
         }
     }
 

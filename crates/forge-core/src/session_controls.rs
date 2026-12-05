@@ -4,6 +4,8 @@
 
 use super::*;
 
+mod steering;
+
 impl Session {
     pub fn id(&self) -> &str {
         &self.id
@@ -25,8 +27,9 @@ impl Session {
         self.lattice.as_deref().map(Lattice::repo_root)
     }
 
-    pub fn cached_agents_md(&self) -> Option<&str> {
-        self.cached_agents_md.as_deref()
+    /// The instruction files the pinned block carries, as a direct model reads them.
+    pub fn cached_agents_md(&self) -> Option<String> {
+        crate::instructions::render(&self.instructions.files, self.workspace.root())
     }
 
     /// The ordered context that Forge injected during the most recent turn.
@@ -56,29 +59,32 @@ impl Session {
         )
     }
 
-    /// Re-read the project `AGENTS.md` when it is new or has changed since the copy the pinned
-    /// block carries, and carry the new text from the next request on.
+    /// Reload the instruction files when any path the last load looked at was created, edited or
+    /// deleted since, and carry the new set from the next request on.
     ///
     /// Called once per turn from the post-persist window (never from the pre-persist site, whose
-    /// await-free invariant protects the abort-before-persist window). An unchanged file costs one
-    /// `stat`: the body is only read when the fingerprint moves.
+    /// await-free invariant protects the abort-before-persist window). An unchanged set costs one
+    /// batch of `stat`s on a blocking thread; the files are only read when one moved.
     pub(crate) async fn refresh_project_instructions(&mut self) {
         let root = self.workspace.root().to_path_buf();
-        let Some((path, modified, len)) = crate::project_agents_md_stat(&root).await else {
+        let watched = self.instructions.watched.clone();
+        let known = self.agents_md_fingerprint.clone();
+        let Ok(reloaded) = tokio::task::spawn_blocking(move || {
+            if known.is_some_and(|known| known == crate::instructions::fingerprint(&watched)) {
+                return None;
+            }
+            let loaded = crate::instructions::load(&root);
+            let fingerprint = crate::instructions::fingerprint(&loaded.watched);
+            Some((loaded, fingerprint))
+        })
+        .await
+        else {
             return;
         };
-        let fingerprint = (path, modified, len);
-        if self.agents_md_fingerprint.as_ref() == Some(&fingerprint) {
-            return;
+        if let Some((loaded, fingerprint)) = reloaded {
+            self.agents_md_fingerprint = Some(fingerprint);
+            self.set_instructions(loaded);
         }
-        self.agents_md_fingerprint = Some(fingerprint.clone());
-        let Ok(body) = tokio::fs::read_to_string(&fingerprint.0).await else {
-            return;
-        };
-        if body.trim().is_empty() {
-            return;
-        }
-        self.set_agents_md(Some(body));
     }
 
     /// Publish the one accepted terminal answer. Provider-visible provisional completions stay in
@@ -260,6 +266,20 @@ impl Session {
     /// The session's current permission mode.
     pub fn mode(&self) -> PermissionMode {
         self.mode
+    }
+
+    /// Record the pinned ids that startup could not find in the discovered catalog (composition
+    /// root). A fast provider rejection of one of them ends the turn at once.
+    pub fn set_unverified_models(&mut self, models: Vec<String>) {
+        self.unverified_models = models;
+    }
+
+    /// Add one id the catalog does not list (`/model <id>` mid-session), so a refusal of it ends
+    /// the turn at once rather than after an outage backoff.
+    pub fn mark_unverified_model(&mut self, model: &str) {
+        if !self.unverified_models.iter().any(|m| m == model) {
+            self.unverified_models.push(model.to_string());
+        }
     }
 
     /// Attach connected MCP servers (composition root). Their tools become advertisable via
@@ -476,8 +496,8 @@ impl Session {
         &self.checkpoint_root
     }
 
-    /// Override where code shadow-snapshots are stored (default `.forge/checkpoints`). Used by the
-    /// composition root to anchor them under the project `.forge/`, and by tests for isolation.
+    /// Override where code shadow-snapshots are stored (default: the workspace's folder in Forge's
+    /// data directory, see `snapshot::default_root`). Used by tests for isolation.
     pub fn set_checkpoint_root(&mut self, root: impl Into<std::path::PathBuf>) {
         let root = root.into();
         self.checkpoint_root = if root.is_absolute() {
@@ -742,39 +762,8 @@ impl Session {
     }
 }
 
-impl Session {
-    /// A handle a surface keeps to queue prompts INTO a running turn (docs/features/queue-autopilot.md).
-    pub fn steer_handle(&self) -> crate::steer::SteerInbox {
-        self.steer.clone()
-    }
-
-    /// Hand every queued steer prompt to the model as a persisted user message and tell the
-    /// surface. Returns whether anything was injected — the loop then continues instead of
-    /// treating the last response as the end of the turn.
-    ///
-    /// `answered` is the text the model just finished streaming when the injection replaces the
-    /// end of the turn. That reply is stored provider-only until a turn accepts it as terminal, and
-    /// this turn will not end on it, so it is published first: otherwise history, resume and the
-    /// phone show the steer straight after the user's prompt with the reply the user watched
-    /// stream missing, and the steer's own answer reading as the reply to the wrong message.
-    pub(crate) fn inject_steers(&mut self, answered: &str) -> bool {
-        let mut texts = self.steer.drain();
-        texts.extend(self.job_wake.drain());
-        if texts.is_empty() {
-            return false;
-        }
-        if let Err(error) = self.publish_terminal_answer(answered) {
-            tracing::warn!(%error, "could not publish the reply a steer interrupted");
-        }
-        self.adaptive_effort.restore();
-        for text in texts {
-            let seq = self.next_seq();
-            let _ = self
-                .store
-                .add_message(&self.id, seq, Role::User, &text, None);
-            self.transcript.push(Message::user(&text));
-            self.presenter.emit(PresenterEvent::Steered(text));
-        }
-        true
-    }
-}
+/// UI-only note stored after a prompt that joined a running turn. Owned by the store, whose tail
+/// classifier must read it as mid-turn.
+pub(crate) const STEER_NOTE: &str = forge_store::STEER_NOTE;
+/// The same for a finished background job's wake message.
+pub(crate) const JOB_WAKE_NOTE: &str = forge_store::JOB_WAKE_NOTE;

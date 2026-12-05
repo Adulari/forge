@@ -10,13 +10,15 @@ use forge_provider::DispatchProvider;
 use forge_store::Store;
 use forge_types::TaskTier;
 
-pub(crate) use cli::args::anywhere::ShareExpiry;
-pub(crate) use cli::args::mcp::McpTransportArg;
+pub(crate) use cli::args::anywhere::{ShareExpiry, SyncCmd};
+pub(crate) use cli::args::host::BackupArgs;
+pub(crate) use cli::args::mcp::{McpSyncTarget, McpTransportArg};
 pub(crate) use cli::args::plugins::PluginMarketplaceCmd;
 pub(crate) use cli::args::{
-    AnywhereCmd, AssayCmd, AssayFormat, BenchCmd, Cli, Command, ExportScope, FailOnSeverity,
-    GitCmd, ImportSource, LatticeOp, LocalCmd, McpCmd, Mode, OutputFormat, PluginCmd, ProviderCmd,
-    QueueCmd, ScheduleCmd, Scope, SelfMcpAction, ServiceCmd, SkillCmd, VoiceOp,
+    AnywhereCmd, AssayCmd, AssayFormat, BenchCmd, Cli, Command, ControlCmd, ExportScope,
+    FailOnSeverity, GitCmd, GoalCmd, HostCmd, ImportSource, LatticeOp, LocalCmd, McpCmd, Mode,
+    OutputFormat, PluginCmd, ProviderCmd, QueueCmd, ScheduleCmd, Scope, SelfMcpAction, ServiceCmd,
+    SkillCmd, VoiceOp,
 };
 pub(crate) use cli::commands::assay::{assay_cmd, spawn_assay};
 pub(crate) use cli::commands::blame::blame_cmd;
@@ -24,8 +26,7 @@ pub(crate) use cli::commands::git::{git_cmd, maybe_install_git_hook};
 pub(crate) use cli::commands::import::import_cmd;
 pub(crate) use cli::commands::lattice::lattice_cmd;
 pub(crate) use cli::commands::local::{
-    auth, auth_codex_oauth, auth_xai_oauth, local_cmd, maybe_autostart_local, needs_onboarding,
-    prompt_line, provider_label, setup,
+    auth, auth_codex_oauth, auth_xai_oauth, local_cmd, maybe_autostart_local, provider_label,
 };
 pub(crate) use cli::commands::mcp::{mcp_cmd, plugin_cmd};
 pub(crate) use cli::commands::memory::memory_cmd;
@@ -37,8 +38,8 @@ pub(crate) use cli::commands::models::{
 pub(crate) use cli::commands::provider::provider_cmd;
 pub(crate) use cli::commands::queue::{queue_cmd, scoreboard_cmd};
 pub(crate) use cli::commands::replay::{
-    fork_cmd, open_store, replay_cmd, replay_rerun_cmd, resolve_resume_mode, resolve_session,
-    sessions, tree_cmd, ResumeMode,
+    fork_cmd, open_store, replay_cmd, replay_rerun_cmd, replay_search_cmd, resolve_resume_mode,
+    resolve_session, sessions, store_path, tree_cmd, ResumeMode,
 };
 pub(crate) use cli::commands::run::{
     build_session, chat, fmt_age, nl_cmd, run, session_title, DoneGuard,
@@ -46,9 +47,11 @@ pub(crate) use cli::commands::run::{
 pub(crate) use cli::commands::schedule::schedule_cmd;
 pub(crate) use cli::commands::self_mcp::self_mcp_cmd;
 pub(crate) use cli::commands::service::service_cmd;
+pub(crate) use cli::commands::sessions_delete::sessions_delete_cmd;
 pub(crate) use cli::commands::skill::{commands_cmd, skill_cmd};
 pub(crate) use cli::commands::stats::stats_cmd;
 pub(crate) use cli::commands::tour::tour_cmd;
+pub(crate) use cli::commands::turns::turns_cmd;
 pub(crate) use cli::commands::voice::voice_cmd;
 
 mod alloc_policy;
@@ -65,42 +68,125 @@ mod benchmarks;
 mod blame;
 mod board;
 mod bridge_stats;
+mod brief_client;
 #[path = "cli/browser_args.rs"]
 mod browser_args;
+mod ci_run;
 mod cli;
 mod clipboard_image;
 mod context_windows;
+mod control_http;
+mod control_settings;
 mod daemon_cwd;
 mod doctor;
+mod doctor_agents;
 mod doctor_daemon;
 mod doctor_environment;
 mod doctor_health;
 mod doctor_providers;
 mod first_run;
 mod fleet_peers;
+mod host_add;
+mod host_caps;
+mod host_lock;
+mod host_pressure;
+mod host_reclaim;
+mod hosts;
+mod ide_host;
 mod image_input;
 pub(crate) mod live_observer;
 mod local;
 mod log_filter;
 mod login_path;
 mod mcp_agent;
+mod mcp_control;
 mod mcp_serve;
+mod mentions;
+mod model_report;
+mod onboarding;
 mod open_pr_hooks;
+#[cfg(test)]
+mod outage_e2e;
+mod ports;
+mod power;
 mod preview;
 mod push;
 mod push_tool;
 mod remote;
 mod replay;
+#[path = "cli/report_args.rs"]
+mod report_args;
+mod reporting;
 mod serve;
+mod serve_access;
+mod serve_account_sync;
+mod serve_actions;
+mod serve_agent_installs;
+mod serve_agents;
+mod serve_brief;
+mod serve_claude_link;
+mod serve_clients;
+mod serve_clients_cli;
+mod serve_control;
+mod serve_crews;
+mod serve_custody;
 mod serve_diagnostics;
 mod serve_dispatch;
+mod serve_drain;
+mod serve_fleet_ws;
+mod serve_fork_move;
 mod serve_git;
+#[cfg(test)]
+mod serve_going_away;
+mod serve_history;
+mod serve_history_search;
+mod serve_hosts;
+mod serve_ide;
+mod serve_import;
+mod serve_input_gate;
+mod serve_issues;
+mod serve_keybindings;
+mod serve_lifecycle;
+mod serve_media;
+mod serve_merge_queue;
+mod serve_notes;
+mod serve_onboarding;
+mod serve_pairing;
+mod serve_ports;
+mod serve_pr;
+mod serve_pr_review;
+mod serve_pr_watch;
+mod serve_project_actions;
+mod serve_project_ops;
+mod serve_push_owners;
+mod serve_push_routes;
+mod serve_recovery;
+mod serve_relay;
+mod serve_restart_redrive;
+mod serve_revoke;
 mod serve_schedules;
+mod serve_ship_caps;
+mod serve_skills;
+mod serve_skills_confine;
+mod serve_spend;
 mod serve_terminal;
+mod serve_terminal_util;
+mod serve_turns;
+mod serve_update;
 mod serve_workspace;
+mod serve_workspace_pdf;
+mod serve_worktree_start;
+mod session_delete;
+mod startup_trace;
 mod telemetry;
+mod terminal_owner;
+mod timefmt;
 mod update;
+mod update_auto;
 mod update_check;
+mod update_feed;
+mod update_rollback;
+mod update_state;
 mod voice;
 
 /// Env var carrying the current subagent nesting depth across the process boundary (forge →
@@ -169,6 +255,7 @@ fn init_tracing() {
 }
 
 fn main() {
+    startup_trace::begin();
     // Before the runtime (and so before any second thread): `set_var` is only sound while this is
     // the sole thread. Logged later, once tracing exists.
     let login_path_added = login_path::hydrate_for_daemon();
@@ -241,17 +328,15 @@ fn exit_quietly_on_broken_pipe() {
 
 async fn run_cli(login_path_added: Vec<String>) {
     init_tracing();
+    startup_trace::mark("runtime + tracing up");
+    startup_trace::sample_memory_at_start();
     if !login_path_added.is_empty() {
         tracing::info!(added = ?login_path_added, "PATH extended from the login shell");
     }
 
     let cli = Cli::parse();
-    let Some(command) = cli.command else {
-        let interactive = std::io::stdout().is_terminal();
-        print!(
-            "{}",
-            first_run::welcome_text(first_run::provider_configured(), interactive)
-        );
+    startup_trace::mark("args parsed");
+    let Some(command) = cli.command.or_else(first_run::bare_command) else {
         return;
     };
     {
@@ -260,21 +345,37 @@ async fn run_cli(login_path_added: Vec<String>) {
             // Resolved once, so every terminal surface (and the startup error below) shares it.
             forge_tui::theme::init(&config.tui);
             forge_tools::set_attach_endpoint(config.browser.endpoint());
+            forge_tools::set_browser_permissions(
+                config.browser.allow_eval,
+                config.browser.allow_cookie_access,
+            );
+            forge_tools::set_harness(&config.harness);
             preview::install(config);
         }
         open_pr_hooks::install(config.as_ref());
     }
+    startup_trace::mark("config + theme + hooks");
     cli::commands::trust::startup_trust_gate(&command);
+    startup_trace::mark("trust gate");
     push_tool::install_local_sink();
+    reporting::start(&command);
     let telemetry_run = telemetry::start(&command);
+    startup_trace::mark("telemetry start");
     if telemetry_run.show_notice() && std::io::stdout().is_terminal() {
         println!(
-            "note: Forge sends anonymous usage counts (never code, prompts, paths, or device IDs).\n\
-             Disable with `[telemetry] enabled = false` or `DO_NOT_TRACK=1`."
+            "note: Forge sends anonymous usage counts (never code, prompts, paths, or device IDs)\n\
+             and, when it crashes or hits an internal error, a scrubbed error report (never your\n\
+             prompts, replies, code, paths or keys; see `forge report --show-last`).\n\
+             Disable with `[telemetry] enabled = false` / `DO_NOT_TRACK=1` and `forge report --mode off`\n\
+             / `FORGE_NO_REPORTS=1`."
         );
     }
     let result = cli::dispatch::dispatch(command).await;
     telemetry::finish(telemetry_run, result.is_ok());
+    if let Err(e) = &result {
+        reporting::report_top_level(e);
+    }
+    reporting::finish();
     if let Err(e) = result {
         if is_broken_pipe(&e) {
             std::process::exit(141);
@@ -340,6 +441,15 @@ fn error_next_step(e: &anyhow::Error) -> &'static str {
     }) {
         return "this store was written by a newer Forge — install a build at least that new (`forge update`); `forge doctor` reports the store path and both schema versions";
     }
+    if e.chain().any(|c| {
+        c.downcast_ref::<forge_core::CoreError>()
+            .is_some_and(|core| matches!(core, forge_core::CoreError::ProviderDown { .. }))
+    }) {
+        return "the provider is down, not misconfigured: send `continue` in this session once it is back, or raise mesh.outage_wait_secs to wait longer";
+    }
+    if e.to_string().starts_with("the run did not finish") {
+        return "the session is kept: send `continue` to pick it up where it stopped";
+    }
     let text = e
         .chain()
         .map(|c| c.to_string().to_lowercase())
@@ -402,6 +512,21 @@ mod error_hint_tests {
         let hint = error_next_step(&schema_too_new());
         assert!(!hint.contains("PRAGMA"), "got: {hint}");
         assert!(!hint.contains("user_version"), "got: {hint}");
+    }
+
+    #[test]
+    fn a_provider_that_stayed_down_gets_the_wait_advice_not_the_key_check() {
+        let down = anyhow::Error::new(forge_core::CoreError::ProviderDown {
+            model: "drill::flash".into(),
+            message: "drill::flash: provider still down after 15s".into(),
+        })
+        .context("running agent turn");
+        let hint = error_next_step(&down);
+        assert!(
+            hint.contains("continue") && hint.contains("outage_wait_secs"),
+            "{hint}"
+        );
+        assert!(!hint.contains("provider keys"), "{hint}");
     }
 
     /// The pre-existing branches must be untouched by the early return.

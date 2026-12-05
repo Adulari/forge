@@ -13,8 +13,9 @@
 //! a pipe, so there is no descriptor for anything to hold open. The job then survives not just the
 //! call but the Forge process itself.
 //!
-//! State lives on disk under `<workspace>/.forge/jobs/` — one `<pid>.json` record and one
-//! `<pid>.log` per job — so a later call, a later turn, or a whole new session can still find,
+//! State lives on disk under the workspace's folder in Forge's data directory
+//! (`<state>/jobs/`, see [`forge_config::workspace_state_dir`]; never the user's tree) — one
+//! `<pid>.json` record and one `<pid>.log` per job — so a later call, a later turn, or a whole new session can still find,
 //! read, and stop what an earlier one started. The job id IS the pid: there is no second
 //! identifier to keep straight, and `kill <id>` from a human's terminal means the same thing.
 
@@ -64,25 +65,39 @@ pub async fn scope_job_exit_sink<F: std::future::Future>(sink: JobExitSink, fut:
     JOB_EXIT_SINK.scope(sink, fut).await
 }
 
-/// Where job records and logs live for a workspace.
-///
-/// Project-local rather than a global state dir: the log of a dev server belongs next to the
-/// project it serves, and a human debugging the same problem finds it without knowing Forge's
-/// platform directories.
-pub fn jobs_dir(workspace: Option<&Path>, cwd: &str) -> PathBuf {
-    let root = workspace
+fn workspace_root(workspace: Option<&Path>, cwd: &str) -> PathBuf {
+    #[cfg(test)]
+    crate::test_state::isolate();
+    workspace
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from(cwd));
-    root.join(".forge").join("jobs")
+        .unwrap_or_else(|| PathBuf::from(cwd))
 }
 
-/// Keep job records and logs out of `git status`: a `*` ignore file inside the directory ignores
-/// everything under it without touching the user's own `.gitignore`.
-fn ensure_jobs_git_ignored(dir: &Path) {
-    let ignore = dir.join(".gitignore");
-    if !ignore.exists() {
-        let _ = std::fs::write(ignore, "*\n");
+/// Where job records and logs live for a workspace: Forge's own data directory, keyed by the
+/// workspace, so a job's files never appear in the user's project tree.
+pub fn jobs_dir(workspace: Option<&Path>, cwd: &str) -> PathBuf {
+    forge_config::state_subdir(&workspace_root(workspace, cwd), "jobs")
+}
+
+/// Where earlier versions kept job records: `<workspace>/.forge/jobs/`. Jobs recorded there are
+/// still found, listed and stopped; new ones are never written there. Their logs sit beside them,
+/// and a running one holds its log open, so they are left where they are rather than moved.
+fn legacy_jobs_dir(workspace: Option<&Path>, cwd: &str) -> PathBuf {
+    forge_config::legacy_state_subdir(&workspace_root(workspace, cwd), "jobs")
+}
+
+/// The folder holding job `id`'s record: the current one, else the legacy one that has it.
+pub(super) fn job_dir(workspace: Option<&Path>, cwd: &str, id: u32) -> PathBuf {
+    let record = format!("{id}.json");
+    let current = jobs_dir(workspace, cwd);
+    if current.join(&record).is_file() {
+        return current;
     }
+    let legacy = legacy_jobs_dir(workspace, cwd);
+    if legacy.join(&record).is_file() {
+        return legacy;
+    }
+    current
 }
 
 /// A job as it exists on disk.
@@ -117,6 +132,11 @@ impl Job {
         }
     }
 
+    /// The recorded exit code, once Forge saw the job end.
+    pub fn exit_code(&self) -> Option<i64> {
+        self.exit
+    }
+
     pub fn status(&self) -> String {
         match (self.is_running(), self.exit) {
             (true, _) => "running".to_string(),
@@ -148,6 +168,27 @@ pub async fn start(
     workspace: Option<&Path>,
     policy: &SandboxPolicy,
 ) -> Result<Job, String> {
+    start_with(command, cwd, workspace, policy, false).await
+}
+
+pub(super) fn mark_stopping(pid: u32) {
+    if let Ok(mut stopping) = STOPPING.lock() {
+        stopping.push(pid);
+    }
+}
+
+/// Whether a job started now would report its exit to this session.
+pub(super) fn has_job_exit_sink() -> bool {
+    JOB_EXIT_SINK.try_with(|_| ()).is_ok()
+}
+
+pub(super) async fn start_with(
+    command: &str,
+    cwd: &str,
+    workspace: Option<&Path>,
+    policy: &SandboxPolicy,
+    inline: bool,
+) -> Result<Job, String> {
     if policy.enabled && !crate::sandbox::is_supported() {
         return Err(
             "refusing to start a background job unconfined: `shell.sandbox = true` is set but \
@@ -157,8 +198,9 @@ pub async fn start(
         );
     }
     let dir = jobs_dir(workspace, cwd);
+    forge_config::prepare_workspace_state(&workspace_root(workspace, cwd))
+        .map_err(|e| format!("create {}: {e}", dir.display()))?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    ensure_jobs_git_ignored(&dir);
 
     // The log has to exist before the spawn (it is the child's stdout), but the id is the pid,
     // which only exists after it. Open under a provisional name and rename once the pid is known —
@@ -174,9 +216,9 @@ pub async fn start(
         .try_clone()
         .map_err(|e| format!("clone log handle: {e}"))?;
 
-    let (shell, flag) = super::shell_invocation();
+    let (shell, leading_args) = super::shell_invocation();
     let mut cmd = Command::new(shell);
-    cmd.arg(flag)
+    cmd.args(leading_args)
         .arg(command)
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
@@ -197,6 +239,7 @@ pub async fn start(
             return Err(format!("failed to start (cwd {cwd}): {error}"));
         }
     };
+    crate::job_object::contain(&child);
     let Some(pid) = child.id() else {
         return Err("the job exited before its pid could be read".to_string());
     };
@@ -214,6 +257,9 @@ pub async fn start(
         tunnel: None,
     };
     write_record(&dir, &job)?;
+    if inline {
+        super::inline::mark(pid);
+    }
 
     // Watch for the exit so `status` can report a real code rather than only "gone". This task
     // also reaps the child, which is what keeps a finished job from lingering as a zombie and
@@ -225,14 +271,20 @@ pub async fn start(
     tokio::spawn(async move {
         let code = match child.wait().await {
             Ok(status) => status.code().map(i64::from).unwrap_or(-1),
-            Err(_) => return,
+            Err(_) => {
+                super::inline::release(pid);
+                return;
+            }
         };
         let first = record_exit(&dir_for_task, pid, code);
         let tunnel_dir = dir_for_task.clone();
         let _ =
             tokio::task::spawn_blocking(move || super::preview::stop_job_tunnel(&tunnel_dir, pid))
                 .await;
-        let stopped = take_stopping(pid);
+        // One lock for the check and the release: the caller that is waiting on this job relies
+        // on the watcher to drop the mark once it has seen the exit.
+        let was_inline = super::inline::take(pid);
+        let stopped = take_stopping(pid) || was_inline;
         if let (Some(sink), true, false) = (sink, first, stopped) {
             let tail = tail(&log_for_task, 8).unwrap_or_default();
             sink(JobExit {
@@ -249,22 +301,26 @@ pub async fn start(
 
 /// Every job recorded for this workspace, newest first.
 pub fn list(workspace: Option<&Path>, cwd: &str) -> Vec<Job> {
-    let dir = jobs_dir(workspace, cwd);
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-    let mut jobs: Vec<Job> = entries
-        .filter_map(Result::ok)
-        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
-        .filter_map(|entry| read_record(&entry.path()))
-        .collect();
+    let mut jobs: Vec<Job> = Vec::new();
+    for dir in [jobs_dir(workspace, cwd), legacy_jobs_dir(workspace, cwd)] {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let found = entries
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+            .filter_map(|entry| read_record(&entry.path()))
+            .filter(|job| !jobs.iter().any(|known| known.pid == job.pid))
+            .collect::<Vec<_>>();
+        jobs.extend(found);
+    }
     jobs.sort_by_key(|job| std::cmp::Reverse(job.started_at));
     jobs
 }
 
 /// One job by id (its pid).
 pub fn get(workspace: Option<&Path>, cwd: &str, id: u32) -> Option<Job> {
-    read_record(&jobs_dir(workspace, cwd).join(format!("{id}.json")))
+    read_record(&job_dir(workspace, cwd, id).join(format!("{id}.json")))
 }
 
 /// The last `lines` lines of a job's log.
@@ -306,7 +362,8 @@ pub async fn stop(workspace: Option<&Path>, cwd: &str, id: u32) -> Result<String
     let Some(job) = get(workspace, cwd, id) else {
         return Err(format!("no background job {id} in this workspace"));
     };
-    let tunnel_dir = jobs_dir(workspace, cwd);
+    let dir = job_dir(workspace, cwd, id);
+    let tunnel_dir = dir.clone();
     let _ =
         tokio::task::spawn_blocking(move || super::preview::stop_job_tunnel(&tunnel_dir, id)).await;
     if !job.is_running() {
@@ -319,13 +376,13 @@ pub async fn stop(workspace: Option<&Path>, cwd: &str, id: u32) -> Result<String
     let deadline = std::time::Instant::now() + STOP_GRACE;
     while std::time::Instant::now() < deadline {
         if !pid_alive(id) {
-            record_exit(&jobs_dir(workspace, cwd), id, -1);
+            record_exit(&dir, id, -1);
             return Ok(format!("job {id} stopped"));
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     signal_group(id, SIGKILL);
-    record_exit(&jobs_dir(workspace, cwd), id, -1);
+    record_exit(&dir, id, -1);
     Ok(format!(
         "job {id} killed (did not stop within {STOP_GRACE:?})"
     ))
@@ -414,8 +471,21 @@ pub(super) fn write_record(dir: &Path, job: &Job) -> Result<(), String> {
         "tunnel": job.tunnel.as_ref().map(super::preview::TunnelRecord::to_json),
     });
     let path = dir.join(format!("{}.json", job.pid));
-    std::fs::write(&path, format!("{record:#}\n"))
-        .map_err(|e| format!("write {}: {e}", path.display()))
+    // Written whole and renamed into place: readers poll this file while an exit or a tunnel
+    // change rewrites it, and a half-written record reads as "no such job".
+    static TEMP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let temp = dir.join(format!(
+        ".{}.json.{}-{}.tmp",
+        job.pid,
+        std::process::id(),
+        TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::write(&temp, format!("{record:#}\n"))
+        .and_then(|()| std::fs::rename(&temp, &path))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&temp);
+            format!("write {}: {e}", path.display())
+        })
 }
 
 pub(super) fn read_record(path: &Path) -> Option<Job> {
@@ -453,7 +523,19 @@ fn record_exit(dir: &Path, pid: u32, code: i64) -> bool {
     true
 }
 
-fn take_stopping(pid: u32) -> bool {
+/// Mark `pid` as one whose exit the caller reports itself, so the exit sink stays quiet.
+pub(super) fn note_waiting(pid: u32) {
+    if let Ok(mut stopping) = STOPPING.lock() {
+        stopping.push(pid);
+    }
+}
+
+#[cfg(test)]
+pub(super) fn take_stopping_for_test(pid: u32) -> bool {
+    take_stopping(pid)
+}
+
+pub(super) fn take_stopping(pid: u32) -> bool {
     STOPPING.lock().is_ok_and(|mut stopping| {
         let before = stopping.len();
         stopping.retain(|p| *p != pid);
@@ -478,64 +560,7 @@ fn first_line(command: &str) -> String {
     }
 }
 
-/// Put the child in a new session, which is what actually survives a process-group kill.
-#[cfg(unix)]
-pub(super) fn detach_into_new_session(cmd: &mut Command) {
-    // SAFETY: setsid is async-signal-safe and touches only the calling (freshly forked) process.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-}
-
-#[cfg(not(unix))]
-pub(super) fn detach_into_new_session(_cmd: &mut Command) {}
-
-#[cfg(unix)]
-pub(super) fn pid_alive(pid: u32) -> bool {
-    unsafe { libc::kill(pid as i32, 0) == 0 }
-}
-
-#[cfg(not(unix))]
-pub(super) fn pid_alive(_pid: u32) -> bool {
-    false
-}
-
-#[cfg(unix)]
-pub(super) fn signal_group(pid: u32, signal: i32) {
-    unsafe { libc::kill(-(pid as i32), signal) };
-}
-
-#[cfg(not(unix))]
-pub(super) fn signal_group(_pid: u32, _signal: i32) {}
-
-#[cfg(unix)]
-pub(super) const SIGTERM: i32 = libc::SIGTERM;
-#[cfg(not(unix))]
-pub(super) const SIGTERM: i32 = 0;
-#[cfg(unix)]
-pub(super) const SIGKILL: i32 = libc::SIGKILL;
-#[cfg(not(unix))]
-pub(super) const SIGKILL: i32 = 0;
-
-/// Process start time in clock ticks since boot (`/proc/<pid>/stat` field 22). Two processes with
-/// the same pid but different start times are different processes.
-#[cfg(target_os = "linux")]
-pub(super) fn proc_start_ticks(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let (_, rest) = stat.rsplit_once(')')?;
-    // Field 22 overall; after `comm` the first entry is field 3, so index 19.
-    rest.split_whitespace().nth(19)?.parse().ok()
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(super) fn proc_start_ticks(_pid: u32) -> Option<u64> {
-    None
-}
+pub(super) use super::proc_util::*;
 
 // ---------------------------------------------------------------------------
 // The tool surface: `shell{background:true}` starts a job, `shell_job` manages it.
@@ -677,6 +702,16 @@ impl Tool for ShellJobTool {
                     job.log.display()
                 ))
             }
+            "wait" => {
+                let id = id()?;
+                let secs = args
+                    .get("timeout_secs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(super::job_wait::DEFAULT_WAIT_SECS);
+                super::job_wait::wait_for_job(workspace, &cwd, id, secs)
+                    .await
+                    .map_err(ToolError::Failed)
+            }
             "stop" => {
                 let id = id()?;
                 stop(workspace, &cwd, id).await.map_err(ToolError::Failed)
@@ -699,6 +734,10 @@ impl Tool for ShellJobTool {
     }
 }
 
+/// How a started job's result tells the model to follow up. A surface that does not list
+/// `shell_job` (the bridge's lean tool list) rewrites exactly this text, so it is shared.
+pub const JOB_HINT: &str = "Check on it with shell_job: ";
+
 /// Start a long-lived job and describe it in the terms the next call needs: the id to ask about
 /// it with, and where its output is going.
 pub(super) async fn start_background(
@@ -710,7 +749,7 @@ pub(super) async fn start_background(
     match start(command, cwd, workspace, policy).await {
         Ok(job) => format!(
             "shell: started background job {} (pid {})\n  log: {}\n  \
-             Check on it with shell_job: {{\"action\": \"log\", \"id\": {}}}, stop it with \
+             {JOB_HINT}{{\"action\": \"log\", \"id\": {}}}, stop it with \
              {{\"action\": \"stop\", \"id\": {}}}. It keeps running until stopped.",
             job.pid,
             job.pid,
@@ -817,6 +856,75 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         panic!("the exit code of a finished job was never recorded");
+    }
+
+    /// The a08 failure: a strict tree check saw `.forge/jobs/` and counted it as the agent's edit.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_jobs_files_live_in_forges_state_folder_not_the_workspace() {
+        let dir = workspace();
+        let cwd = dir.path().display().to_string();
+        let job = start(
+            "sleep 30",
+            &cwd,
+            Some(dir.path()),
+            &SandboxPolicy::default(),
+        )
+        .await
+        .expect("start");
+        let jobs = jobs_dir(Some(dir.path()), &cwd);
+        assert!(!jobs.starts_with(dir.path()), "{}", jobs.display());
+        assert!(job.log.starts_with(&jobs), "{}", job.log.display());
+        assert!(jobs.join(format!("{}.json", job.pid)).is_file());
+        assert!(
+            !dir.path().join(".forge").exists(),
+            "the workspace must hold no Forge state"
+        );
+        stop(Some(dir.path()), &cwd, job.pid).await.unwrap();
+    }
+
+    /// Jobs an earlier version recorded under `.forge/jobs/` stay visible and stoppable.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_job_recorded_in_the_workspace_by_an_earlier_version_is_still_found() {
+        let dir = workspace();
+        let cwd = dir.path().display().to_string();
+        let legacy = dir.path().join(".forge/jobs");
+        std::fs::create_dir_all(&legacy).unwrap();
+        let old = Job {
+            pid: 4_100_001,
+            command: "npm run dev".into(),
+            cwd: cwd.clone(),
+            log: legacy.join("4100001.log"),
+            started_at: 1,
+            start_ticks: None,
+            exit: Some(0),
+            tunnel: None,
+        };
+        write_record(&legacy, &old).unwrap();
+
+        let found = get(Some(dir.path()), &cwd, 4_100_001).expect("legacy record is found");
+        assert_eq!(found.command, "npm run dev");
+        assert!(list(Some(dir.path()), &cwd)
+            .iter()
+            .any(|j| j.pid == 4_100_001));
+        assert_eq!(job_dir(Some(dir.path()), &cwd, 4_100_001), legacy);
+        let said = stop(Some(dir.path()), &cwd, 4_100_001).await.unwrap();
+        assert!(said.contains("already exited 0"), "{said}");
+
+        let fresh = start(
+            "sleep 30",
+            &cwd,
+            Some(dir.path()),
+            &SandboxPolicy::default(),
+        )
+        .await
+        .expect("start");
+        assert!(fresh.log.starts_with(jobs_dir(Some(dir.path()), &cwd)));
+        assert!(!legacy.join(format!("{}.json", fresh.pid)).exists());
+        let all = list(Some(dir.path()), &cwd);
+        assert!(all.iter().any(|j| j.pid == fresh.pid) && all.iter().any(|j| j.pid == 4_100_001));
+        stop(Some(dir.path()), &cwd, fresh.pid).await.unwrap();
     }
 
     #[test]

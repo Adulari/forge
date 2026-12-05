@@ -9,7 +9,7 @@
 use forge_tui::board::{BoardAction, BoardEvent, ToastLevel};
 use tokio::sync::mpsc;
 
-use super::client::{api_url, create_session, fetch_detail, post_action};
+use super::client::{api_url, create_session, delete_action, fetch_detail, post_action};
 use super::dispatch_client as dc;
 use super::sockets::SocketPool;
 use super::{short_id, Ev};
@@ -23,6 +23,8 @@ pub(crate) enum After {
     None,
     Quit,
     Attach(String),
+    /// F2: hand the terminal to IDE mode, come back when it closes.
+    OpenIde,
 }
 
 pub(crate) struct Host<'a> {
@@ -33,12 +35,33 @@ pub(crate) struct Host<'a> {
     pub(crate) refresh: &'a mpsc::UnboundedSender<()>,
     pub(crate) pool: &'a mut SocketPool,
     pub(crate) clipboard: &'a mut Option<arboard::Clipboard>,
+    /// The start of the "while you were away" window `B` reopens.
+    pub(crate) brief_since: i64,
 }
 
 pub(crate) fn perform(action: BoardAction, host: &mut Host<'_>) -> After {
     match action {
         BoardAction::Quit => return After::Quit,
         BoardAction::Attach(id) => return After::Attach(id),
+        BoardAction::OpenIde => return After::OpenIde,
+        BoardAction::ShowBrief => {
+            tokio::spawn(super::brief_host::show_brief(
+                host.base.to_string(),
+                host.token.to_string(),
+                host.brief_since,
+                true,
+                host.ev.clone(),
+            ));
+        }
+        BoardAction::Reclaim(cwd) => {
+            tokio::spawn(super::client::reclaim_action(
+                host.http.clone(),
+                api_url(host.base, host.token, "api/host/reclaim"),
+                cwd,
+                host.ev.clone(),
+                host.refresh.clone(),
+            ));
+        }
         BoardAction::Input(id, json) => host.pool.send(&id, &json),
         BoardAction::Interrupt(id) => host.post(
             &format!("api/sessions/{id}/interrupt"),
@@ -50,6 +73,15 @@ pub(crate) fn perform(action: BoardAction, host: &mut Host<'_>) -> After {
             serde_json::json!({}),
             format!("archived {}", short_id(&id)),
         ),
+        BoardAction::Delete(id) => {
+            tokio::spawn(delete_action(
+                host.http.clone(),
+                api_url(host.base, host.token, &format!("api/sessions/{id}")),
+                format!("deleted {} permanently", short_id(&id)),
+                host.ev.clone(),
+                host.refresh.clone(),
+            ));
+        }
         BoardAction::SetMode(id, mode) => host.post(
             &format!("api/sessions/{id}/mode"),
             serde_json::json!({ "mode": mode }),
@@ -120,6 +152,25 @@ pub(crate) fn perform(action: BoardAction, host: &mut Host<'_>) -> After {
         }
         BoardAction::Merge(id) => {
             tokio::spawn(dc::merge(
+                host.http.clone(),
+                host.base.to_string(),
+                host.token.to_string(),
+                id,
+                host.ev.clone(),
+                host.refresh.clone(),
+            ));
+        }
+        BoardAction::ShipPreview(id) => {
+            tokio::spawn(dc::ship_preview(
+                host.http.clone(),
+                host.base.to_string(),
+                host.token.to_string(),
+                id,
+                host.ev.clone(),
+            ));
+        }
+        BoardAction::Ship(id) => {
+            tokio::spawn(dc::ship(
                 host.http.clone(),
                 host.base.to_string(),
                 host.token.to_string(),

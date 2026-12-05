@@ -1,8 +1,9 @@
 pkgbase = forge-bin
 	pkgdesc = Fast, model-agnostic AI coding harness and CLI in Rust (prebuilt binary)
-	pkgver = 2.21.0
+	pkgver = 2.31.0
 	pkgrel = 1
-	url = https://github.com/florisvoskamp/forge
+	url = https://github.com/Adulari/forge
+	install = forge-bin.install
 	arch = x86_64
 	arch = aarch64
 	license = AGPL-3.0-only
@@ -10,9 +11,9 @@ pkgbase = forge-bin
 	conflicts = forge
 	options = !strip
 	options = !debug
-	source_x86_64 = forge-2.21.0-x86_64.tar.gz::https://github.com/florisvoskamp/forge/releases/download/v2.21.0/forge-x86_64-unknown-linux-gnu.tar.gz
-	sha256sums_x86_64 = ce339561767b77f12eaf12dcdd48308b8cda21fa7661f9ebbd207e67c2fd4301
-	source_aarch64 = forge-2.21.0-aarch64.tar.gz::https://github.com/florisvoskamp/forge/releases/download/v2.21.0/forge-aarch64-unknown-linux-gnu.tar.gz
-	sha256sums_aarch64 = 9e5a6b9b78a61ebbb82019716c48736fe906403bb1758db7051d5159cf27a862
+	source_x86_64 = forge-2.31.0-x86_64.tar.gz::https://github.com/Adulari/forge/releases/download/v2.31.0/forge-x86_64-unknown-linux-gnu.tar.gz
+	sha256sums_x86_64 = 89f4ab4194422292266ff9ab5b7308e8895bc5f6cd9099258568b6f0d5848022
+	source_aarch64 = forge-2.31.0-aarch64.tar.gz::https://github.com/Adulari/forge/releases/download/v2.31.0/forge-aarch64-unknown-linux-gnu.tar.gz
+	sha256sums_aarch64 = edec6a4d8fae4ed3b190082d29469b53bd9e8ed407693d77be7f6cc66669bd2d
 
 pkgname = forge-bin

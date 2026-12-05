@@ -17,6 +17,7 @@ use crate::theme::styles;
 
 /// Rows of the shell command band at most; longer commands end in an ellipsis.
 const SHELL_ROWS: usize = 5;
+const PYTHON_ROWS: usize = 14;
 
 /// A drawn decision block: the rows above its bottom border, and the hints inside that border.
 pub(super) struct Decision {
@@ -148,6 +149,8 @@ fn pending(app: &App) -> PendingPermission {
         tool: tool.trim().to_string(),
         side_effect: side.to_string(),
         focus: 0,
+        note: None,
+        trust_hint: None,
     }
 }
 
@@ -198,7 +201,7 @@ fn tilde(path: &str) -> String {
 
 /// The pending call's raw arguments: the newest card of that tool (fullscreen), else the call
 /// recorded when it started (inline has no cards).
-fn pending_args(app: &App, tool: &str) -> String {
+pub(crate) fn pending_args(app: &App, tool: &str) -> String {
     app.tool_cards
         .iter()
         .rev()
@@ -213,6 +216,11 @@ fn pending_args(app: &App, tool: &str) -> String {
                 .map(|c| c.args.clone())
         })
         .unwrap_or_default()
+}
+
+fn python_cell(args: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(args).ok()?;
+    value.get("code")?.as_str().map(str::to_string)
 }
 
 fn shell_command(args: &str) -> Option<String> {
@@ -247,6 +255,7 @@ fn title(app: &App, p: &PendingPermission, args: &str) -> String {
         },
         "edit_file" | "apply_patch" => format!("Allow {} of {target}?", verb(&p.tool)),
         "shell" => "Allow Shell to run this command?".to_string(),
+        "python" => "Allow Python to run this cell?".to_string(),
         _ if target.is_empty() => format!("Allow {}?", verb(&p.tool)),
         _ => format!("Allow {} {target}?", verb(&p.tool)),
     }
@@ -255,12 +264,23 @@ fn title(app: &App, p: &PendingPermission, args: &str) -> String {
 /// Subject rows: what changes.
 fn subject(app: &App, p: &PendingPermission, args: &str, width: usize) -> Vec<TextLine<'static>> {
     let sep = format!(" {} ", g().sep);
-    if p.tool == "shell" {
-        if let Some(cmd) = shell_command(args) {
+    let command = match p.tool.as_str() {
+        "shell" => shell_command(args).map(|c| (c, SHELL_ROWS)),
+        "python" => python_cell(args).map(|c| (c, PYTHON_ROWS)),
+        _ => None,
+    };
+    {
+        if let Some((cmd, cap)) = command {
             let painted = crate::theme::t().paints_backgrounds();
-            let mut rows = wrap(&plain(&cmd), width.saturating_sub(4));
-            if rows.len() > SHELL_ROWS {
-                rows.truncate(SHELL_ROWS);
+            let mut rows = if p.tool == "python" {
+                cmd.lines()
+                    .map(|l| fit(&l.replace('\t', "    "), width.saturating_sub(4)))
+                    .collect()
+            } else {
+                wrap(&plain(&cmd), width.saturating_sub(4))
+            };
+            if rows.len() > cap {
+                rows.truncate(cap);
                 if let Some(last) = rows.last_mut() {
                     *last = fit(&format!("{last} {}", g().ellipsis), width.saturating_sub(4));
                 }
@@ -272,7 +292,7 @@ fn subject(app: &App, p: &PendingPermission, args: &str, width: usize) -> Vec<Te
                     let prefix = if painted {
                         " ".to_string()
                     } else if i == 0 {
-                        "$ ".to_string()
+                        if p.tool == "python" { ">>> " } else { "$ " }.to_string()
                     } else {
                         "  ".to_string()
                     };
@@ -339,6 +359,30 @@ fn subject(app: &App, p: &PendingPermission, args: &str, width: usize) -> Vec<Te
     vec![TextLine::from(parts)]
 }
 
+/// One line saying why a prompt for a read-only command exists and how to stop it: the project is
+/// not trusted. Shortened in steps as the panel narrows, down to the bare command; never wrapped,
+/// so the choices stay put.
+fn trust_row(what: &str, width: usize) -> TextLine<'static> {
+    let sep = ": ";
+    let command = "forge trust";
+    let candidates = [
+        format!("Trust this project to skip prompts for read-only {what}"),
+        "Trust this project to skip these prompts".to_string(),
+        "Skip these prompts".to_string(),
+        "Skip prompts".to_string(),
+    ];
+    match candidates
+        .iter()
+        .find(|c| c.width() + sep.width() + command.width() <= width)
+    {
+        Some(lead) => TextLine::from(vec![
+            Span::styled(format!("{lead}{sep}"), styles::muted()),
+            Span::styled(command, styles::key_chip()),
+        ]),
+        None => TextLine::from(Span::styled(fit(command, width), styles::key_chip())),
+    }
+}
+
 fn choice_row(
     focused: bool,
     number: usize,
@@ -399,6 +443,9 @@ pub(super) fn permission_block(app: &App, width: u16) -> Decision {
         w,
     ));
     rows.extend(subject(app, &p, &args, w));
+    if let Some(what) = &p.trust_hint {
+        rows.push(trust_row(what, w));
+    }
     rows.push(TextLine::default());
     let scope = if p.tool.contains("__") {
         "this session"
@@ -416,15 +463,40 @@ pub(super) fn permission_block(app: &App, width: u16) -> Decision {
     );
     let short = format!("Always allow {} here ({scope})", p.tool);
     let always = if long.width() + 12 <= w { long } else { short };
+    let session_long = format!("Allow {} for this session (not saved)", p.tool);
+    let session = if session_long.width() + 12 <= w {
+        session_long
+    } else {
+        "Allow for this session".to_string()
+    };
+    let (always, session) = if p.tool == "python" {
+        let once = "Allow once (python cells always ask)".to_string();
+        (once.clone(), once)
+    } else {
+        (always, session)
+    };
     let labels = [
         ("Allow once".to_string(), "y  Enter"),
         (always, "a"),
         ("Deny".to_string(), "n  Esc"),
+        (session, "s"),
     ];
     for (i, (label, keys)) in labels.iter().enumerate() {
         rows.push(choice_row(i == p.focus, i + 1, label, keys, w));
     }
     debug_assert_eq!(labels.len(), PERMISSION_CHOICES.len());
+    if let Some(s) = &app.interaction_ui.suggestion {
+        let long = format!(
+            "You've allowed `{}` {}× here. Always allow in this project? (saved to .forge/config.toml)",
+            s.rule, s.allows
+        );
+        let short = format!("Always allow `{}` in this project", s.rule);
+        let label = if long.width() + 12 <= w { long } else { short };
+        rows.push(choice_row(false, 5, &label, "r", w));
+    }
+    if let Some(note) = &p.note {
+        rows.push(note_row(note, w));
+    }
     Decision {
         rail: super::chrome::border_style(app),
         rows,
@@ -432,12 +504,58 @@ pub(super) fn permission_block(app: &App, width: u16) -> Decision {
     }
 }
 
+/// The open note field: what the user typed, sent to the model with the answer Enter gives.
+fn note_row(note: &str, width: usize) -> TextLine<'static> {
+    let label = "  note  ";
+    let room = width.saturating_sub(label.width() + 1);
+    let text = if note.is_empty() {
+        Span::styled(
+            fit("why, or what to do instead (sent to the model)", room),
+            styles::faint(),
+        )
+    } else {
+        Span::styled(tail_within(note, room), styles::fg())
+    };
+    TextLine::from(vec![
+        Span::styled(label, styles::muted()),
+        text,
+        Span::styled(g().caret, styles::brand()),
+    ])
+}
+
+/// The end of `text` that fits `width` columns, so the cursor end stays visible while typing.
+fn tail_within(text: &str, width: usize) -> String {
+    let mut used = 0;
+    let mut tail: Vec<char> = Vec::new();
+    for c in text.chars().rev() {
+        let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if used + w > width {
+            break;
+        }
+        used += w;
+        tail.push(c);
+    }
+    tail.into_iter().rev().collect()
+}
+
 fn choice_hints(app: &App) -> Vec<Hint> {
+    if app.permission_note().is_some() {
+        return vec![
+            hint("Enter", "answer with note"),
+            hint("↑↓", "choose"),
+            hint("Esc", "drop note"),
+        ];
+    }
+    let suggested = app.interaction_ui.suggestion.is_some();
     let mut hints = vec![
         hint("↑↓", "choose"),
         hint("Enter", "confirm"),
-        hint("1-3", "pick"),
+        hint("1-4", "pick"),
     ];
+    if suggested {
+        hints.push(hint("r", "always allow this rule"));
+    }
+    hints.push(hint("Tab", "add note"));
     // Ctrl+T expands a tool card; inline has none (the diff is already in the scrollback).
     if app.fullscreen {
         hints.push(hint("Ctrl+T", "show diff"));
@@ -471,10 +589,12 @@ fn block(app: &App, width: u16) -> Option<Decision> {
         return Some(super::question::question_block(app, width, row_budget(app)));
     }
     app.prompt.as_ref()?;
+    let note_rows = usize::from(app.permission_note().is_some());
+    let suggestion_rows = usize::from(app.interaction_ui.suggestion.is_some());
     Some(clamp(
         permission_block(app, width),
         row_budget(app),
-        PERMISSION_CHOICES.len(),
+        PERMISSION_CHOICES.len() + note_rows + suggestion_rows,
     ))
 }
 

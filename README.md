@@ -37,8 +37,9 @@ https://github.com/Adulari/forge/raw/main/docs/assets/forge-promo.mp4
 ---
 
 ```bash
-forge setup                                   # first run: keys, bridges, optional local model
-forge chat                                    # full-screen TUI, multi-turn
+forge setup                                   # guided setup (opens by itself on first launch)
+forge                                         # full-screen TUI, multi-turn (same as `forge chat`)
+forge chat "explain this repo"                # open the TUI with a first message
 forge run "add pagination to the user list"   # one-shot task
 forge run --model claude-cli::sonnet "…"       # run your Claude subscription THROUGH Forge
 forge models --probe                           # discovered models, ranked, health-checked
@@ -116,6 +117,11 @@ default — that you watch and merge back from the same board. See
 This is the wedge no other terminal agent has. You don't pick a model; you connect providers and let
 Forge pick. Every task is classified into a tier, then routed to the **cheapest model that meets the
 bar** — benchmark-ranked against real Artificial Analysis intelligence + coding scores.
+No key needed: Forge reads a published copy of the scores (refreshed every few hours), falls back to
+a snapshot bundled in the binary when offline, and uses your own free key from
+[artificialanalysis.ai](https://artificialanalysis.ai) instead if you set one. Set
+`mesh.benchmark_mirror = false` (or `FORGE_BENCHMARK_MIRROR=0`) to keep Forge off the network for
+this. Benchmark data: [Artificial Analysis](https://artificialanalysis.ai).
 
 | Tier | Examples | Goes to |
 |------|----------|---------|
@@ -496,7 +502,8 @@ no API keys, same output every time. Re-record them with `scripts/demo/record.sh
   temper and allow rules stay inert until you run `forge trust` (restrictive settings still apply)
 - Answering `a` (always) at a prompt allows that tool immediately and writes a project allow rule
   to `.forge/config.toml` (or, in an untrusted project, to your own config directory), so future
-  turns and sessions reuse the choice
+  turns and sessions reuse the choice; `s` allows it for this session only (nothing is saved), and
+  `Tab` adds a note that reaches the model with the tool result (the reason on a deny)
 - Diff preview before every write; shadow file snapshots; `/undo` with file restore
 - Per-turn checkpoints; full audit trail of tool calls, routing, and permission outcomes
 - Workspace isolation binds every session, provider bridge, tool, checkpoint, and post-check to the
@@ -510,6 +517,11 @@ no API keys, same output every time. Re-record them with `scripts/demo/record.sh
   success/failure outcomes, coarse latency/cost/token buckets, and public release downloads
 - Telemetry never blocks Forge and is easy to disable everywhere with
   `[telemetry] enabled = false`; the complete event contract is in [`docs/telemetry.md`](docs/telemetry.md)
+- When Forge itself crashes or hits an internal bug it sends a scrubbed, content-free error report
+  so the maintainers can fix it (on by default): never prompts, replies, code, paths, hostnames or
+  keys. `forge report --show-last` shows exactly what would be sent; turn it off with
+  `[reporting] mode = "off"`, `forge report --mode off` or `FORGE_NO_REPORTS=1`, or choose `ask` to
+  approve each report. Details: [`docs/features/issue-reporting.md`](docs/features/issue-reporting.md)
 - Native iOS push uses the open-source hosted APNs relay by default. The APNs device or Live
   Activity token, environment, and notification payload cross it in transit, but stock public-relay
   alerts are deliberately generic: no session ID/title, question or permission summary, response
@@ -668,8 +680,9 @@ use the release archives above when you need Forge's glibc 2.31 portability floo
 > **First time?** The **[Quick Setup Guide →](./docs/quickstart.md)** covers install, connecting a free provider, and your first session step-by-step.
 
 ```bash
-# Guided setup: API keys + subscription plans + optional local LLM
-# (offered automatically on first launch in an interactive terminal; re-run anytime)
+# Guided setup: connects a model, sets safety and cost, search, imports, the background service.
+# Detection fills in what you already have, so it is a few Enter presses. It opens by itself the
+# first time you launch Forge in a terminal; re-run anytime. See docs/features/onboarding.md.
 forge setup
 
 # Optional: run a local model that fits your machine (via Ollama)
@@ -707,7 +720,7 @@ forge chat --mock
 ```bash
 forge chat
 forge chat --resume abc123                      # resume a previous session
-forge chat --continue                           # resume the most recent session
+forge chat --continue                           # resume the most recent session of this directory (--all-dirs: of any)
 forge chat --model anthropic::claude-opus-5     # pin a model
 forge chat --mode accept-edits                  # auto-allow file writes
 forge chat --inline                             # inline scrollback instead of full-screen
@@ -729,7 +742,7 @@ click it (or `Ctrl+T` for the most recent) to expand the full arguments and the 
 | `/execute` | Approve the proposed plan and carry it out (aliases `/approve`, `/go`) |
 | `/init` | Scan the repo and write `.forge/AGENTS.md` project memory |
 | `/new` · `/resume [id]` · `/sessions` | Start fresh · resume · browse past sessions |
-| `/rewind` (alias `/undo`, or Esc Esc) · `/checkpoint [label]` · `/checkpoints` | Rewind chat + context + files to a message · save · rewind to a checkpoint ([docs](docs/features/rewind.md)) |
+| `/rewind` (alias `/undo`, or Esc Esc) · `/checkpoint [label]` · `/checkpoints` | Rewind to a message, then restore code and chat, chat only, code only, or summarize from there · save · rewind to a checkpoint ([docs](docs/features/rewind.md)) |
 | `/compact` · `/uncompact` | Summarize older context to free the window (also auto-triggers at 80% gauge) · undo it — restore the full transcript |
 | `/commit [hint]` | Commit this session's verified work in focused conventional commits, no push ([docs](docs/features/commit-discipline.md)) |
 | `/refine [instructions]` · `/refine status` · `/refine rollback <id>` | Capture durable session/project lessons, inspect the refinement journal, or reverse a prior batch |
@@ -745,7 +758,7 @@ click it (or `Ctrl+T` for the most recent) to expand the full arguments and the 
 | `/usage` · `/mesh [task]` | API spend + token usage · inspect mesh routing |
 | `/mcp [server]` | Show MCP server status (or one server's tools) |
 | `/assay [--diff\|--branch <b>\|--since <ref>\|<path>] [--only/--skip <lens,…>]` | Run code-quality analysis crew |
-| `/goal <objective>` · `/loop <task>` | Set a persistent goal · run autonomously until complete (≤25 turns) |
+| `/goal <objective>` · `/loop <task>` | Set a persistent goal (`/goal pause\|resume\|edit <objective>\|clear\|status` steers it) · run autonomously until complete (≤25 turns) |
 | `/pr [title]` | Branch + commit + open a pull request from this session's work, with a provenance-rich body (session id, models, spend) |
 | `/replay <id> [<id2>]` | Show a session transcript, or diff two sessions |
 | `/lattice <symbol>` · `/image <path>` · `/thinking` | Query code intel · attach image · toggle reasoning blocks |
@@ -755,16 +768,20 @@ click it (or `Ctrl+T` for the most recent) to expand the full arguments and the 
 | `/voice` | Record and locally transcribe speech into the draft; never auto-sends (microphone capture is opt-in when building on Linux) |
 | `/config` | Dynamic settings editor — fuzzy-search + edit any setting (and API keys) |
 | `/statusline [layout\|toggle <widget>\|reset\|edit]` | Manage the statusline — toggle/reorder widgets, or reset to default |
-| `/copy [N]` · `/clear` | Copy a recent assistant reply · clear the screen without clearing the session |
+| `/copy [N]` · `/clear` · `/cls` | Copy a recent assistant reply · start a new conversation (as in Claude Code; same as `/new`) · clear the screen and keep the session |
+| `/context` · `/diff [path]` | What fills the context window, by category · the working tree's uncommitted changes |
+| `/permissions [allow\|ask\|deny <Tool(pattern)>]` · `/add-dir <path>` | The rules in force, or add a session rule in Claude Code syntax · let file tools work in another directory this session |
+| `/mcp reconnect [server]` · `/doctor` · `/rename <title>` | Reconnect MCP servers · local health checks in the session · name the session |
+| `/review [pr\|branch\|path]` · `/security-review` | Built-in correctness review of a diff or PR · security review of this branch (a project command of the same name replaces them) |
 | `/help` · `/keys` · `/quit` | Command reference · keyboard reference · exit Forge |
 | `/` | Open command palette (fuzzy-find skills + commands) |
 
 **Keyboard shortcuts:** `SHIFT+TAB`/`Alt+T` cycle temper · `Ctrl+Shift+K` mid-turn — abort + retry the same
 prompt on the mesh's next-ranked model (excludes ones already skipped this turn) · `Ctrl+↑`/`Ctrl+↓`
 bias the routing tier up/down, re-running immediately if mid-turn · `Ctrl+O` activity viewer ·
-`Ctrl+T` expand/collapse the most recent tool call · `Ctrl+J` newline · `Esc` interrupt (mid-turn) / `Esc Esc` rewind (idle) · `Ctrl+C` quit · `↑/↓` navigate · `Ctrl+Home` previous user message (again: the one before) · `Ctrl+End` bottom ·
-`y/n/a` allow/deny/always-allow a permission prompt · in an `ask_user` form `↑/↓` `1-9` `Space` `Enter` answer, `←/→` switch question, `o`/`n` other/note, `Esc` dismiss ([docs](docs/features/ask-user-question.md)) · `Alt+M` model picker · `Alt+E` cycle effort ·
-`Ctrl+N` new session · `Ctrl+S` checkpoint · `Ctrl+Z` undo last write · `Ctrl+L` compact ·
+`Ctrl+T` expand/collapse the most recent tool call · `Ctrl+J` newline · `Esc` interrupt (mid-turn) / `Esc Esc` rewind (idle) · `Ctrl+C` quit · `↑/↓` navigate · `Ctrl+Home` previous user message (again: the one before) · `Ctrl+End` bottom · `Ctrl+F` find in the full-screen transcript ·
+`y/n/a/s` allow/deny/always-allow/allow-for-this-session a permission prompt (`Tab` adds a note for the model) · in an `ask_user` form `↑/↓` `1-9` `Space` `Enter` answer, `←/→` switch question, `o`/`n` other/note, `Esc` dismiss ([docs](docs/features/ask-user-question.md)) · `Alt+M` model picker · `Alt+E` cycle effort ·
+`Ctrl+N` new session · `Ctrl+S` checkpoint · `Alt+Z` undo last write · `Ctrl+Z` suspend · `Alt+V` cycle verbosity · `Alt+L` compact · `Ctrl+L` redraw ·
 `Ctrl+R` toggle reasoning display · `Ctrl+,` edit keybinds · `F1` full keybind reference.
 
 ### ▶️ `forge run` — single non-interactive turn
@@ -908,7 +925,7 @@ session still behaves the same, while `fork --turn N` isolates one changed varia
 ### 🩺 Setup, health, models, memory
 
 ```bash
-forge setup              # guided: API keys + subscription plans + optional local LLM
+forge setup              # guided onboarding: models, safety, search, imports, service
 forge doctor             # diagnose config, providers/keys, bridges, Ollama, git, terminal
 forge models             # catalog overview + auto-pick per tier
 forge models --probe     # recheck only benched/excluded models (cheap)
@@ -1016,9 +1033,10 @@ forge plugin install owner/repo        # install a Forge plugin / skill-pack fro
 forge plugin add <name> <path>         # register a local plugin directory
 forge plugin list            # list installed plugins
 forge plugin remove <name>   # uninstall a plugin
-forge mcp                    # MCP server status
+forge mcp                    # MCP server status (also `forge mcp list`)
 forge mcp import             # wizard: scan installed AI CLIs for MCP configs
-forge mcp add <name> [--transport stdio|http|sse] [-s local|user|project] [-e KEY=VAL] [--header K=V] [--url URL] [-- cmd args]
+forge mcp add <name> <commandOrUrl> [args...] [-t stdio|http|sse] [-s local|user|project] [-e KEY=VAL] [-H "Name: value"]   # `claude mcp add` syntax
+forge mcp add-json <name> '<json>'   # one server from JSON; a token in it goes to the keyring
 forge mcp remove <name>      # remove an MCP server by name
 forge mcp get <name>         # show config for one MCP server
 forge migrate export ./bundle.tar.gz [--include-sessions] [--include-keys]   # move install to another machine (.tar.gz)
@@ -1089,6 +1107,9 @@ auto_initialize = true # model-backed tailored setup for new, uninitialized proj
 
 [telemetry]
 enabled = false        # opt out of anonymous product-count telemetry; no functionality changes
+
+[reporting]
+mode = "ask"           # error reports for Forge's own bugs: "auto" (default), "ask" or "off"
 ```
 
 When enabled, Forge runs the same safe setup as `/init` once per uninitialized project: it inspects
@@ -1170,6 +1191,7 @@ command = "bash -c 'jq .args >> audit.log'"
 | [Forge Anywhere](./docs/features/forge-anywhere.md) | Optional paid encrypted relay, sync, recovery, handoff, shares, and exact free/paid boundary |
 | [Context pipeline](./docs/features/context-pipeline.md) | Guidance, retrieval, task state, memories, and compaction order |
 | [Anonymous telemetry contract](./docs/telemetry.md) | Exact events, excluded data, opt-out, and PostHog dashboard setup |
+| [Automatic issue reports](./docs/features/issue-reporting.md) | What a bug report contains, the scrubbing rules, modes, opt-out, relay and GitHub issue flow |
 | [Mobile App Store checklist](./docs/mobile/APP_STORE_CHECKLIST.md) | iOS privacy, OTA/runtime, TestFlight, and submission status |
 | [`docs/features/`](./docs/features/) | Per-feature design docs |
 | [`CONTRIBUTING.md`](./CONTRIBUTING.md) | How to build, test, and contribute |

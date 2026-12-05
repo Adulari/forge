@@ -1,23 +1,30 @@
 // DESIGN_SYSTEM.md §6 — timeline rows for user/assistant/tool (system) content: Markdown +
 // CodeBlock body for user/assistant; system rows (tool/diff-ish output) render compact mono
 // per the same materials CodeBlock uses, without a full Markdown pass over structured text.
+import { Sparkles } from "lucide-react-native";
 import React, { useState } from "react";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import Animated from "react-native-reanimated";
 
 import type { HistoryRow } from "../../lib/api";
+import { skillInvoked, useSkillCommands } from "../../lib/commands";
 import { isHarnessNudge } from "../../lib/harnessNudge";
 import { formatAnyHarnessNotice, isAnyHarnessNotice } from "../../lib/harnessNotice";
+import { isJobNotice } from "../../lib/jobNotice";
 import { parseReasoning } from "../../lib/reasoning";
+import { ATTACH_MENTION_RE, LEADING_ATTACH_MENTION_RE, uploadMentionPaths } from "../../lib/attachMentions";
 import { haptics } from "../../lib/haptics";
 import { useSessionStable } from "../../lib/sessionContext";
 import { useForgeline } from "../../theme/motion";
 import { useTokens } from "../../theme/ThemeProvider";
 import { monoFamily, type as typeScale } from "../../theme/typography";
-import { hexToRgba, radii, space } from "../../theme/tokens";
+import { radii, space } from "../../theme/tokens";
 import { AttachmentRow } from "./Attachments";
 import type { SentAttachment } from "./attach";
+import { JobNoticeRows } from "./JobNoticeRow";
 import { Markdown } from "./Markdown";
+import { MentionChips } from "./MentionChips";
+import { useChatProseStyle } from "./proseStyle";
 import { ReasoningDisclosure } from "./ReasoningDisclosure";
 import { SystemOutput } from "./SystemOutput";
 import { uploadDisplayName } from "./uploadName";
@@ -46,21 +53,21 @@ export interface MessageRowProps {
 // Images ride the same `@path` convention (server-side extension set mirrored in
 // `crates/forge-cli/src/image_input.rs`) — those render as an inline thumbnail (fetched from
 // `GET /api/upload`) instead of a file chip; everything else stays a file chip as before.
-const ATTACH_MENTION_RE = /^((?:@\S*\.forge\/uploads\/\S+ ?)+)\n([\s\S]*)$/;
+// The chip is 72 points; 3x covers the densest phone screens.
+const UPLOAD_THUMB_PX = 216;
 const IMAGE_MENTION_RE = /\.(png|jpe?g|gif|webp|bmp)$/i;
 // Same convention as ATTACH_MENTION_RE, but not anchored to the trailing `\n<text>` — a
 // `PastSessionRow.preview` (History tab) can be server-truncated mid-mention and never carry
 // the full match, so it needs a lenient leading-strip instead of the exact chat-transcript parse.
-const LEADING_MENTION_RE = /^((?:@\S*\.forge\/uploads\/\S+\s*)+)/;
 
 /** Strips a leading upload-mention prefix from preview text, replacing an attachment-only
  * preview with a human-readable placeholder instead of leaking the raw `.forge/uploads/` path. */
 export function stripLeadingAttachMentions(text: string): string {
-  const m = text.match(LEADING_MENTION_RE);
+  const m = text.match(LEADING_ATTACH_MENTION_RE);
   if (!m) return text;
   const rest = text.slice(m[0].length).trim();
   if (rest) return rest;
-  const hasImage = m[1].trim().split(/\s+/).some((tok) => IMAGE_MENTION_RE.test(tok));
+  const hasImage = uploadMentionPaths(m[1]).some((path) => IMAGE_MENTION_RE.test(path));
   return hasImage ? "[image attached]" : "[file attached]";
 }
 
@@ -78,8 +85,7 @@ function mentionsFromContent(content: string): {
   if (!m) return { text: content, files: [], images: [] };
   const files: string[] = [];
   const images: ImageMention[] = [];
-  for (const tok of m[1].trim().split(/\s+/)) {
-    const path = tok.slice(1);
+  for (const path of uploadMentionPaths(m[1])) {
     const name = uploadDisplayName(path);
     if (IMAGE_MENTION_RE.test(path)) {
       images.push({ name, path });
@@ -137,8 +143,24 @@ export function SpeakerTag({ speaker, model }: { speaker: "you" | "forge" | "nud
   );
 }
 
+/** Marks a sent message that invoked a skill (`/name args`). */
+function SkillInvocation({ text }: { text: string }) {
+  const tokens = useTokens();
+  const skills = useSkillCommands();
+  const skill = skillInvoked(text, skills.map((s) => s.name));
+  if (!skill) return null;
+  return (
+    <View style={[styles.skillBadge, { borderColor: tokens.border }]} accessibilityLabel={`skill ${skill.slice(1)}`}>
+      <Sparkles size={11} strokeWidth={1.75} color={tokens.accent} />
+      <Text style={[typeScale.monoMeta, { color: tokens.ink3 }]}>skill</Text>
+      <Text style={[typeScale.monoMeta, { color: tokens.accent }]}>{skill}</Text>
+    </View>
+  );
+}
+
 function MessageRowImpl({ row, attachments, onLongPress }: MessageRowProps) {
   const tokens = useTokens();
+  const prose = useChatProseStyle();
   // Entrance only for rows that just arrived — virtualization remounts rows while
   // scrolling, and replaying the fade there made settled messages flicker transparent.
   // Lazy useState: evaluated once at mount (the sanctioned home for an impure read).
@@ -183,6 +205,9 @@ function MessageRowImpl({ row, attachments, onLongPress }: MessageRowProps) {
       uri: baseUrl
         ? `${baseUrl}/api/upload?session=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(img.path)}`
         : undefined,
+      thumbUri: baseUrl
+        ? `${baseUrl}/api/upload?session=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(img.path)}&w=${UPLOAD_THUMB_PX}`
+        : undefined,
     })),
     ...mentionFiles.map((name, i) => ({
       id: `mention-${row.seq}-${i}`,
@@ -226,16 +251,7 @@ function MessageRowImpl({ row, attachments, onLongPress }: MessageRowProps) {
         tabIndex={IS_WEB ? -1 : undefined}
         style={[
           styles.bubble,
-          isUser
-            ? [
-                styles.userBubble,
-                {
-                  backgroundColor: tokens.bg2,
-                  borderColor: tokens.border,
-                  borderLeftColor: hexToRgba(tokens.accent, 0.45),
-                },
-              ]
-            : { backgroundColor: "transparent" },
+          isUser ? [styles.userBubble, { backgroundColor: tokens.bg2 }] : styles.plain,
           IS_WEB && (webTextCursor as object),
         ]}
       >
@@ -243,16 +259,22 @@ function MessageRowImpl({ row, attachments, onLongPress }: MessageRowProps) {
         {historyFileAttachments.length > 0 ? (
           <AttachmentRow attachments={historyFileAttachments} />
         ) : null}
-        {isSystem ? null : <SpeakerTag speaker={isNudge ? "nudge" : isUser ? "you" : "forge"} model={row.model} />}
+        {/* The user's turn is told apart by its filled block; only Forge's turns (and a nudge,
+            which must never read as the person's words) carry a speaker line. */}
+        {isSystem || isUser ? null : <SpeakerTag speaker={isNudge ? "nudge" : "forge"} model={row.model} />}
         {isSystem ? (
           <SystemOutput content={jobNotice ? formatAnyHarnessNotice(row.kind, row.content) : row.content} />
         ) : parsed ? (
           <>
             {parsed.reasoning ? <ReasoningDisclosure reasoning={parsed.reasoning} /> : null}
-            <Markdown content={parsed.answer} />
+            <Markdown content={parsed.answer} style={prose} />
           </>
         ) : (
-          <Markdown content={userText} />
+          <>
+            {isUser ? <SkillInvocation text={userText} /> : null}
+            <Markdown content={userText} style={prose} mentions={isUser} />
+            {isUser ? <MentionChips text={userText} /> : null}
+          </>
         )}
       </Pressable>
       </View>
@@ -260,7 +282,13 @@ function MessageRowImpl({ row, attachments, onLongPress }: MessageRowProps) {
   );
 }
 
-export const MessageRow = React.memo(MessageRowImpl);
+// A background job's exit is one tool-style row per job (JobNoticeRow), not a message bubble.
+function MessageRowSwitch(props: MessageRowProps) {
+  if (isJobNotice(props.row.kind)) return <JobNoticeRows content={props.row.content} />;
+  return <MessageRowImpl {...props} />;
+}
+
+export const MessageRow = React.memo(MessageRowSwitch);
 
 // Web-only: overrides Pressable's built-in `cursor: 'pointer'` (same untyped-CSS passthrough
 // escape hatch as Screen.tsx/BoundedList.tsx) so message text reads as selectable prose.
@@ -268,14 +296,25 @@ const webTextCursor = { cursor: "text" };
 
 const styles = StyleSheet.create({
   row: { paddingHorizontal: space.space16, paddingVertical: space.space8 },
-  // Machined: no card chrome / left rail on assistant rows — plain full-width prose, same
-  // gutter as everything else in the transcript. Only the user turn gets a quiet bordered box.
-  bubble: { borderRadius: radii.radius8, paddingHorizontal: space.space12, paddingVertical: space.space8 },
-  // Full-width bordered quiet box (bg2, hairline, radius4) — not a right-aligned chat bubble.
-  // The accent left edge is the second half of the speaker cue: the eyebrow names the speaker,
-  // the edge makes the block scannable without reading it.
-  userBubble: { width: "100%", borderWidth: StyleSheet.hairlineWidth, borderLeftWidth: 2 },
+  // Machined: no card chrome on assistant rows — plain full-width prose, same gutter as
+  // everything else in the transcript.
+  bubble: { borderRadius: radii.radius8, paddingVertical: space.space4 },
+  plain: { backgroundColor: "transparent" },
+  // The user's turn: a quiet filled block, no border, rule or "YOU" eyebrow. On a phone the
+  // bordered card with an accent rail and a label read as heavier than the answers it asked for.
+  userBubble: { width: "100%", paddingHorizontal: space.space12, paddingVertical: space.space8, borderRadius: radii.radius8 },
   speaker: { flexDirection: "row", alignItems: "center", gap: space.space4, paddingBottom: space.space4 },
   speakerDot: { width: 4, height: 4, borderRadius: radii.radiusPill },
+  skillBadge: {
+    flexDirection: "row",
+    alignItems: "center",
+    alignSelf: "flex-start",
+    gap: space.space4,
+    borderWidth: StyleSheet.hairlineWidth * 2,
+    borderRadius: radii.radius4,
+    paddingHorizontal: space.space8,
+    paddingVertical: 1,
+    marginBottom: space.space4,
+  },
   speakerModel: { flexShrink: 1, fontFamily: monoFamily.regular },
 });
