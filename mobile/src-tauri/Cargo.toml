@@ -77,6 +77,8 @@ libc = "0.2"
 # Tauri exposes its WebKitGTK handle so the shell can grant Forge's audio-only getUserMedia
 # request. Without an embedder permission handler WebKitGTK denies microphone capture outright.
 webkit2gtk = { version = "2.0", features = ["v2_8"] }
+# linux_render::require_display: `gtk::init()` reports a missing display as an Err before tao panics on it.
+gtk = "0.18"
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }

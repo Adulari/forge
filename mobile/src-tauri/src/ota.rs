@@ -299,7 +299,7 @@ impl Ota {
         self.record_check(result.as_ref().err().cloned());
         if let Ok(Outcome::Staged(id)) = &result {
             eprintln!("forge: ota bundle {id} is ready; it applies on next launch");
-            if let Some(app) = self.app.get() {
+            if let Some(app) = self.app.get().filter(|_| !crate::lifecycle::is_exiting()) {
                 let _ = app.emit(PENDING_EVENT, id);
             }
         }

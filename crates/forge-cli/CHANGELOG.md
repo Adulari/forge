@@ -6,6 +6,11 @@ All notable changes to Forge are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Forge Desktop on Linux with no display (no `DISPLAY` or `WAYLAND_DISPLAY`, an SSH or headless session) now prints a one-line explanation and exits with status 1 instead of panicking with "Failed to initialize gtk backend!", and that panic is no longer filed as an automatic bug report (#1855).
+- Forge Desktop no longer risks the Windows "cannot move state from Destroyed" panic on quit: the tray icon and global shortcut are removed before the event loop shuts down, and background update tasks stop touching the app once shutdown has begun (#1856).
+
 ## [2.31.0] - 2026-12-02
 
 ### Added

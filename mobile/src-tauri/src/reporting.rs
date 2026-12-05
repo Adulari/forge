@@ -130,6 +130,13 @@ struct QueuedPanic {
     occurred_at: u64,
 }
 
+/// Panics that mean "this machine cannot run Forge Desktop", not "Forge has a bug".
+fn is_environment_panic(message: &str) -> bool {
+    message
+        .to_ascii_lowercase()
+        .contains("failed to initialize gtk backend")
+}
+
 fn queue_panic(info: &std::panic::PanicHookInfo<'_>) {
     if effective_mode() == "off" {
         return;
@@ -147,6 +154,9 @@ fn queue_panic(info: &std::panic::PanicHookInfo<'_>) {
         .map(|s| (*s).to_string())
         .or_else(|| info.payload().downcast_ref::<String>().cloned())
         .unwrap_or_default();
+    if is_environment_panic(&message) {
+        return;
+    }
     let site = format!(
         "tauri.panic.{}",
         location.split(':').next().unwrap_or("unknown")
@@ -276,6 +286,14 @@ mod tests {
             "127.0.0.1:9222"
         )])));
         assert!(!disabled_by(env(&[("WEBKIT_INSPECTOR_HTTP_SERVER", "  ")])));
+    }
+
+    #[test]
+    fn a_missing_display_is_not_queued_as_a_bug() {
+        assert!(is_environment_panic(
+            "Failed to initialize gtk backend!: BoolError { message: \"x\" }"
+        ));
+        assert!(!is_environment_panic("cannot move state from Destroyed"));
     }
 
     #[test]

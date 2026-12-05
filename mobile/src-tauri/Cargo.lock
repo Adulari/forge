@@ -1219,6 +1219,7 @@ dependencies = [
  "base64 0.22.1",
  "directories",
  "flate2",
+ "gtk",
  "libc",
  "mdns-sd",
  "minisign",
