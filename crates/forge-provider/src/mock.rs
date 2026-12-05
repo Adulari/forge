@@ -16,6 +16,7 @@ use async_trait::async_trait;
 use forge_types::{new_id, Message, Role, ToolCall, Usage};
 use serde_json::{json, Value};
 
+use crate::mock_advisor;
 use crate::mock_goal;
 use crate::mock_long;
 use crate::mock_soak;
@@ -80,6 +81,15 @@ impl Provider for MockProvider {
         tools: &[ToolSpec],
         on_event: &mut EventSink<'_>,
     ) -> Result<ModelResponse, ProviderError> {
+        if mock_advisor::is_advisor_review(messages) {
+            return Ok(resp(&mock_advisor::reply(messages), vec![], 120, 40));
+        }
+        if mock_goal::is_mission_draft(messages) {
+            return Ok(resp(&mock_goal::mission(), vec![], 120, 60));
+        }
+        if mock_goal::is_contract_draft(messages) {
+            return Ok(resp(&mock_goal::contract(), vec![], 120, 60));
+        }
         if mock_goal::is_goal_evaluation(messages) {
             return Ok(resp(&mock_goal::verdict(messages), vec![], 120, 40));
         }
@@ -139,6 +149,35 @@ impl Provider for MockProvider {
                 })
         });
 
+        // `mock:shell <command>` → run that one command through the `shell` tool, then answer.
+        // One call per user turn: the transcript after the last user message tells whether it ran.
+        if let Some(command) = shell_command_of(last_user) {
+            let ran = messages
+                .iter()
+                .rev()
+                .take_while(|m| m.role != Role::User)
+                .any(|m| {
+                    m.role == Role::Assistant && m.tool_calls.iter().any(|c| c.name == "shell")
+                });
+            if ran {
+                let content = "Ran the command.";
+                stream_words(content, on_event).await;
+                return Ok(resp(content, vec![], 42, 18));
+            }
+            let content = "Running it now.";
+            stream_words(content, on_event).await;
+            return Ok(resp(
+                content,
+                vec![ToolCall {
+                    id: new_id(),
+                    name: "shell".to_string(),
+                    args: json!({ "command": command }),
+                }],
+                30,
+                12,
+            ));
+        }
+
         // Planning turn → render the plan card, then stop for approval.
         if wants_plan {
             if plan_proposed {
@@ -162,6 +201,38 @@ impl Provider for MockProvider {
                             {"title": "Move every clap struct and enum out of main.rs into cli/args.rs without changing any field, variant, attribute, or doc comment", "detail": "Keep the parsed CLI surface byte-for-byte identical across the whole refactor so no command, flag, or help string shifts position."},
                         ],
                         "notes": "Pure mechanical move; cargo build after each step.",
+                    }),
+                }],
+                30,
+                12,
+            ));
+        }
+
+        // Delegation turn → fan out two read-only children, then summarize. Gated on the tool
+        // being offered so a child, which never has `spawn_agents`, answers its own task instead.
+        let wants_agents =
+            lu.contains("mock:agents") && tools.iter().any(|t| t.name == "spawn_agents");
+        if wants_agents {
+            let spawned = messages.iter().any(|m| {
+                m.role == Role::Assistant && m.tool_calls.iter().any(|c| c.name == "spawn_agents")
+            }) && messages.iter().any(|m| m.role == Role::Tool);
+            if spawned {
+                let content = "Both agents reported back.";
+                stream_words(content, on_event).await;
+                return Ok(resp(content, vec![], 42, 18));
+            }
+            let content = "Delegating two lookups.";
+            stream_words(content, on_event).await;
+            return Ok(resp(
+                content,
+                vec![ToolCall {
+                    id: new_id(),
+                    name: "spawn_agents".to_string(),
+                    args: json!({
+                        "agents": [
+                            {"agent": "explore", "task": "Read Cargo.toml and report the workspace members."},
+                            {"agent": "plan", "task": "Outline how to add a logging flag."},
+                        ],
                     }),
                 }],
                 30,
@@ -338,9 +409,38 @@ impl Provider for MockProvider {
     }
 }
 
+/// The command after a `mock:shell` trigger in a user message, as typed.
+fn shell_command_of(user_text: &str) -> Option<String> {
+    let at = user_text.to_lowercase().find("mock:shell")?;
+    let command = user_text[at + "mock:shell".len()..].trim();
+    (!command.is_empty()).then(|| command.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn mock_shell_runs_the_typed_command_once_per_turn() {
+        let p = MockProvider;
+        let mut msgs = vec![Message::user("mock:shell cd ~/code/forge && ls")];
+        let res = p.complete("mock", &msgs, &[], &mut |_| {}).await.unwrap();
+        assert_eq!(res.tool_calls[0].name, "shell");
+        assert_eq!(res.tool_calls[0].args["command"], "cd ~/code/forge && ls");
+        msgs.push(Message::assistant_tool_calls(
+            "Running it now.",
+            res.tool_calls,
+        ));
+        msgs.push(Message::new(Role::Tool, "ok"));
+        let res = p.complete("mock", &msgs, &[], &mut |_| {}).await.unwrap();
+        assert!(!res.wants_tools());
+        msgs.push(Message::user("mock:shell cd ~/code/forge && ls"));
+        let res = p.complete("mock", &msgs, &[], &mut |_| {}).await.unwrap();
+        assert!(
+            res.wants_tools(),
+            "a second user turn runs the command again"
+        );
+    }
 
     #[tokio::test]
     async fn first_turn_requests_a_tool() {
@@ -430,6 +530,46 @@ mod tests {
         ];
         let res2 = p.complete("mock", &after, &[], &mut |_| {}).await.unwrap();
         assert!(!res2.wants_tools(), "stops after the plan is on screen");
+    }
+
+    #[tokio::test]
+    async fn an_agents_prompt_spawns_two_children_then_summarizes() {
+        let p = MockProvider;
+        let tools = [ToolSpec {
+            name: "spawn_agents".into(),
+            description: String::new(),
+            schema: json!({}),
+        }];
+        let prompt = "mock:agents look around";
+        let res = p
+            .complete("mock", &[Message::user(prompt)], &tools, &mut |_| {})
+            .await
+            .unwrap();
+        assert_eq!(res.tool_calls[0].name, "spawn_agents");
+        assert_eq!(
+            res.tool_calls[0].args["agents"].as_array().unwrap().len(),
+            2
+        );
+
+        let after = vec![
+            Message::user(prompt),
+            Message::assistant_tool_calls("Delegating two lookups.", res.tool_calls.clone()),
+            Message::new(Role::Tool, "results"),
+        ];
+        let done = p
+            .complete("mock", &after, &tools, &mut |_| {})
+            .await
+            .unwrap();
+        assert!(!done.wants_tools());
+
+        let child = p
+            .complete("mock", &[Message::user(prompt)], &[], &mut |_| {})
+            .await
+            .unwrap();
+        assert_ne!(
+            child.tool_calls.first().map(|c| c.name.as_str()),
+            Some("spawn_agents")
+        );
     }
 
     #[tokio::test]

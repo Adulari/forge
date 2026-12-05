@@ -90,13 +90,26 @@ export function summarizeToolLine(rawLine: string | undefined): string {
   return target ? `${name} ${target}` : name;
 }
 
-/** A tool result whose text reads as a failure. Heuristic — a PERSISTED result row carries no
- * outcome flag (remote.rs `tool_phase` doc), so text is the only signal available. */
+/** Whole seconds a call took, from the one-second timestamps of its call and result rows. Null
+ * while it is still running or when either row carried no time. */
+export function callSeconds(invocation: Pick<ToolInvocation, "at" | "resultAt">): number | null {
+  if (invocation.at == null || invocation.resultAt == null) return null;
+  return Math.max(0, invocation.resultAt - invocation.at);
+}
+
+/** A tool result that reports a failure. A PERSISTED result row carries no outcome flag
+ * (remote.rs `tool_phase` doc), so this reads the shapes the daemon itself writes: a failed call
+ * is stored as `error: …` (tool_dispatch.rs), a live summary line opens with `✗`, a policy denial as `permission denied …`, and a
+ * shell call opens with `shell: exit <code>` (or `shell: timed out` / `could not start`). Only
+ * the opening is read: a file or command output that merely contains "error" or "0 failed" (a
+ * `run_code` trailer, a test summary) is not a failed call. */
 export function resultFailed(result: string | null): boolean {
   if (!result) return false;
-  const head = result.slice(0, 400);
-  if (/\bpermission denied\b/i.test(head)) return true;
-  return /\b(failed|error)\b/i.test(head) && !/\bpassed\b/i.test(head);
+  const head = result.trimStart().slice(0, 200);
+  // `✗` is the live transcript's failure mark ("✗ shell permission denied by policy").
+  if (/^(✗|error\b|permission denied\b)/i.test(head)) return true;
+  const shell = /^shell: (?:exit (-?\d+)|timed out|could not start)/.exec(head);
+  return shell !== null && shell[1] !== "0";
 }
 
 export interface ToolInvocation {
@@ -106,6 +119,26 @@ export interface ToolInvocation {
   args: string;
   /** What came back. `null` while the call is still in flight or its result was never stored. */
   result: string | null;
+  /** Unix seconds the call row and its result row were written; they bound which child agents a
+   * delegating call (`spawn_agents`, a workflow) started. Absent from a row the store gave no time. */
+  at?: number;
+  resultAt?: number | null;
+  /** Lines an edit call added and removed, as the daemon counted them from the full arguments. */
+  adds?: number;
+  dels?: number;
+  /** The reply that made this call, when the daemon attached its usage to the call row. */
+  usage?: ReplyUsage;
+}
+
+export interface ReplyUsage {
+  inputTokens: number;
+  outputTokens: number;
+  costUsd: number;
+}
+
+export function replyUsage(row: Pick<HistoryRow, "input_tokens" | "output_tokens" | "cost_usd">): ReplyUsage | undefined {
+  if (row.input_tokens == null && row.output_tokens == null && row.cost_usd == null) return undefined;
+  return { inputTokens: row.input_tokens ?? 0, outputTokens: row.output_tokens ?? 0, costUsd: row.cost_usd ?? 0 };
 }
 
 export type TranscriptEntry =
@@ -132,8 +165,11 @@ export function rowKind(row: HistoryRow): TranscriptKind {
  */
 export function buildTranscript(rowsNewestFirst: HistoryRow[]): TranscriptEntry[] {
   const out: TranscriptEntry[] = [];
-  // Index into `out` of the newest unanswered call per tool name.
-  const awaiting = new Map<string, number>();
+  // Indices into `out` of the unanswered calls per tool name, oldest first. A turn that makes
+  // several calls to one tool (parallel `run_code`s) is served as all the call rows and then all
+  // the result rows, in call order, so results pair first-in first-out. Pairing against only the
+  // newest call left every other call unanswered and every result but one an orphan row.
+  const awaiting = new Map<string, number[]>();
   let n = 0;
   for (let i = rowsNewestFirst.length - 1; i >= 0; i--) {
     const row = rowsNewestFirst[i];
@@ -156,22 +192,34 @@ export function buildTranscript(rowsNewestFirst: HistoryRow[]): TranscriptEntry[
       out.push({
         kind: "tool",
         key: `t${row.seq}-${n++}`,
-        invocation: { seq: row.seq, tool: row.tool ?? null, args: row.content, result: null },
+        invocation: {
+          seq: row.seq,
+          tool: row.tool ?? null,
+          args: row.content,
+          result: null,
+          at: row.created_at,
+          adds: row.adds,
+          dels: row.dels,
+          usage: replyUsage(row),
+        },
       });
-      awaiting.set(name, out.length - 1);
+      const queue = awaiting.get(name) ?? [];
+      queue.push(out.length - 1);
+      awaiting.set(name, queue);
       continue;
     }
-    const at = awaiting.get(name);
+    const queue = awaiting.get(name);
+    const at = queue?.shift();
     const pending = at === undefined ? undefined : out[at];
     if (pending && pending.kind === "tool" && pending.invocation.result === null) {
       pending.invocation.result = row.content;
-      awaiting.delete(name);
+      pending.invocation.resultAt = row.created_at;
       continue;
     }
     out.push({
       kind: "tool",
       key: `t${row.seq}-${n++}`,
-      invocation: { seq: row.seq, tool: row.tool ?? null, args: "", result: row.content },
+      invocation: { seq: row.seq, tool: row.tool ?? null, args: "", result: row.content, at: row.created_at, resultAt: row.created_at },
     });
   }
   return out.reverse();

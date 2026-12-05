@@ -13,6 +13,7 @@ use forge_tui::{App, CommandAction, Deferred};
 mod context;
 mod diff;
 mod doctor;
+mod lifecycle;
 mod permissions;
 
 type SharedSession = Arc<tokio::sync::Mutex<Session>>;
@@ -39,7 +40,11 @@ pub(super) async fn dispatch(action: CommandAction, session: &SharedSession, app
         CommandAction::McpReconnect(server) => reconnect_mcp(session, app, server).await,
         CommandAction::AddDir(path) => add_dir(session, app, &path).await,
         CommandAction::Doctor => doctor::start(app),
+        CommandAction::Bug(text) => crate::reporting::bug_card(app, &text),
         CommandAction::Rename(title) => rename(session, app, &title).await,
+        CommandAction::Star => lifecycle::toggle(session, app, lifecycle::Flag::Star),
+        CommandAction::Done => lifecycle::toggle(session, app, lifecycle::Flag::Done),
+        CommandAction::Archived(arg) => lifecycle::archived(session, app, &arg),
         // `dispatch_command` routes only the actions above here.
         _ => {}
     }
@@ -137,7 +142,7 @@ async fn rename(session: &SharedSession, app: &mut App, title: &str) {
 }
 
 /// The session's store and id without waiting for the session lock.
-fn session_store(
+pub(super) fn session_store(
     session: &SharedSession,
     live_id: &str,
 ) -> Option<(Arc<forge_store::Store>, String)> {

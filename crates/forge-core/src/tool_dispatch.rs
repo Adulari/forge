@@ -7,9 +7,51 @@ use super::*;
 mod deferred;
 mod denial;
 mod mcp;
+mod mcp_elicit;
 mod permission_hooks;
+mod readonly_batch;
 mod runtime_allow;
 mod tool_hooks;
+
+/// How often a running call's live tail is sampled for the UI.
+const LIVE_TAIL_TICK: std::time::Duration = std::time::Duration::from_millis(250);
+/// A silent command still re-reports at this cadence so the elapsed clock keeps moving.
+const LIVE_TAIL_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Drive `fut` (a foreground tool call) while sampling its rolling output tail to the presenter.
+/// The deltas are UI-only; `fut`'s result is returned untouched. A free function so the caller can
+/// lend only its presenter field while the tool future borrows the registry.
+async fn stream_live_tail<F: std::future::Future>(
+    presenter: &mut dyn Presenter,
+    name: &str,
+    fut: F,
+) -> F::Output {
+    let tail = forge_tools::LiveTail::default();
+    let fut = forge_tools::scope_live_tail(tail.clone(), fut);
+    tokio::pin!(fut);
+    let started = std::time::Instant::now();
+    let mut ticker = tokio::time::interval(LIVE_TAIL_TICK);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker.tick().await;
+    let (mut last_version, mut last_emit) = (0, started);
+    loop {
+        tokio::select! {
+            out = &mut fut => return out,
+            _ = ticker.tick() => {
+                let (lines, version) = tail.sample();
+                if version == last_version && last_emit.elapsed() < LIVE_TAIL_HEARTBEAT {
+                    continue;
+                }
+                (last_version, last_emit) = (version, std::time::Instant::now());
+                presenter.emit(PresenterEvent::ToolOutputDelta {
+                    name: name.to_string(),
+                    lines,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                });
+            }
+        }
+    }
+}
 
 impl Session {
     /// Steer main-checkout paths into a linked worktree session and compute the roots this call
@@ -35,120 +77,22 @@ impl Session {
         (args, roots)
     }
 
-    /// Execute a batch of side-effect-free tool calls CONCURRENTLY, then append their results in the
-    /// original order. When the model requests several independent reads/searches in one step,
-    /// running them together (instead of serially) is a direct latency win — and safe because
-    /// ReadOnly tools have no side effects, never prompt (permission resolves to Allow/Deny without
-    /// asking), don't snapshot, and queue no hints. Only used when all calls qualify and no hooks
-    /// are configured (PreToolUse/PostToolUse run on every call and must stay serial); otherwise the
-    /// caller falls back to the serial [`invoke_tool`] path.
-    /// Returns each call's `(name, failure_kind)` in original order so the caller can feed the
-    /// failure-loop guard exactly as the serial path does — a concurrent batch that keeps failing the
-    /// same way (e.g. two reads of ever-changing missing paths every step) must still be caught.
-    pub(crate) async fn run_readonly_batch(
-        &mut self,
-        msg_id: &str,
-        calls: &[forge_types::ToolCall],
-    ) -> Result<Vec<(String, Option<ErrorCategory>, String)>, CoreError> {
-        struct Pending {
-            id: String,
-            name: String,
-            args: serde_json::Value,
-            args_json: String,
-            allowed: bool,
-        }
-        // Phase 1 (serial): announce each call + resolve permission (pure; no prompt for ReadOnly).
-        let mut pend = Vec::with_capacity(calls.len());
-        for call in calls {
-            let args_json = serde_json::to_string(&call.args)?;
-            self.presenter.emit(PresenterEvent::ToolStart {
-                name: call.name.clone(),
-                args: args_json.clone(),
-            });
-            let allowed = matches!(
-                permission::decide(
-                    self.mode,
-                    forge_types::SideEffect::ReadOnly,
-                    &call.name,
-                    &call.args,
-                    &self.rules,
-                ),
-                PermissionDecision::Allow
-            );
-            pend.push(Pending {
-                id: call.id.clone(),
-                name: call.name.clone(),
-                args: call.args.clone(),
-                args_json,
-                allowed,
-            });
-        }
-        // Phase 2 (concurrent): run every allowed tool's `run()` together. Borrows `self.tools`
-        // immutably for the duration of the join; no `&mut self` is touched until it completes.
-        let results: Vec<(String, Option<String>, bool)> = {
-            let tools = &self.tools;
-            let futs = pend.iter().map(|p| async move {
-                if !p.allowed {
-                    return ("permission denied by policy".to_string(), None, false);
-                }
-                match tools.get(&p.name) {
-                    Some(tool) => match tool.run_full(&p.args).await {
-                        Ok(out) => (out.model, out.full, true),
-                        Err(e) => (format!("error: {e}"), None, false),
-                    },
-                    None => (format!("error: unknown tool '{}'", p.name), None, false),
-                }
-            });
-            futures::future::join_all(futs).await
-        };
-        // Phase 3 (serial): surface + persist + append each result in the ORIGINAL order, so every
-        // tool_call_id is answered in sequence. Also classify each result for the failure-loop guard.
-        let mut classified = Vec::with_capacity(pend.len());
-        for (p, (result, full, ok)) in pend.iter().zip(results) {
-            let shown_ok = ok && !(p.name == "shell" && shell_command_did_fail(&result));
-            self.emit_tool_card(&p.name, shown_ok, &result);
-            self.record_test_proof(&p.name, &p.args, &result, full.as_deref());
-            if ok {
-                self.note_read_files(&p.name, &p.args);
-            }
-            let kept = self.surface_full_output(&p.name, &p.id, full.as_deref(), &result);
-            let result = crate::tool_output::fit_for_model(result, kept.as_deref());
-            let result = if ok {
-                let touched = crate::instructions::touched_paths(&p.name, &p.args, None);
-                self.with_scoped_instructions(&touched, result)
-            } else {
-                result
-            };
-            self.store.record_tool_call(
-                msg_id,
-                &p.name,
-                &p.args_json,
-                &result,
-                if p.allowed { "allowed" } else { "denied" },
-                if ok { "ok" } else { "error" },
-            )?;
-            classified.push((
-                p.name.clone(),
-                classify_tool_failure(&result),
-                result.clone(),
-            ));
-            let seq = self.next_seq();
-            self.store.add_message_full(
-                &self.id,
-                seq,
-                Role::Tool,
-                &result,
-                None,
-                &[],
-                Some(&p.id),
-            )?;
-            self.transcript.push(Message::tool_result(&p.id, result));
-        }
-        Ok(classified)
-    }
-
     /// Run a single tool call, applying the permission policy, and return its result text.
     pub(crate) async fn invoke_tool(
+        &mut self,
+        msg_id: &str,
+        call: &forge_types::ToolCall,
+    ) -> Result<String, CoreError> {
+        let started = std::time::Instant::now();
+        let result = self.invoke_tool_inner(msg_id, call).await;
+        forge_reporting::event(
+            "tool_call",
+            Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
+        );
+        result
+    }
+
+    async fn invoke_tool_inner(
         &mut self,
         msg_id: &str,
         call: &forge_types::ToolCall,
@@ -183,6 +127,9 @@ impl Session {
         }
         // The subagent virtual tool is owned by core (it needs provider/router/store), not the
         // registry — intercept before the registry lookup (RFC subagent-orchestration).
+        if let Some(refusal) = self.delegation_refusal(&call.name) {
+            return Ok(refusal);
+        }
         if call.name == subagent::SPAWN_AGENTS_TOOL {
             return self.spawn_agents(msg_id, call).await;
         }
@@ -198,16 +145,29 @@ impl Session {
         if call.name == subagent::CANCEL_SUBAGENT_TOOL {
             return self.cancel_subagent(msg_id, call);
         }
+        if call.name == crate::subagent_wait::WAIT_FOR_SUBAGENTS_TOOL {
+            return self.wait_for_subagents(msg_id, call).await;
+        }
+        if call.name == crate::subagent_wait::STEER_SUBAGENT_TOOL {
+            return self.steer_subagent(msg_id, call).await;
+        }
         // Workflow scripts are core-owned for the same reason (docs/rfcs/forge-workflow.md).
         if call.name == workflow::RUN_WORKFLOW_TOOL {
             return self.run_workflow(msg_id, call).await;
         }
         // The interactive question tool is core-owned too (it needs the presenter).
         if call.name == ASK_USER_TOOL {
-            return self.ask_user(msg_id, call);
+            return self.ask_user(msg_id, call).await;
         }
         // Task tracking is core-owned (it mutates session state + persists + emits to the TUI).
         if call.name == UPDATE_TASKS_TOOL {
+            if !self.task_tool_on() {
+                return Ok(
+                    "update_tasks is not available in this session: there is no task list. Keep \
+                     the plan in your own notes and go on with the work."
+                        .to_string(),
+                );
+            }
             return self.update_tasks(msg_id, call);
         }
         // Plan presentation is core-owned (seeds tasks, persists the plan, drives the approval flow).
@@ -219,8 +179,14 @@ impl Session {
         if call.name == USE_SKILL_TOOL {
             return self.use_skill(msg_id, call);
         }
+        if call.name == CONSULT_EXPERT_TOOL {
+            return self.consult_expert_tool(call).await;
+        }
         // On-demand memory write — model calls this to persist a durable fact immediately,
         // without waiting for end-of-turn auto-capture.
+        if call.name == RECALL_TOOL {
+            return self.recall(msg_id, call);
+        }
         if call.name == REMEMBER_TOOL {
             return self.remember(msg_id, call).await;
         }
@@ -232,6 +198,9 @@ impl Session {
         }
         if call.name == fleet::LIST_SESSIONS_TOOL {
             return self.list_sessions(msg_id, call).await;
+        }
+        if self.control.is_some() && crate::control::is_control_tool(&call.name) {
+            return self.control_tool(msg_id, call).await;
         }
         // Plan and dispatch: recorded through the host the daemon wires into coordinator sessions.
         if call.name == crate::dispatch::DISPATCH_SESSIONS_TOOL {
@@ -418,15 +387,28 @@ impl Session {
         // call (missing a required field, or args that aren't an object) otherwise fails deep inside
         // the tool with an opaque message; instead return an actionable error naming what's missing
         // plus the required fields, so the model self-corrects on the next step instead of thrashing.
-        let validation = validate_tool_args(&tool.schema(), &effective_args).and_then(|()| {
-            // `command` and `commands` are alternatives, which `required` cannot express without
-            // a schema combinator some providers reject; hold the line here instead.
-            if call.name == "shell" && forge_types::shell_command_text(&effective_args).is_none() {
-                Err("missing required field: command (or commands)".to_string())
-            } else {
+        let tool_schema = tool.schema();
+        let validation = validate_tool_args(&tool_schema, &effective_args)
+            .and_then(|()| {
+                if forge_tools::harness::arg_coercion() {
+                    let problems = forge_tools::type_mismatches(&tool_schema, &effective_args);
+                    if !problems.is_empty() {
+                        return Err(problems.join("; "));
+                    }
+                }
                 Ok(())
-            }
-        });
+            })
+            .and_then(|()| {
+                // `command` and `commands` are alternatives, which `required` cannot express without
+                // a schema combinator some providers reject; hold the line here instead.
+                if call.name == "shell"
+                    && forge_types::shell_command_text(&effective_args).is_none()
+                {
+                    Err("missing required field: command (or commands)".to_string())
+                } else {
+                    Ok(())
+                }
+            });
         if let Err(reason) = validation {
             // Observed 2026-09-08: a session routed through a Headroom proxy (`[mesh] headroom`)
             // degraded into `{}` tool calls turn after turn — the proxy rewrites prior turns and
@@ -441,7 +423,13 @@ impl Session {
                         .to_string(),
                 ));
             }
-            let result = format!("error: invalid arguments for `{}` — {reason}", call.name);
+            let mut result = format!("error: invalid arguments for `{}` — {reason}", call.name);
+            if forge_tools::harness::arg_coercion() && !reason.contains("output limit") {
+                let schema = forge_tools::compact_schema(&tool_schema);
+                if !schema.is_empty() {
+                    result.push_str(&format!("\nParameters of `{}`:\n{schema}", call.name));
+                }
+            }
             self.presenter.emit(PresenterEvent::ToolResult {
                 name: call.name.clone(),
                 ok: false,
@@ -546,21 +534,29 @@ impl Session {
                 unreachable!("tool `{}` resolved above", call.name)
             };
             let run = self.evidence_scope(tool.run_full(&effective_args));
-            let outcome = if call.name == "shell"
-                && effective_args
-                    .get("background")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true)
-            {
-                // Only a job THIS call starts reports its exit to this session (see job_wake.rs).
-                let wake = self.job_wake.clone();
-                forge_tools::scope_job_exit_sink(
-                    std::sync::Arc::new(move |exit| wake.push(&exit)),
-                    run,
-                )
-                .await
+            let wake = self.job_wake.clone();
+            let exec = async {
+                if call.name == "shell"
+                    && (effective_args
+                        .get("background")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
+                        || forge_tools::harness::shell_autobackground())
+                {
+                    // Only a job THIS call starts reports its exit to this session (see job_wake.rs).
+                    forge_tools::scope_job_exit_sink(
+                        std::sync::Arc::new(move |exit| wake.push(&exit)),
+                        run,
+                    )
+                    .await
+                } else {
+                    run.await
+                }
+            };
+            let outcome = if call.name == "shell" {
+                stream_live_tail(self.presenter.as_mut(), &call.name, exec).await
             } else {
-                run.await
+                exec.await
             };
             match outcome {
                 Ok(out) => {
@@ -624,7 +620,9 @@ impl Session {
 
         // The call ran, so `ok` stays true for the failure tracker and the commit bookkeeping, but
         // a shell command that exited non-zero must not be drawn with a success mark.
-        let shown_ok = ok && !(call.name == "shell" && shell_command_did_fail(&result));
+        let shown_ok = ok
+            && !(call.name == "shell" && shell_command_did_fail(&result))
+            && !(call.name == forge_tools::PYTHON_TOOL && crate::eval_kernel::cell_failed(&result));
         self.presenter.emit(PresenterEvent::ToolResult {
             name: call.name.clone(),
             ok: shown_ok,
@@ -632,7 +630,13 @@ impl Session {
             detail: crate::tool_detail(&result),
         });
         let kept = self.surface_full_output(&call.name, &call.id, full.as_deref(), &result);
-        let mut result = crate::tool_output::fit_for_model(result, kept.as_deref());
+        let mut result = crate::tool_output::fit_for_model_capped(
+            result,
+            kept.as_deref(),
+            full.is_none(),
+            crate::codemode::inner_result_cap()
+                .unwrap_or(crate::tool_output::MODEL_RESULT_MAX_CHARS),
+        );
         if let (true, Some(note)) = (allowed, &answer.note) {
             result = format!("{result}\n\n{}", runtime_allow::note_for_model(true, note));
         }

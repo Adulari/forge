@@ -84,6 +84,12 @@ fn verb_and_detail(app: &App) -> (String, Option<String>) {
         }
         TurnPhase::Reasoning => ("Thinking".into(), None),
         TurnPhase::Responding => ("Writing".into(), None),
+        // Full-screen shows the running call in the transcript, target and all; the border only
+        // says what kind of work it is, so the command is not printed twice.
+        TurnPhase::RunningTool if app.fullscreen => (
+            running_phrase(tool_target(&activity.detail).as_deref()),
+            None,
+        ),
         TurnPhase::RunningTool => (
             match tool_target(&activity.detail) {
                 Some(name) => format!("Running {name}"),
@@ -93,6 +99,9 @@ fn verb_and_detail(app: &App) -> (String, Option<String>) {
         ),
         TurnPhase::ProcessingToolResult => ("Thinking".into(), Some("reading the result".into())),
         TurnPhase::Auxiliary => ("Working".into(), Some(activity.detail.clone())),
+        TurnPhase::Recovering if app.provider_outage.is_some() => {
+            ("Waiting".into(), Some("provider down".into()))
+        }
         TurnPhase::Recovering => match &app.model_search {
             Some((_, true)) => ("Retrying".into(), Some("same model".into())),
             _ => ("Finding a model".into(), None),
@@ -101,6 +110,28 @@ fn verb_and_detail(app: &App) -> (String, Option<String>) {
         TurnPhase::Compacting => ("Compacting".into(), None),
         TurnPhase::Finalizing => ("Finishing".into(), None),
     }
+}
+
+/// `Running a command` for `Run cargo test`: the work, from the verb alone.
+fn running_phrase(target: Option<&str>) -> String {
+    let verb = target
+        .and_then(|t| t.split_whitespace().next())
+        .unwrap_or("");
+    match verb {
+        "Run" => "Running a command",
+        "Read" => "Reading",
+        "Write" => "Writing a file",
+        "Edit" | "Patch" => "Editing",
+        "Search" | "Find" => "Searching",
+        "List" => "Listing",
+        "Fetch" => "Fetching",
+        "Web" => "Searching the web",
+        "Agents" => "Running agents",
+        "Script" => "Running a script",
+        "" => "Running tool",
+        other => return format!("Running {other}"),
+    }
+    .to_string()
 }
 
 fn busy_line(app: &App) -> Vec<Span<'static>> {
@@ -183,6 +214,13 @@ fn stop_line(
             "No progress · send continue",
             "send continue",
         )),
+        R::ProviderDown => Some((
+            false,
+            "Provider stayed down",
+            "send `continue` once it is back",
+            "Provider down · send continue",
+            "send continue",
+        )),
         R::NoOutput => Some((
             true,
             "No output, the turn failed",
@@ -241,6 +279,14 @@ pub(crate) fn live_state(app: &App, room: usize) -> Option<LiveState> {
                     styles::warn(),
                 ),
                 Span::styled(format!(" {} {what}", glyphs.sep), styles::muted()),
+            ],
+        });
+    }
+    if let Some(outage) = &app.provider_outage {
+        return Some(LiveState {
+            spans: vec![
+                Span::styled(glyphs.spin(app.tick).to_string(), styles::spinner(app.tick)),
+                Span::styled(format!(" {}", outage.status_line()), styles::warn()),
             ],
         });
     }
@@ -423,6 +469,7 @@ fn default_hints(app: &App) -> Vec<Hint> {
 /// its own set through its `hints` hook; otherwise the composer's own state decides.
 pub(crate) fn hints(app: &App) -> Vec<Hint> {
     super::permission::hints(app)
+        .or_else(|| crate::app::child_view::hints(app))
         .or_else(|| super::popups::hints(app))
         .or_else(|| super::panels::hints(app))
         .unwrap_or_else(|| default_hints(app))
@@ -536,18 +583,22 @@ impl App {
     /// Refresh the goal and loop chips from the autonomous runs' iteration counts (`None` when
     /// that run is not active). The goal chip shows task progress once a plan exists.
     pub fn set_autonomy_chips(&mut self, goal_iter: Option<usize>, loop_iter: Option<usize>) {
-        self.goal_chip = goal_iter.map(|iter| {
-            if self.tasks.is_empty() {
-                format!("iteration {iter}")
-            } else {
-                let done = self
-                    .tasks
-                    .iter()
-                    .filter(|t| t.status == forge_types::TodoStatus::Done)
-                    .count();
-                format!("{done}/{}", self.tasks.len())
-            }
-        });
+        let done = self
+            .tasks
+            .iter()
+            .filter(|t| t.status == forge_types::TodoStatus::Done)
+            .count();
+        let total = self.tasks.len();
+        self.goal_chip = match &self.goal {
+            Some(goal) => Some(goal.chip(done, total)),
+            None => goal_iter.map(|iter| {
+                if total == 0 {
+                    format!("iteration {iter}")
+                } else {
+                    format!("{done}/{total}")
+                }
+            }),
+        };
         self.loop_chip = loop_iter.map(|iter| format!("iteration {iter}"));
     }
 }

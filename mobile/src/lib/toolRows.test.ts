@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { HistoryRow } from "./api";
 import {
+  callSeconds,
   buildTranscript,
   formatArgs,
   resultFailed,
@@ -62,6 +63,19 @@ describe("resultFailed", () => {
   it("flags error/failed text but not a passing result", () => {
     expect(resultFailed("Error: boom")).toBe(true);
     expect(resultFailed("42 passed; 0 failed")).toBe(false);
+    expect(resultFailed("permission denied by policy")).toBe(true);
+  });
+
+  it("reads the shell exit code, not words in the output", () => {
+    expect(resultFailed("shell: exit 0 in 12ms\n\nerror: none, test result: 1 failed")).toBe(false);
+    expect(resultFailed("shell: exit 101 in 3ms\n\nok")).toBe(true);
+    expect(resultFailed("shell: exit 0 in 5ms (2/3 ok)")).toBe(false);
+    expect(resultFailed("shell: timed out after 30s (killed) in 30000ms")).toBe(true);
+  });
+
+  it("does not flag a successful result that mentions errors", () => {
+    expect(resultFailed("shell: exit 0 in 241ms\n\n5\n\n[run_code: 3 tool calls, 3 ok, 0 failed, 97.4s]")).toBe(false);
+    expect(resultFailed("fn handle_error() -> Result<(), Error> {}")).toBe(false);
     expect(resultFailed("all good")).toBe(false);
     expect(resultFailed(null)).toBe(false);
   });
@@ -83,6 +97,26 @@ describe("buildTranscript", () => {
     expect(tool.invocation.tool).toBe("shell");
     expect(tool.invocation.args).toBe('{"command":"echo hello"}');
     expect(tool.invocation.result).toBe("hello\n");
+  });
+
+  it("pairs parallel calls to one tool with their results in call order, one row per call", () => {
+    // newest-first: three run_code calls were served first, then their three results
+    const rows = [
+      row({ seq: 7, role: "tool", kind: "tool", tool: "run_code", tool_phase: "result", content: "error: third" }),
+      row({ seq: 6, role: "tool", kind: "tool", tool: "run_code", tool_phase: "result", content: "error: second" }),
+      row({ seq: 5, role: "tool", kind: "tool", tool: "run_code", tool_phase: "result", content: "ok first" }),
+      row({ seq: 4, role: "tool", kind: "tool", tool: "run_code", tool_phase: "call", content: '{"code":"c"}' }),
+      row({ seq: 3, role: "tool", kind: "tool", tool: "run_code", tool_phase: "call", content: '{"code":"b"}' }),
+      row({ seq: 2, role: "tool", kind: "tool", tool: "run_code", tool_phase: "call", content: '{"code":"a"}' }),
+      row({ seq: 1, role: "user", kind: "user", content: "go" }),
+    ];
+    const tools = buildTranscript(rows).filter((e) => e.kind === "tool");
+    expect(tools).toHaveLength(3);
+    expect(tools.map((e) => (e.kind === "tool" ? [e.invocation.args, e.invocation.result] : null))).toEqual([
+      ['{"code":"c"}', "error: third"],
+      ['{"code":"b"}', "error: second"],
+      ['{"code":"a"}', "ok first"],
+    ]);
   });
 
   it("keeps a call whose result never arrived (result null)", () => {
@@ -143,5 +177,35 @@ describe("buildTranscript", () => {
   it("never drops a genuinely blank user turn (the filter is assistant-only)", () => {
     const rows = [row({ seq: 1, role: "user", kind: "user", content: "" })];
     expect(buildTranscript(rows)).toHaveLength(1);
+  });
+});
+
+describe("what an edit call and its reply carry", () => {
+  it("keeps the daemon's line counts, the reply's usage and the time the call took", () => {
+    const out = buildTranscript([
+      row({ seq: 3, role: "tool", kind: "tool", tool: "edit_file", tool_phase: "result", content: "ok", created_at: 107 }),
+      row({
+        seq: 2,
+        role: "tool",
+        kind: "tool",
+        tool: "edit_file",
+        tool_phase: "call",
+        content: '{"path":"a.rs"}',
+        created_at: 100,
+        adds: 4,
+        dels: 1,
+        input_tokens: 900,
+        output_tokens: 40,
+        cost_usd: 0.02,
+      }),
+    ]);
+    const inv = out[0].kind === "tool" ? out[0].invocation : null;
+    expect(inv).toMatchObject({ adds: 4, dels: 1, usage: { inputTokens: 900, outputTokens: 40, costUsd: 0.02 } });
+    expect(callSeconds(inv!)).toBe(7);
+  });
+
+  it("has no duration for a call that has not answered", () => {
+    expect(callSeconds({ at: 5, resultAt: null })).toBeNull();
+    expect(callSeconds({ at: 5, resultAt: 4 })).toBe(0);
   });
 });

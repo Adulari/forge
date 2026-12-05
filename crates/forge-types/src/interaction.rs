@@ -49,6 +49,14 @@ pub struct Question {
     /// The user may attach an optional free-text note to their choice.
     #[serde(default = "default_true")]
     pub allow_note: bool,
+    /// The free-text answer is a secret (an MCP elicitation password or token): surfaces mask it
+    /// as it is typed and the answer is never echoed into the transcript or tool cards.
+    #[serde(default)]
+    pub secret: bool,
+    /// Only the human may answer: an unattended session keeps waiting for them even when an
+    /// expert is configured to answer questions.
+    #[serde(default)]
+    pub requires_human: bool,
 }
 
 fn default_true() -> bool {
@@ -64,6 +72,8 @@ impl Question {
             multi: false,
             allow_other: allow_other || options.is_empty(),
             allow_note: false,
+            secret: false,
+            requires_human: false,
         }
     }
 }
@@ -180,6 +190,14 @@ pub enum PresenterEvent {
         model: String,
         purpose: String,
     },
+    /// A stronger expert model was consulted (`[harness.expert]`). `status` is the ready-to-show
+    /// line (`expert: <model> · 1 consult · 2.1% of weekly window`); `summary` is the diagnosis.
+    ExpertConsult {
+        trigger: String,
+        model: String,
+        summary: String,
+        status: String,
+    },
     /// Characters streamed by the active auxiliary call. Kept separate from assistant reasoning
     /// so internal diagnostics never leak into or pollute the conversation transcript.
     AuxiliaryProgress {
@@ -199,9 +217,44 @@ pub enum PresenterEvent {
         model: String,
         retrying: bool,
     },
+    /// The turn's provider is down and the turn is waiting it out (`mesh.outage_wait_secs`). Sent
+    /// before every probe of the long wait so a surface can show "down since / next try / until"
+    /// and keep the countdown honest. Times are unix seconds.
+    ProviderOutage {
+        model: String,
+        since: u64,
+        next_try: u64,
+        attempt: u32,
+        until: u64,
+        reason: String,
+    },
+    /// The turn stopped short and the core stored the "Turn stopped (<reason>): <what to do>" note
+    /// for it. Sent once, from the choke point that writes the note, so a live surface shows the
+    /// line the moment the turn ends instead of after a resume. Never sent for an error end (the
+    /// `Error` event says that) or when the newest row already explained the stop.
+    TurnStopped {
+        /// The stored `turn.end_reason`.
+        reason: String,
+        /// `Turn stopped (<plain reason>): <what to do>`, without a glyph.
+        text: String,
+    },
+    /// The provider answered again after a [`PresenterEvent::ProviderOutage`] wait; the turn
+    /// carries on.
+    ProviderRecovered {
+        model: String,
+        down_secs: u64,
+    },
     ToolStart {
         name: String,
         args: String,
+    },
+    /// A rolling tail of a foreground tool call's live output (the last few ANSI-stripped lines)
+    /// plus how long it has run, sampled a few times a second while the call is in flight. UI
+    /// only: never reaches the model's context or the store. The call's `ToolResult` supersedes it.
+    ToolOutputDelta {
+        name: String,
+        lines: Vec<String>,
+        elapsed_ms: u64,
     },
     ToolResult {
         name: String,
@@ -351,6 +404,20 @@ impl ConfirmOutcome {
 pub struct ConfirmReply {
     pub outcome: ConfirmOutcome,
     pub note: Option<String>,
+    /// The person accepted the rule the prompt offered (see [`RuleSuggestion`]): the call is
+    /// allowed and the rule is written to the project. Only meaningful after `offer_rule`
+    /// returned `true`.
+    pub accept_rule: bool,
+}
+
+/// A standing rule a permission prompt offers after the person approved the same command shape
+/// several times in a project and never refused it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RuleSuggestion {
+    /// The rule exactly as it would be written, e.g. `cargo test *`.
+    pub rule: String,
+    /// How many times the shape was allowed in this project.
+    pub allows: u32,
 }
 
 impl ConfirmReply {
@@ -360,6 +427,16 @@ impl ConfirmReply {
         Self {
             outcome,
             note: (!note.is_empty()).then(|| note.to_string()),
+            accept_rule: false,
+        }
+    }
+
+    /// An allow that also accepts the offered rule.
+    pub fn accepting_rule() -> Self {
+        Self {
+            outcome: ConfirmOutcome::Allow,
+            note: None,
+            accept_rule: true,
         }
     }
 }
@@ -369,8 +446,26 @@ impl From<ConfirmOutcome> for ConfirmReply {
         Self {
             outcome,
             note: None,
+            accept_rule: false,
         }
     }
+}
+
+/// What waiting on a form for a bounded time came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormWait {
+    Answered(Vec<Answer>),
+    /// Nobody answered and nobody is attached; the form is still open.
+    Parked,
+}
+
+/// What became of an expert's answer to a parked form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExpertOffer {
+    /// The form is closed with the expert's answers.
+    Applied,
+    /// A human had already answered; these are their answers.
+    Human(Vec<Answer>),
 }
 
 /// Rendering and interaction interface implemented by every Forge surface adapter.
@@ -381,6 +476,11 @@ pub trait Presenter: Send {
     /// way to type one keep this default.
     fn confirm_reply(&mut self, tool: &str, side_effect: SideEffect) -> ConfirmReply {
         self.confirm(tool, side_effect).into()
+    }
+    /// Show `suggestion` on the next [`Presenter::confirm_reply`] prompt. Returns whether this
+    /// surface can: only then does the session count an answer without it as turning it down.
+    fn offer_rule(&mut self, _suggestion: &RuleSuggestion) -> bool {
+        false
     }
     fn ask(&mut self, question: &str, options: &[QChoice], allow_other: bool) -> String;
     /// Ask several questions as one form (multi-select, free text, notes). Surfaces without a
@@ -398,6 +498,31 @@ pub trait Presenter: Send {
             })
             .collect()
     }
+    /// [`Presenter::ask_form`] that may give up waiting: the form stays open and `Parked` comes
+    /// back once `grace` has passed with nobody attached and no answer. The default never parks.
+    /// A surface that parks must also implement [`Presenter::offer_expert_answer`] and
+    /// [`Presenter::await_parked_form`].
+    fn ask_form_parking(
+        &mut self,
+        questions: &[Question],
+        _grace: std::time::Duration,
+    ) -> FormWait {
+        FormWait::Answered(self.ask_form(questions))
+    }
+    /// Close a parked form with an expert's `answers` unless a human answered first, in which
+    /// case their answers come back and the expert's are dropped.
+    fn offer_expert_answer(
+        &mut self,
+        _answers: &[Answer],
+        _model: &str,
+        _reason: &str,
+    ) -> ExpertOffer {
+        ExpertOffer::Human(Vec::new())
+    }
+    /// Keep waiting for a human on a parked form.
+    fn await_parked_form(&mut self) -> Vec<Answer> {
+        Vec::new()
+    }
     fn read_line(&mut self) -> Option<String>;
     /// Whether a human is present to answer a prompt on this surface. `false` for headless
     /// `forge run` and other unattended surfaces, where "paused — send `continue`" is a silent
@@ -405,9 +530,21 @@ pub trait Presenter: Send {
     fn is_attended(&self) -> bool {
         true
     }
+    /// Whether a person reads and answers forms on this surface. An MCP server's elicitation
+    /// (a confirmation, a token, a login link) is put to the user only where this is `true`;
+    /// everywhere else, including surfaces whose `ask` auto-picks the first option, it is
+    /// declined rather than answered on someone's behalf.
+    fn can_answer_elicitation(&self) -> bool {
+        false
+    }
     fn recap_sink(&self) -> Option<Box<dyn Presenter>> {
         None
     }
+    /// The stored end reason of the turn about to finish (`final_answer`,
+    /// `final_answer_mid_intent`, `stalled`, `provider_error`, ...), delivered just before
+    /// [`PresenterEvent::Done`] (or before the turn's error returns). Machine-readable surfaces
+    /// include it; the rest ignore it.
+    fn turn_end_reason(&mut self, _reason: &str) {}
     /// Whether this surface renders [`PresenterEvent::Recap`]. When `false` the session skips the
     /// recap side call instead of paying its latency and tokens for an event nobody shows.
     fn consumes_recap(&self) -> bool {

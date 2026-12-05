@@ -159,6 +159,9 @@ pub(crate) async fn build_session_with_self_mcp(
     session_cwd: Option<&str>,
 ) -> Result<Session> {
     let mut clock = StartupClock::start();
+    if mock {
+        super::goal_envelope::MOCK_SESSION.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     // The first turn's routing reads both before its first token: the tokenizer vocabulary
     // (~150 ms to build) and the Codex plan (an OS keyring round trip). Start them now so they
     // overlap the rest of startup instead of adding to the first token.
@@ -257,6 +260,7 @@ pub(crate) async fn build_session_with_self_mcp(
         mcp_config.servers.insert(
             0,
             forge_config::McpServerConfig {
+                disabled_tools: Vec::new(),
                 name: "forge".to_string(),
                 transport: forge_config::McpTransport::Stdio {
                     command: exe.to_string_lossy().into_owned(),
@@ -270,6 +274,7 @@ pub(crate) async fn build_session_with_self_mcp(
             },
         );
     }
+    super::session_mcp_off::apply(&mut mcp_config);
     let config_has_mcp = mcp_config.active_servers().next().is_some();
     let lattice_enabled = config.lattice.enabled;
     let config_lattice_watch = config.lattice.watch;
@@ -334,6 +339,17 @@ pub(crate) async fn build_session_with_self_mcp(
         crate::cli::commands::models::retire_verified_provider_exclusions(
             &store, &config, excluded,
         );
+    }
+    // An installed claude with no bridge token is a configuration gap, not an outage: routing
+    // skips it quietly, so say why once per session (never per retry) and how to fix it.
+    if !mock
+        && presenter.is_attended()
+        && forge_provider::CliKind::ClaudeCode.available()
+        && !forge_provider::bridge_auth_present()
+    {
+        presenter.emit(forge_tui::PresenterEvent::Warning(
+            forge_provider::BRIDGE_SETUP_HINT.to_string(),
+        ));
     }
 
     // Auto-discovery: build a live model catalog so the mesh routes to the best usable model
@@ -453,6 +469,9 @@ pub(crate) async fn build_session_with_self_mcp(
     if let Some(shell_tool) = sandboxed_shell_tool_in(&config, &workspace_root) {
         tools.register(Box::new(shell_tool));
     }
+    if config.harness.eval_kernel {
+        register_eval_kernel(&mut tools, &config, &workspace_root);
+    }
     let mut lattice_update_rx = None;
     if let Some(lat) = &lattice {
         tools.register(Box::new(forge_tools::LatticeTool::new(Arc::clone(lat))));
@@ -505,6 +524,7 @@ pub(crate) async fn build_session_with_self_mcp(
     }
 
     let lsp_config = config.lsp.clone();
+    let lsp_pool = super::lsp_nav::build(&config, &mut tools);
     let mut session = match resume {
         Some(ref prefix) => {
             let full = resolve_session(&store, prefix)?;
@@ -651,9 +671,7 @@ pub(crate) async fn build_session_with_self_mcp(
         }
     }
     if lsp_config.enabled {
-        session.set_lsp(Some(std::sync::Arc::new(
-            forge_lsp::LspRegistry::from_config(&lsp_config),
-        )));
+        session.set_lsp(lsp_pool);
     }
     clock.mark("skills + mcp + lsp");
     super::skill_invoke::apply_one_shot_grant(&mut session);
@@ -770,6 +788,7 @@ mod tests {
 
     fn stdio_server(name: &str, command: &str, args: &[&str]) -> forge_config::McpServerConfig {
         forge_config::McpServerConfig {
+            disabled_tools: Vec::new(),
             name: name.to_string(),
             transport: forge_config::McpTransport::Stdio {
                 command: command.to_string(),

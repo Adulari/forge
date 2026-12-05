@@ -3,6 +3,7 @@
 //! This owner preserves parent-child persistence and presenter ordering across delegated work.
 
 use super::*;
+use crate::detached_subagents::lifecycle_event;
 
 impl Session {
     /// The subagent types this session's `spawn_agents` can use: Forge's built-ins overlaid by the
@@ -27,6 +28,13 @@ impl Session {
     ) -> Result<String, CoreError> {
         if !self.config.mesh.subagents.enabled {
             return Ok("spawn_agents is disabled ([mesh.subagents] enabled = false)".to_string());
+        }
+        if self.delegation_off {
+            return Ok(
+                "delegation is switched off for this thread by the user; do the work yourself \
+                 with your own tools"
+                    .to_string(),
+            );
         }
         let args_json = serde_json::to_string(&call.args)?;
         let max = self.config.mesh.subagents.max_agents;
@@ -59,6 +67,7 @@ impl Session {
         ));
         let repo_root = self.workspace.root().to_path_buf();
         let ctx = subagent::AgentCtx {
+            outage_deadline: self.outage_deadline(),
             provider: Arc::clone(&self.provider),
             router: Arc::clone(&self.router),
             store: Arc::clone(&self.store),
@@ -73,6 +82,7 @@ impl Session {
             repo_root,
             effective_pin: self.effective_pin(),
             inherit_pin: !self.subagents_free(),
+            asker: None,
         };
         let parent_id = self.id.clone();
         let max_concurrency = self.config.mesh.subagents.max_concurrency;
@@ -88,6 +98,7 @@ impl Session {
                 &parent_id,
                 requests,
                 budget,
+                self.detached_sink(),
             )
             .await
             {
@@ -108,49 +119,41 @@ impl Session {
 
         // Drive the shared orchestrator, turning each child lifecycle into a presenter event
         // (running children animate live; completed ones fold into the scrollback box).
-        let presenter = &mut self.presenter;
-        let mut on_event = |ev: subagent::Lifecycle| match ev {
-            subagent::Lifecycle::Start {
-                id,
-                agent,
-                task,
-                model,
-            } => presenter.emit(PresenterEvent::SubagentStart {
-                id: id.to_string(),
-                agent: agent.to_string(),
-                task: task.to_string(),
-                model: Some(model.to_string()),
-                phase: None,
-            }),
-            subagent::Lifecycle::Progress { id, snippet } => {
-                presenter.emit(PresenterEvent::SubagentProgress {
-                    id: id.to_string(),
-                    snippet: snippet.to_string(),
-                })
-            }
-            subagent::Lifecycle::Done {
-                id,
-                agent,
-                ok,
-                summary,
-                cost_usd,
-            } => presenter.emit(PresenterEvent::SubagentResult {
-                id: id.to_string(),
-                agent: agent.to_string(),
-                ok,
-                summary: summary.to_string(),
-                cost_usd,
-            }),
+        // A child's `Ask` decision is hosted on this session's prompt while it waits in here; an
+        // unattended surface has no one to ask, so the child's call is refused with a reason.
+        let (asker, mut questions) = crate::child_ask::channel_asker();
+        let ctx = subagent::AgentCtx {
+            asker: self.presenter.is_attended().then_some(asker),
+            ..ctx
         };
-        let (combined, all_ok) = subagent::orchestrate(
-            &ctx,
-            &parent_id,
-            requests,
-            budget,
-            max_concurrency,
-            &mut on_event,
-        )
-        .await?;
+        let mut scouted = crate::scouts::Tally::default();
+        let (combined, all_ok) = {
+            let presenter = std::sync::Mutex::new(&mut self.presenter);
+            let mut on_event = |ev: subagent::Lifecycle| {
+                scouted.note(&ev);
+                if let Ok(mut p) = presenter.lock() {
+                    p.emit(lifecycle_event(ev));
+                }
+            };
+            let orchestrated = subagent::orchestrate(
+                &ctx,
+                &parent_id,
+                requests,
+                budget,
+                max_concurrency,
+                &mut on_event,
+            );
+            tokio::pin!(orchestrated);
+            let mut granted = crate::child_ask::Granted::default();
+            loop {
+                tokio::select! {
+                    done = &mut orchestrated => break done?,
+                    Some((question, reply)) = questions.recv() => {
+                        let _ = reply.send(crate::child_ask::answer(&presenter, &mut granted, &question));
+                    }
+                }
+            }
+        };
 
         // SubagentStop lifecycle hook (Claude-Code parity): the spawned child agent(s) finished.
         // Enforce a block decision at the subagent boundary: this `spawn_agents` call returns a tool
@@ -170,11 +173,17 @@ impl Session {
                 self.presenter.emit(PresenterEvent::Warning(format!(
                     "subagent_stop hook requested continuation: {reason}"
                 )));
-                format!("{combined}\n\n[subagent_stop hook] {reason}")
+                let note = format!("[subagent_stop hook] {reason}");
+                if crate::subagent::structured::is_envelope(&combined) {
+                    crate::subagent::structured::add_note(&combined, &note)
+                } else {
+                    format!("{combined}\n\n{note}")
+                }
             }
             None => combined,
         };
 
+        let combined = self.finish_scout(&call.args, &scouted, combined, all_ok);
         self.store.record_tool_call(
             msg_id,
             &call.name,
@@ -237,80 +246,9 @@ impl Session {
             );
         };
 
-        // Re-resolve the agent definition by its recorded name so a named type keeps its
-        // persona + toolset; the follow-up message becomes the routed "task".
-        let agents = Arc::new(forge_config::load_agents_layered(
-            self.workspace.root(),
-            &self.config.mesh.subagents.agents_dir,
-        ));
-        let request = subagent::AgentRequest {
-            agent: agent_name.clone(),
-            task: message.clone(),
-        };
-        let resolved = subagent::resolve(&request, &agents);
-        let budget = BudgetState {
-            spent_today_usd: self.store.spend_today_usd()?,
-            daily_cap_usd: self.config.mesh.daily_budget_usd,
-            spent_week_usd: self.store.spend_this_week_usd()?,
-            weekly_cap_usd: self.config.mesh.weekly_budget_usd,
-            spent_month_usd: self.store.spend_this_month_usd()?,
-            monthly_cap_usd: self.config.mesh.monthly_cap_usd,
-            warn_fraction: self.config.mesh.warn_threshold,
-            min_context_tokens: None,
-        };
-        let repo_root = self.workspace.root().to_path_buf();
-        let ctx = subagent::AgentCtx {
-            provider: Arc::clone(&self.provider),
-            router: Arc::clone(&self.router),
-            store: Arc::clone(&self.store),
-            config: self.config.clone(),
-            pricing: self.pricing.clone(),
-            mode: self.mode,
-            rules: self.rules.clone(),
-            depth: 0,
-            max_depth: self.config.mesh.subagents.max_depth,
-            agents,
-            worktree_root: None,
-            repo_root,
-            effective_pin: self.effective_pin(),
-            inherit_pin: !self.subagents_free(),
-        };
-        let decision = subagent::route_child(&ctx, &resolved, budget).await;
-
-        self.presenter.emit(PresenterEvent::SubagentStart {
-            id: child_id.clone(),
-            agent: agent_name.clone(),
-            task: format!("↩ {message}"),
-            model: Some(decision.model.clone()),
-            phase: None,
-        });
-        let presenter = &mut self.presenter;
-        let mut on_delta = |ev: StreamEvent| {
-            if let StreamEvent::Text(snippet) | StreamEvent::Reasoning(snippet) = ev {
-                presenter.emit(PresenterEvent::SubagentProgress {
-                    id: child_id.clone(),
-                    snippet,
-                });
-            }
-        };
-        let outcome = subagent::resume_subagent(
-            &ctx,
-            &child_id,
-            &resolved,
-            &message,
-            decision,
-            budget,
-            &mut on_delta,
-        )
-        .await?;
-        let cost = self.store.session_cost(&child_id).unwrap_or(0.0);
-        self.presenter.emit(PresenterEvent::SubagentResult {
-            id: child_id.clone(),
-            agent: agent_name.clone(),
-            ok: outcome.ok,
-            summary: outcome.final_text.clone(),
-            cost_usd: cost,
-        });
+        let outcome = self
+            .follow_up_child(&child_id, &agent_name, &message, true)
+            .await?;
         let label = if agent_name.is_empty() {
             child_id[..8].to_string()
         } else {
@@ -326,6 +264,116 @@ impl Session {
             if outcome.ok { "ok" } else { "error" },
         )?;
         Ok(result)
+    }
+
+    /// Run `message` as a follow-up turn of an existing child session: the persisted transcript
+    /// is rebuilt, the agent definition re-resolved by name, and the same child loop runs again.
+    /// `announce` emits the `SubagentStart` that gives a model-driven `send_to_agent` its own
+    /// panel row; a user typing into an open child view already has one.
+    pub(crate) async fn follow_up_child(
+        &mut self,
+        child_id: &str,
+        agent_name: &str,
+        message: &str,
+        announce: bool,
+    ) -> Result<subagent::SubagentOutcome, CoreError> {
+        // Re-resolve the agent definition by its recorded name so a named type keeps its
+        // persona + toolset; the follow-up message becomes the routed "task".
+        let agents = Arc::new(forge_config::load_agents_layered(
+            self.workspace.root(),
+            &self.config.mesh.subagents.agents_dir,
+        ));
+        let request = subagent::AgentRequest {
+            agent: agent_name.to_string(),
+            task: message.to_string(),
+            ..Default::default()
+        };
+        let resolved = subagent::resolve(&request, &agents);
+        let budget = BudgetState {
+            spent_today_usd: self.store.spend_today_usd()?,
+            daily_cap_usd: self.config.mesh.daily_budget_usd,
+            spent_week_usd: self.store.spend_this_week_usd()?,
+            weekly_cap_usd: self.config.mesh.weekly_budget_usd,
+            spent_month_usd: self.store.spend_this_month_usd()?,
+            monthly_cap_usd: self.config.mesh.monthly_cap_usd,
+            warn_fraction: self.config.mesh.warn_threshold,
+            min_context_tokens: None,
+        };
+        let repo_root = self.workspace.root().to_path_buf();
+        let ctx = subagent::AgentCtx {
+            outage_deadline: self.outage_deadline(),
+            provider: Arc::clone(&self.provider),
+            router: Arc::clone(&self.router),
+            store: Arc::clone(&self.store),
+            config: self.config.clone(),
+            pricing: self.pricing.clone(),
+            mode: self.mode,
+            rules: self.rules.clone(),
+            depth: 0,
+            max_depth: self.config.mesh.subagents.max_depth,
+            agents,
+            worktree_root: None,
+            repo_root,
+            effective_pin: self.effective_pin(),
+            inherit_pin: !self.subagents_free(),
+            asker: None,
+        };
+        let decision = subagent::route_child(&ctx, &resolved, budget).await;
+
+        if announce {
+            self.presenter.emit(PresenterEvent::SubagentStart {
+                id: child_id.to_string(),
+                agent: agent_name.to_string(),
+                task: format!("↩ {message}"),
+                model: Some(decision.model.clone()),
+                phase: None,
+            });
+        }
+        let presenter = &mut self.presenter;
+        let mut on_delta = |ev: StreamEvent| {
+            if let StreamEvent::Text(snippet) | StreamEvent::Reasoning(snippet) = ev {
+                presenter.emit(PresenterEvent::SubagentProgress {
+                    id: child_id.to_string(),
+                    snippet,
+                });
+            }
+        };
+        let outcome = subagent::resume_subagent(
+            &ctx,
+            child_id,
+            &resolved,
+            message,
+            decision,
+            budget,
+            &mut on_delta,
+        )
+        .await?;
+        let cost = self.store.session_cost(child_id).unwrap_or(0.0);
+        self.presenter.emit(PresenterEvent::SubagentResult {
+            id: child_id.to_string(),
+            agent: agent_name.to_string(),
+            ok: outcome.ok,
+            summary: outcome.final_text.clone(),
+            cost_usd: cost,
+        });
+        Ok(outcome)
+    }
+
+    /// Send a message the user typed in a subagent's session view to that subagent. `child_id`
+    /// must be one of this session's children.
+    pub async fn message_child(
+        &mut self,
+        child_id: &str,
+        message: &str,
+    ) -> Result<subagent::SubagentOutcome, CoreError> {
+        let children = self.store.named_child_sessions(&self.id)?;
+        let Some((_, title)) = children.into_iter().find(|(id, _)| id == child_id) else {
+            return Err(CoreError::Precondition(format!(
+                "{child_id} is not a subagent of this session"
+            )));
+        };
+        self.follow_up_child(child_id, title.as_deref().unwrap_or(""), message, false)
+            .await
     }
 
     /// Handle a `run_workflow` call: build the shared mesh-routed execution context (same shape
@@ -356,6 +404,7 @@ impl Session {
         ));
         let repo_root = self.workspace.root().to_path_buf();
         let ctx = subagent::AgentCtx {
+            outage_deadline: self.outage_deadline(),
             provider: Arc::clone(&self.provider),
             router: Arc::clone(&self.router),
             store: Arc::clone(&self.store),
@@ -370,6 +419,7 @@ impl Session {
             repo_root: repo_root.clone(),
             effective_pin: self.effective_pin(),
             inherit_pin: !self.subagents_free(),
+            asker: None,
         };
         let workflows_dir = repo_root.join(".forge").join("workflows");
 
@@ -475,6 +525,7 @@ impl Session {
         ));
         let repo_root = self.workspace.root().to_path_buf();
         let ctx = subagent::AgentCtx {
+            outage_deadline: self.outage_deadline(),
             provider: Arc::clone(&self.provider),
             router: Arc::clone(&self.router),
             store: Arc::clone(&self.store),
@@ -489,6 +540,7 @@ impl Session {
             repo_root: repo_root.clone(),
             effective_pin: self.effective_pin(),
             inherit_pin: !self.subagents_free(),
+            asker: None,
         };
         let workflows_dir = repo_root.join(".forge").join("workflows");
         if name.is_empty() || name.contains(['/', '\\']) || name.contains("..") {
@@ -653,7 +705,7 @@ impl Session {
     /// panel.
     pub async fn run_duel(
         &mut self,
-        task: &str,
+        spec: &crate::duel_judge::DuelSpec,
     ) -> Result<(duel::DuelReport, Vec<worktree::WorktreeGuard>), CoreError> {
         let budget = self.budget_snapshot();
         let agents = Arc::new(forge_config::load_agents_layered(
@@ -662,6 +714,7 @@ impl Session {
         ));
         let repo_root = self.workspace.root().to_path_buf();
         let ctx = subagent::AgentCtx {
+            outage_deadline: self.outage_deadline(),
             provider: Arc::clone(&self.provider),
             router: Arc::clone(&self.router),
             store: Arc::clone(&self.store),
@@ -676,6 +729,7 @@ impl Session {
             repo_root,
             effective_pin: self.effective_pin(),
             inherit_pin: !self.subagents_free(),
+            asker: None,
         };
         let parent_id = self.id.clone();
 
@@ -714,6 +768,6 @@ impl Session {
             }),
         };
 
-        duel::run(&ctx, &parent_id, budget, task, &mut on_event).await
+        duel::run(&ctx, &parent_id, budget, spec, &mut on_event).await
     }
 }

@@ -25,7 +25,9 @@ use crate::{Presenter, PresenterEvent};
 
 mod external;
 mod keymap;
-pub use external::{edit_in_external_editor, external_editor_command};
+mod leader;
+mod suspend;
+pub use external::{edit_in_external_editor, external_editor_command, run_editor_on};
 
 /// Enable mouse reporting: button (`?1000h`) + drag-motion (`?1002h`) + SGR encoding (`?1006h`).
 /// Drag-motion is ON so Forge can do its OWN click-drag text selection (and copy to the clipboard),
@@ -98,6 +100,8 @@ pub enum UiMsg {
         tool: String,
         side_effect: SideEffect,
         reply: Sender<crate::ConfirmReply>,
+        /// A standing rule to offer with this prompt (approvals learn).
+        suggestion: Option<crate::RuleSuggestion>,
     },
     /// An interactive `ask_user` form: the loop shows the questions and replies with one
     /// [`forge_types::Answer`] per question (empty when dismissed).
@@ -105,16 +109,49 @@ pub enum UiMsg {
         questions: Vec<forge_types::Question>,
         reply: Sender<Vec<forge_types::Answer>>,
     },
+    /// The expert's answer to the question the loop is still showing. The loop closes the form
+    /// with `answers` and replies `true` when the question was still open, `false` when a human
+    /// had answered first and the expert's answer is dropped.
+    ExpertAnswer {
+        answers: Vec<forge_types::Answer>,
+        model: String,
+        reason: String,
+        applied: Sender<bool>,
+    },
 }
 
 /// A presenter that forwards everything over a channel; safe to move onto a task.
 pub struct ChannelPresenter {
     tx: Sender<UiMsg>,
+    suggestion: Option<crate::RuleSuggestion>,
+    /// How many clients are attached to the session this presenter serves, when that is tracked
+    /// (the daemon). `None` means a person is always there (the terminal UI owns this presenter).
+    attached: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    /// The answer channel of a form [`Presenter::ask_form_parking`] left open.
+    parked: Option<std::sync::mpsc::Receiver<Vec<forge_types::Answer>>>,
 }
 
 impl ChannelPresenter {
     pub fn new(tx: Sender<UiMsg>) -> Self {
-        Self { tx }
+        Self {
+            tx,
+            suggestion: None,
+            attached: None,
+            parked: None,
+        }
+    }
+
+    /// A presenter that is attended only while `attached` is above zero. The daemon passes the
+    /// session's connected-client count, so a turn running with every phone and browser closed is
+    /// unattended: stops and prompts that assume a person is there take the headless path.
+    pub fn with_attached(
+        tx: Sender<UiMsg>,
+        attached: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        Self {
+            attached: Some(attached),
+            ..Self::new(tx)
+        }
     }
 }
 
@@ -139,13 +176,31 @@ impl Presenter for ChannelPresenter {
     fn recap_sink(&self) -> Option<Box<dyn Presenter>> {
         // The sender is clonable and forwards to the render loop, so a detached recap task can emit
         // through it after the turn task has ended.
-        Some(Box::new(ChannelPresenter {
+        Some(Box::new(Self {
             tx: self.tx.clone(),
+            suggestion: None,
+            attached: self.attached.clone(),
+            parked: None,
         }))
+    }
+
+    fn is_attended(&self) -> bool {
+        self.attached
+            .as_ref()
+            .is_none_or(|n| n.load(std::sync::atomic::Ordering::Relaxed) > 0)
     }
 
     fn confirm(&mut self, tool: &str, side_effect: SideEffect) -> crate::ConfirmOutcome {
         self.confirm_reply(tool, side_effect).outcome
+    }
+
+    fn can_answer_elicitation(&self) -> bool {
+        true
+    }
+
+    fn offer_rule(&mut self, suggestion: &crate::RuleSuggestion) -> bool {
+        self.suggestion = Some(suggestion.clone());
+        true
     }
 
     fn confirm_reply(&mut self, tool: &str, side_effect: SideEffect) -> crate::ConfirmReply {
@@ -156,6 +211,7 @@ impl Presenter for ChannelPresenter {
                 tool: tool.to_string(),
                 side_effect,
                 reply,
+                suggestion: self.suggestion.take(),
             })
             .is_err()
         {
@@ -191,6 +247,69 @@ impl Presenter for ChannelPresenter {
         recv_blocking(&answer).unwrap_or_default()
     }
 
+    fn ask_form_parking(
+        &mut self,
+        questions: &[forge_types::Question],
+        grace: std::time::Duration,
+    ) -> forge_types::FormWait {
+        let (reply, answer) = std::sync::mpsc::channel();
+        if self
+            .tx
+            .send(UiMsg::Question {
+                questions: questions.to_vec(),
+                reply,
+            })
+            .is_err()
+        {
+            return forge_types::FormWait::Answered(Vec::new());
+        }
+        loop {
+            let waited = if tokio::runtime::Handle::try_current().is_ok() {
+                tokio::task::block_in_place(|| answer.recv_timeout(grace))
+            } else {
+                answer.recv_timeout(grace)
+            };
+            match waited {
+                Ok(answers) => return forge_types::FormWait::Answered(answers),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return forge_types::FormWait::Answered(Vec::new())
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !self.is_attended() => {
+                    self.parked = Some(answer);
+                    return forge_types::FormWait::Parked;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
+    fn offer_expert_answer(
+        &mut self,
+        answers: &[forge_types::Answer],
+        model: &str,
+        reason: &str,
+    ) -> forge_types::ExpertOffer {
+        let (applied, applied_rx) = std::sync::mpsc::channel();
+        let sent = self.tx.send(UiMsg::ExpertAnswer {
+            answers: answers.to_vec(),
+            model: model.to_string(),
+            reason: reason.to_string(),
+            applied,
+        });
+        if sent.is_ok() && recv_blocking(&applied_rx).unwrap_or(false) {
+            self.parked = None;
+            return forge_types::ExpertOffer::Applied;
+        }
+        forge_types::ExpertOffer::Human(self.await_parked_form())
+    }
+
+    fn await_parked_form(&mut self) -> Vec<forge_types::Answer> {
+        match self.parked.take() {
+            Some(answer) => recv_blocking(&answer).unwrap_or_default(),
+            None => Vec::new(),
+        }
+    }
+
     fn read_line(&mut self) -> Option<String> {
         None // input is handled by the render loop, not the presenter
     }
@@ -216,6 +335,9 @@ pub struct Tui {
     /// Last modal-surface state. A transition forces a full viewport repaint so external/native
     /// output can never remain visible under an opaque overlay.
     modal_surface_open: bool,
+    /// The leader key and key sequences in progress. Behind a lock because input is polled
+    /// through `&self`.
+    leader: std::sync::Mutex<leader::Leader>,
 }
 
 /// Set while a full-screen (alternate-screen) TUI is active, so the panic hook knows to leave the
@@ -242,6 +364,18 @@ pub fn install_panic_restore() {
     });
 }
 
+static TERMINATE_HOOKS: std::sync::Mutex<Vec<fn()>> = std::sync::Mutex::new(Vec::new());
+
+/// Run `hook` when SIGTERM / SIGHUP ends the process, before it exits. That exit skips every
+/// destructor, so anything that must not outlive the TUI (child process groups) registers here.
+pub fn on_terminate(hook: fn()) {
+    if let Ok(mut hooks) = TERMINATE_HOOKS.lock() {
+        if !hooks.contains(&hook) {
+            hooks.push(hook);
+        }
+    }
+}
+
 /// SIGTERM / SIGHUP (a `kill`, a closing terminal window, a supervisor stop) would otherwise end
 /// the process with the terminal still in raw/mouse mode. Restore it, then exit with the
 /// conventional 128+signal status. Needs a tokio runtime; without one it is a no-op.
@@ -266,6 +400,13 @@ fn install_terminate_restore() {
                     _ = term.recv() => 143,
                     _ = hup.recv() => 129,
                 };
+                let hooks = TERMINATE_HOOKS
+                    .lock()
+                    .map(|h| h.clone())
+                    .unwrap_or_default();
+                for hook in hooks {
+                    hook();
+                }
                 let _ = disable_raw_mode();
                 let _ = crossterm::execute!(
                     io::stdout(),
@@ -325,6 +466,7 @@ impl Tui {
             terminal,
             fullscreen,
             mouse_capture,
+            leader: std::sync::Mutex::new(leader::Leader::new(&keybinds)),
             keybinds,
             modal_surface_open: false,
         })
@@ -397,21 +539,30 @@ impl Tui {
     }
 
     pub fn draw(&mut self, app: &App) {
-        let modal_surface_open = app.modal_surface_open();
+        let modal_surface_open = app.modal_surface_open() || app.polish.qr.is_some();
         if modal_surface_open != self.modal_surface_open {
             let _ = self.terminal.clear();
             self.modal_surface_open = modal_surface_open;
         }
+        let leader = self.leader.lock().ok();
         if crate::perf::enabled() {
             let started = std::time::Instant::now();
             let _ = self.terminal.draw(|f| {
                 let render_started = std::time::Instant::now();
                 app::render_live(f, app);
+                if let Some(leader) = &leader {
+                    leader.render(f);
+                }
                 crate::perf::record(crate::perf::Metric::Render, render_started.elapsed());
             });
             crate::perf::record(crate::perf::Metric::Draw, started.elapsed());
         } else {
-            let _ = self.terminal.draw(|f| app::render_live(f, app));
+            let _ = self.terminal.draw(|f| {
+                app::render_live(f, app);
+                if let Some(leader) = &leader {
+                    leader.render(f);
+                }
+            });
         }
     }
 
@@ -438,6 +589,12 @@ impl Tui {
 
     /// Non-blocking: returns the next input event (key or paste) if one is pending, else `None`.
     pub fn poll_event(&self) -> io::Result<Option<InputEvent>> {
+        if let Ok(mut leader) = self.leader.lock() {
+            leader.sync(&self.keybinds);
+            if leader.expire(std::time::Instant::now()) {
+                return Ok(Some(InputEvent::Key(KeyKind::Pending)));
+            }
+        }
         if !event::poll(Duration::from_millis(0))? {
             return Ok(None);
         }
@@ -464,6 +621,20 @@ impl Tui {
                 }));
             }
             Event::Key(k) if k.kind == KeyEventKind::Press => {
+                // A leader or sequence in progress comes before everything else.
+                if let Ok(mut leader) = self.leader.lock() {
+                    match leader.on_key(&k, std::time::Instant::now()) {
+                        leader::Step::Pass => {}
+                        leader::Step::Consumed => {
+                            return Ok(Some(InputEvent::Key(KeyKind::Pending)))
+                        }
+                        leader::Step::Fire(action) => {
+                            let kind = crate::keybinds::action_to_key_kind(&action)
+                                .unwrap_or(KeyKind::Pending);
+                            return Ok(Some(InputEvent::Key(kind)));
+                        }
+                    }
+                }
                 // Configurable action keybinds take priority over static defaults.
                 if let Some(kind) = crate::keybinds::resolve_action(&self.keybinds, &k) {
                     return Ok(Some(InputEvent::Key(kind)));
@@ -570,6 +741,114 @@ impl Drop for Tui {
 mod tests {
     use super::*;
     use crate::QChoice;
+
+    #[test]
+    fn a_daemon_presenter_is_attended_only_while_a_client_is_connected() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let clients = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let p = ChannelPresenter::with_attached(tx.clone(), clients.clone());
+        assert!(
+            !p.is_attended(),
+            "nobody connected: nobody can read or answer"
+        );
+        let sink = p.recap_sink().expect("a detached sink");
+        clients.store(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(p.is_attended(), "a client connected mid-turn");
+        assert!(
+            sink.is_attended(),
+            "the detached sink follows the same count"
+        );
+        clients.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert!(!p.is_attended());
+        assert!(
+            ChannelPresenter::new(tx).is_attended(),
+            "the terminal UI owns its presenter: a person is always there"
+        );
+    }
+
+    fn form() -> Vec<forge_types::Question> {
+        vec![forge_types::Question::single(
+            "Which database?",
+            &[QChoice {
+                label: "SQLite".into(),
+                description: String::new(),
+            }],
+            false,
+        )]
+    }
+
+    fn pick(label: &str) -> Vec<forge_types::Answer> {
+        vec![forge_types::Answer {
+            selected: vec![label.into()],
+            ..Default::default()
+        }]
+    }
+
+    #[test]
+    fn an_attended_form_keeps_waiting_past_the_grace_period() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let clients = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let mut p = ChannelPresenter::with_attached(tx, clients);
+        let human = std::thread::spawn(move || {
+            let Ok(UiMsg::Question { reply, .. }) = rx.recv() else {
+                panic!("a question was expected");
+            };
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            reply.send(pick("SQLite")).unwrap();
+        });
+        let wait = p.ask_form_parking(&form(), std::time::Duration::from_millis(40));
+        assert_eq!(wait, forge_types::FormWait::Answered(pick("SQLite")));
+        human.join().unwrap();
+    }
+
+    #[test]
+    fn an_unattended_form_parks_and_the_expert_answer_closes_it() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let clients = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut p = ChannelPresenter::with_attached(tx, clients);
+        let lp = std::thread::spawn(move || {
+            let Ok(UiMsg::Question { reply, .. }) = rx.recv() else {
+                panic!("a question was expected");
+            };
+            let Ok(UiMsg::ExpertAnswer {
+                answers, applied, ..
+            }) = rx.recv()
+            else {
+                panic!("the expert answer was expected");
+            };
+            reply.send(answers).unwrap();
+            applied.send(true).unwrap();
+        });
+        let wait = p.ask_form_parking(&form(), std::time::Duration::from_millis(40));
+        assert_eq!(wait, forge_types::FormWait::Parked);
+        let offer = p.offer_expert_answer(&pick("SQLite"), "m::x", "why");
+        assert_eq!(offer, forge_types::ExpertOffer::Applied);
+        lp.join().unwrap();
+    }
+
+    #[test]
+    fn a_human_answer_that_got_in_first_beats_the_expert_answer() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let clients = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut p = ChannelPresenter::with_attached(tx, clients);
+        let lp = std::thread::spawn(move || {
+            let Ok(UiMsg::Question { reply, .. }) = rx.recv() else {
+                panic!("a question was expected");
+            };
+            let Ok(UiMsg::ExpertAnswer { applied, .. }) = rx.recv() else {
+                panic!("the expert answer was expected");
+            };
+            reply.send(pick("Postgres")).unwrap();
+            applied.send(false).unwrap();
+        });
+        assert_eq!(
+            p.ask_form_parking(&form(), std::time::Duration::from_millis(40)),
+            forge_types::FormWait::Parked
+        );
+        let offer = p.offer_expert_answer(&pick("SQLite"), "m::x", "why");
+        assert_eq!(offer, forge_types::ExpertOffer::Human(pick("Postgres")));
+        lp.join().unwrap();
+    }
 
     /// Regression: `ask`/`confirm` block on a sync channel from inside the async turn task. On a
     /// single-worker multi-thread runtime a bare `recv()` parks the only worker → the answering

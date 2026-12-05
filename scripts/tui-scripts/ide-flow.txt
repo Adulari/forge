@@ -1,0 +1,98 @@
+# F2 -> j/k -> accept hunk -> revert + undo -> F2 back. Run through scripts/ide-flow-e2e.sh, which
+# starts an isolated `forge serve --mock` and a scratch repo with two changed files first.
+sleep 1500
+chord F2
+sleep 2500
+capture ide-open
+expect IDE
+expect Agents
+expect src/a.txt
+expect src/b.txt
+chord j
+sleep 1200
+capture first-file
+expect hunk 1/
+# accept (stage) the first hunk
+chord a
+sleep 1500
+capture staged
+expect hunk staged
+# next file, then revert its hunk and undo it
+chord j
+sleep 1200
+chord x
+sleep 400
+expect revert hunk
+chord y
+sleep 1500
+expect hunk reverted
+capture reverted
+chord u
+sleep 1500
+expect revert undone
+capture undone
+# edit + save: the light editor, hash-checked save (the reverted file left the queue: reopen one)
+chord j
+sleep 1200
+chord e
+sleep 1500
+capture editor
+expect Ln 1
+type X
+chord C-s
+sleep 1500
+expect saved
+capture saved-file
+chord Escape
+sleep 600
+# two comments on the first file's two hunks, then send them as one review
+chord c
+type first comment
+chord Enter
+sleep 300
+chord n
+chord c
+type second comment
+chord Enter
+sleep 400
+expect 2 comments
+capture draft
+chord S
+sleep 1200
+expect review sent
+capture review-sent
+# checks: run the project's Tests action, read the file:line link
+chord t
+sleep 1500
+expect Tests
+chord Enter
+sleep 5000
+chord o
+sleep 1200
+expect src/a.txt:3
+capture checks
+chord Escape
+# terminal: a real shell on the daemon
+chord ] ]
+sleep 2500
+type echo ide-e2e-$((40+2))
+chord Enter
+sleep 1500
+expect ide-e2e-42
+capture terminal
+chord Escape
+sleep 150
+chord Escape
+sleep 400
+chord t
+sleep 400
+chord ?
+sleep 400
+expect IDE keys
+chord Escape
+sleep 300
+chord F2
+sleep 1200
+capture back-in-chat
+reject IDE keys
+reject Agents

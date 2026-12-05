@@ -17,7 +17,7 @@ use forge_tools::ToolRegistry;
 use forge_types::{EffortLevel, PermissionMode, SideEffect, TaskTier};
 use serde_json::Value;
 
-use super::{SPAWN_AGENTS_TOOL, SUBAGENT_SYSTEM, SUBAGENT_TOOLS};
+use super::{GENERAL_PURPOSE_AGENT, SPAWN_AGENTS_TOOL, SUBAGENT_SYSTEM};
 
 /// [`spawn_agents_spec`] plus the named agent types loaded for this workspace, so the model sees
 /// each type's description and tool set and can pick one with `agent` (Claude Code's
@@ -47,13 +47,16 @@ pub fn spawn_agents_spec(max_agents: usize) -> ToolSpec {
              are routed to the cheapest capable model. Use only when at least two child results \
              are independently useful. Do not use for routine repository exploration, code \
              search, test discovery, or review within one bug, feature, or refactor; direct tools \
-             share context and are faster. Up to {max_agents} agents per call. Each agent gets \
-             read-only tools and returns a concise result. Returns all results, labeled. \
+             share context and are faster. Up to {max_agents} agents per call. Each agent has the \
+             tools its `agent` type lists (see below; omitting `agent` gives general-purpose, with \
+             every tool) under your own permission mode, and returns a concise result. Returns all results, labeled. \
              Set `detached: true` to admit the agents WITHOUT waiting: the call returns \
              immediately with each child's id/name/model, the children keep running in the \
              background, and their results are delivered as a labeled message the next time you \
              speak — use this for long-running work you don't need to block on. Check on a \
-             detached batch with `list_subagents`; stop one early with `cancel_subagent`."
+             detached batch with `list_subagents`, block on it with `wait_for_subagents`, \
+             redirect a running one with `steer_subagent`, or stop one early with \
+             `cancel_subagent`."
         ),
         schema: serde_json::json!({
             "type": "object",
@@ -67,11 +70,17 @@ pub fn spawn_agents_spec(max_agents: usize) -> ToolSpec {
                         "properties": {
                             "agent": {
                                 "type": "string",
-                                "description": "optional named agent type (also accepted as `subagent_type`); omit for a general read-only agent"
+                                "description": "optional named agent type (also accepted as `subagent_type`); omit for general-purpose (all tools, can edit files and run commands under the session's permission mode); `explore` and `plan` are read-only"
                             },
                             "task": {
                                 "type": "string",
                                 "description": "the self-contained subtask for this agent"
+                            },
+                            "tags": {
+                                "type": "array",
+                                "maxItems": MAX_TAGS,
+                                "items": {"type": "string"},
+                                "description": "optional short labels for the kind of work (for example `refactor`, `tests`, `docs`); the router learns which models suit which kinds"
                             }
                         },
                         "required": ["task"]
@@ -198,10 +207,23 @@ pub fn resolve_child_address(
 }
 
 /// One requested child agent, parsed from the `spawn_agents` arguments.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AgentRequest {
     pub agent: String,
     pub task: String,
+    /// JSON Schema the child's result must match (`[harness] subagent_output_schema`); inert data
+    /// until that flag is on.
+    pub output_schema: Option<Value>,
+}
+
+/// A model-sent `output_schema`, kept as data. A schema sent as a JSON string is decoded; anything
+/// else that is present is kept so the preflight can refuse it instead of it vanishing.
+fn schema_value(v: &Value) -> Option<Value> {
+    match v {
+        Value::Null => None,
+        Value::String(s) => Some(serde_json::from_str(s).unwrap_or_else(|_| v.clone())),
+        other => Some(other.clone()),
+    }
 }
 
 /// Parse `spawn_agents` arguments into child requests, capped at `max_agents`. Returns an
@@ -223,6 +245,7 @@ pub fn parse_requests(
             arr.len()
         ));
     }
+    let default_schema = args.get("output_schema").and_then(schema_value);
     let mut out = Vec::new();
     for entry in arr.iter() {
         let task = entry
@@ -235,19 +258,75 @@ pub fn parse_requests(
             .or_else(|| entry.get("subagent_type"))
             .and_then(|a| a.as_str())
             .filter(|a| !a.trim().is_empty())
-            .unwrap_or("general")
+            .unwrap_or(GENERAL_PURPOSE_AGENT)
             .to_string();
+        let output_schema = entry
+            .get("output_schema")
+            .and_then(schema_value)
+            .or_else(|| default_schema.clone());
+        let tags = parse_tags(entry);
+        let task = if tags.is_empty() {
+            task.to_string()
+        } else {
+            // The router classifies and learns from the task text, so the tags travel in it.
+            format!("{task}\n\n(Task tags: {})", tags.join(", "))
+        };
         out.push(AgentRequest {
             agent,
-            task: task.to_string(),
+            task,
+            output_schema,
         });
     }
     Ok(out)
 }
 
+/// Most tags kept per agent, and the longest one: labels, not sentences.
+const MAX_TAGS: usize = 4;
+const MAX_TAG_LEN: usize = 24;
+
+/// The optional `tags` of one `spawn_agents` entry: lowercase `[a-z0-9_-]` words, deduplicated.
+pub fn parse_tags(entry: &serde_json::Value) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::new();
+    for raw in entry
+        .get("tags")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        let tag: String = raw
+            .trim()
+            .to_lowercase()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect::<String>()
+            .split('-')
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("-")
+            .chars()
+            .take(MAX_TAG_LEN)
+            .collect();
+        if !tag.is_empty() && !tags.contains(&tag) {
+            tags.push(tag);
+        }
+        if tags.len() == MAX_TAGS {
+            break;
+        }
+    }
+    tags
+}
+
 /// A request resolved against the loaded agent types — owned so it can move into a spawned
 /// task. A named agent supplies its system prompt / tool subset / pinned tier; an unknown or
-/// inline (`general`) agent falls back to the default read-only investigator.
+/// inline (`general`) agent falls back to the `general-purpose` type: every tool, the parent's
+/// temper.
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedAgent {
     pub name: String,
@@ -272,6 +351,8 @@ pub struct ResolvedAgent {
     pub worktree: bool,
     /// Skills to load into the child's system prompt ([`system_prompt_with_skills`]).
     pub skills: Vec<String>,
+    /// The result schema the parent asked for ([`AgentRequest::output_schema`]).
+    pub output_schema: Option<Value>,
 }
 
 /// The agent type `name` refers to: an exact match, else a case-insensitive one, so Claude Code's
@@ -299,16 +380,19 @@ pub fn narrowed_mode(parent: PermissionMode, requested: Option<PermissionMode>) 
     }
 }
 
-/// The tool names the child is offered: the agent's own list (or the read-only default) minus its
+/// The tool names the child is offered: the agent's own list (or, when it names none, every tool in
+/// `registry`, as a Claude Code agent file without `tools:` inherits them all) minus its
 /// `disallowedTools`. `spawn_agents` is never in it; recursion is offered separately.
-pub fn effective_tools(agent: &ResolvedAgent) -> Vec<&str> {
-    let base: Vec<&str> = if agent.tools.is_empty() {
-        SUBAGENT_TOOLS.to_vec()
+pub fn effective_tools(agent: &ResolvedAgent, registry: &ToolRegistry) -> Vec<String> {
+    let base: Vec<String> = if agent.tools.is_empty() {
+        let mut all: Vec<String> = registry.names().map(str::to_string).collect();
+        all.sort();
+        all
     } else {
-        agent.tools.iter().map(String::as_str).collect()
+        agent.tools.clone()
     };
     base.into_iter()
-        .filter(|t| *t != SPAWN_AGENTS_TOOL && !agent.disallowed_tools.iter().any(|d| d == t))
+        .filter(|t| t != SPAWN_AGENTS_TOOL && !agent.disallowed_tools.iter().any(|d| d == t))
         .collect()
 }
 
@@ -336,9 +420,15 @@ pub fn system_prompt_with_skills(
 
 /// Resolve a parsed request against the loaded agent-type map (RFC subagent-orchestration Ph2).
 pub fn resolve(req: &AgentRequest, agents: &HashMap<String, AgentDef>) -> ResolvedAgent {
-    match find_agent(agents, &req.agent) {
+    let named = find_agent(agents, &req.agent);
+    let def = named.or_else(|| agents.get(GENERAL_PURPOSE_AGENT));
+    match def {
         Some(def) => ResolvedAgent {
-            name: def.name.clone(),
+            name: if named.is_some() {
+                def.name.clone()
+            } else {
+                req.agent.clone()
+            },
             task: req.task.clone(),
             system_prompt: if def.system_prompt.is_empty() {
                 SUBAGENT_SYSTEM.to_string()
@@ -354,11 +444,13 @@ pub fn resolve(req: &AgentRequest, agents: &HashMap<String, AgentDef>) -> Resolv
             effort: def.effort,
             worktree: def.worktree,
             skills: def.skills.clone(),
+            output_schema: req.output_schema.clone(),
         },
         None => ResolvedAgent {
             name: req.agent.clone(),
             task: req.task.clone(),
             system_prompt: SUBAGENT_SYSTEM.to_string(),
+            output_schema: req.output_schema.clone(),
             ..ResolvedAgent::default()
         },
     }
@@ -371,9 +463,9 @@ pub fn is_write_capable(agent: &ResolvedAgent, registry: &ToolRegistry) -> bool 
     if agent.mode == Some(PermissionMode::Plan) {
         return false;
     }
-    effective_tools(agent).iter().any(|name| {
+    effective_tools(agent, registry).iter().any(|name| {
         registry
-            .get(name)
+            .get(name.as_str())
             .map(|t| matches!(t.side_effect(), SideEffect::Write | SideEffect::Shell))
             .unwrap_or(false)
     })
@@ -462,6 +554,7 @@ mod tests {
             &AgentRequest {
                 agent: "Explore".into(),
                 task: "where is main".into(),
+                ..Default::default()
             },
             &agents,
         );
@@ -473,11 +566,12 @@ mod tests {
             &AgentRequest {
                 agent: "general-purpose".into(),
                 task: "t".into(),
+                ..Default::default()
             },
             &agents,
         );
-        assert_eq!(general.system_prompt, SUBAGENT_SYSTEM);
         assert!(general.tools.is_empty());
+        assert_eq!(general.mode, None);
     }
 
     #[test]
@@ -498,10 +592,14 @@ mod tests {
             disallowed_tools: vec!["shell".into()],
             ..ResolvedAgent::default()
         };
-        assert_eq!(effective_tools(&agent), ["read_file"]);
+        let registry = ToolRegistry::with_core_tools();
+        assert_eq!(effective_tools(&agent, &registry), ["read_file"]);
         agent.tools.clear();
-        agent.disallowed_tools = vec!["search".into()];
-        assert_eq!(effective_tools(&agent), ["read_file", "list_dir"]);
+        agent.disallowed_tools = vec!["write_file".into(), "edit_file".into()];
+        let tools = effective_tools(&agent, &registry);
+        assert!(tools.iter().any(|t| t == "read_file"));
+        assert!(!tools.iter().any(|t| t == "write_file" || t == "edit_file"));
+        assert!(tools.iter().any(|t| t == "shell"));
     }
 
     #[test]
@@ -537,6 +635,7 @@ mod tests {
             &AgentRequest {
                 agent: "auditor".into(),
                 task: "t".into(),
+                ..Default::default()
             },
             &agents,
         );
@@ -549,5 +648,24 @@ mod tests {
             system_prompt_with_skills(&r, Path::new("/nonexistent-forge-root"), false),
             r.system_prompt
         );
+    }
+
+    #[test]
+    fn tags_are_normalized_bounded_and_ride_in_the_task() {
+        let args = serde_json::json!({"agents": [{
+            "task": "tidy the parser",
+            "tags": ["Refactor", "refactor", " Tests & Docs ", "a", "b", "c", ""]
+        }]});
+        assert_eq!(
+            parse_tags(&args["agents"][0]),
+            ["refactor", "tests-docs", "a", "b"]
+        );
+        let reqs = parse_requests(&args, 4).unwrap();
+        assert!(reqs[0].task.starts_with("tidy the parser"));
+        assert!(reqs[0]
+            .task
+            .contains("Task tags: refactor, tests-docs, a, b"));
+        let plain = parse_requests(&serde_json::json!({"agents": [{"task": "x"}]}), 4).unwrap();
+        assert_eq!(plain[0].task, "x");
     }
 }

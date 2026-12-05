@@ -40,6 +40,7 @@ pub(crate) fn action_desc(action: &str) -> &'static str {
         "effort_cycle" => "Cycle effort level (low→max)",
         "temper_cycle" => "Cycle temper (default→bypass)",
         "keybind_config" => "Open this keybind configurator",
+        "ide" => "Open IDE mode: review what agents changed",
         "new_session" => "Start a fresh session",
         "copy_last" => "Copy last response to clipboard",
         "scroll_up" => "Scroll transcript up",
@@ -49,6 +50,8 @@ pub(crate) fn action_desc(action: &str) -> &'static str {
         "reload" => "Hot-reload config",
         "voice" => "Open /voice recording overlay",
         "kill_line_forward" => "Delete from cursor to end of line",
+        "suspend" => "Suspend Forge to the shell (fg returns)",
+        "verbosity_cycle" => "Cycle transcript detail: quiet, default, everything",
         _ => "",
     }
 }
@@ -78,6 +81,7 @@ pub(crate) fn all_actions() -> Vec<&'static str> {
         "effort_cycle",
         "temper_cycle",
         "keybind_config",
+        "ide",
         "new_session",
         "copy_last",
         "scroll_up",
@@ -87,6 +91,8 @@ pub(crate) fn all_actions() -> Vec<&'static str> {
         "reload",
         "voice",
         "kill_line_forward",
+        "suspend",
+        "verbosity_cycle",
     ]
 }
 
@@ -161,6 +167,7 @@ pub fn run_keybind_configurator(keybinds: &mut KeybindsConfig) -> io::Result<boo
                 OverlayMode::Browse => vec![
                     hint("↑↓", "move"),
                     hint("Enter", "rebind"),
+                    hint("u", "unbind"),
                     hint("r", "reset"),
                     hint("R", "reset all"),
                     hint("s", "save"),
@@ -279,6 +286,14 @@ pub fn run_keybind_configurator(keybinds: &mut KeybindsConfig) -> io::Result<boo
                             working = defaults.clone();
                             changes += 1;
                             status = Some(("✓ all keybinds reset to defaults".to_string(), true));
+                        }
+                        KeyCode::Char('u') | KeyCode::Delete => {
+                            let action = actions[selected];
+                            working
+                                .binds
+                                .insert(action.to_string(), forge_config::KeyCombo::unbound());
+                            changes += 1;
+                            status = Some((format!("✓ {action} unbound"), true));
                         }
                         KeyCode::Char('r') => {
                             let action = actions[selected];

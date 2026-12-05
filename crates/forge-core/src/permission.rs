@@ -179,7 +179,16 @@ fn decide_in_with(
     // 1. Built-in safety floor — unoverridable, even by `bypass` or a project `allow`. The
     //    structural checks catch what the literal globs cannot: every spelling of a recursive
     //    home/root delete, and privilege escalation (handed to the user, see `denial_note`).
-    if is_shell_tool(tool_name) && denial_note(tool_name, args).is_some() {
+    if (is_shell_tool(tool_name) || tool_name == forge_tools::PYTHON_TOOL)
+        && denial_note(tool_name, args).is_some()
+    {
+        return Deny;
+    }
+    if is_shell_tool(tool_name)
+        && forge_types::shell_command_text(args).is_some_and(|cmd| {
+            out_of_bounds_delete(&cmd, workspace, args.get("cwd").and_then(Value::as_str)).is_some()
+        })
+    {
         return Deny;
     }
     if matched
@@ -211,7 +220,7 @@ fn decide_in_with(
     //    segment needs its own allow for the command to auto-approve, while an ask on any one
     //    segment is enough to prompt (restriction stays cheap, privilege stays earned).
     if is_shell_tool(tool_name) {
-        if let Some(decision) = decide_shell_segments(tool_name, args, rules) {
+        if let Some(decision) = decide_shell_segments(tool_name, args, rules, workspace) {
             return decision;
         }
         return mode_fallback(
@@ -248,6 +257,9 @@ fn decide_in_with(
 /// privileged command (with the hand-it-to-the-user instruction) or a catastrophic delete. `None`
 /// for anything else, including calls refused by ordinary rules.
 pub fn denial_note(tool_name: &str, args: &Value) -> Option<String> {
+    if tool_name == forge_tools::PYTHON_TOOL {
+        return python_denial_note(args);
+    }
     if !is_shell_tool(tool_name) {
         return None;
     }
@@ -259,6 +271,31 @@ pub fn denial_note(tool_name: &str, args: &Value) -> Option<String> {
         format!(
             "refused by Forge's safety floor in every temper: this command {why}. Do not retry it \
              in another form; if the user really wants this, they must run it themselves."
+        )
+    })
+}
+
+/// The floor for a `python` cell: the `!`/`%pip` magic lines get the shell checks, and the whole
+/// cell is scanned for an inline recursive delete of the home directory. String literals are not
+/// scanned, so `open('/etc/passwd')` and `df['su']` stay allowed; a dynamically built privileged
+/// call is stopped by the kernel's PATH shim instead.
+fn python_denial_note(args: &Value) -> Option<String> {
+    let code = crate::eval_kernel::cell_code(args)?;
+    for line in crate::eval_kernel::magic_lines(code) {
+        if let Some(binary) = catastrophic::privilege_escalation(&line) {
+            return Some(catastrophic::handoff_note(&binary, line.trim()));
+        }
+        if let Some(why) = catastrophic::catastrophic_shell(&line) {
+            return Some(format!(
+                "refused by Forge's safety floor in every temper: this command {why}. Do not retry it \
+                 in another form; if the user really wants this, they must run it themselves."
+            ));
+        }
+    }
+    catastrophic::inline_code_deletes_home(code).map(|why| {
+        format!(
+            "refused by Forge's safety floor in every temper: this cell {why}. Do not retry it in \
+             another form; if the user really wants this, they must run it themselves."
         )
     })
 }
@@ -281,16 +318,21 @@ pub fn denying_rule<'a>(
 }
 
 /// The model-facing refusal for a call a deny rule matched.
-pub fn rule_denial(tool_name: &str, rule: &PermissionRule) -> String {
+pub fn rule_denial(tool_name: &str, rule: &PermissionRule, args: &Value) -> String {
     let origin = match rule.source {
         RuleSource::Builtin => "Forge's built-in",
         RuleSource::Configured => "a configured",
         RuleSource::Turn => "the invoked skill's",
     };
+    // Name the pattern(s) this call hit, not the rule's whole list: the built-in shell rule has
+    // over a hundred, and a refusal that lists them all gets cut off before the culprit.
+    let hit = hit_patterns(rule, tool_name, args);
     let pattern = if rule.patterns.is_empty() {
         "(any arguments)".to_string()
-    } else {
+    } else if hit.is_empty() {
         rule.patterns.join("`, `")
+    } else {
+        hit.join("`, `")
     };
     let why = rule
         .reason
@@ -308,10 +350,19 @@ pub fn rule_denial(tool_name: &str, rule: &PermissionRule) -> String {
 /// Each effective segment picks its most-specific matching non-deny rule. `Some(Ask)` if any
 /// segment resolved to ask; `Some(Allow)` only when parsing succeeded and *every* segment
 /// resolved to allow; `None` (mode fallback) otherwise.
+/// Reason recorded on the in-session rule for "allow for this session" at the runtime prompt.
+pub(crate) const RUNTIME_SESSION_REASON: &str =
+    "user allowed it for this session at runtime prompt";
+
+fn is_runtime_grant(rule: &PermissionRule) -> bool {
+    matches!(rule.reason.as_deref(), Some(r) if r == forge_config::RUNTIME_ALWAYS_REASON || r == RUNTIME_SESSION_REASON)
+}
+
 fn decide_shell_segments(
     tool_name: &str,
     args: &Value,
     rules: &[PermissionRule],
+    workspace: Option<&Path>,
 ) -> Option<PermissionDecision> {
     use PermissionDecision::*;
     let cmd_text = forge_types::shell_command_text(args);
@@ -327,6 +378,14 @@ fn decide_shell_segments(
             .filter(|r| r.patterns.is_empty() || r.patterns.iter().any(|p| shell_match(p, seg)))
             .max_by_key(|r| specificity(r));
         match best.map(|r| r.decision) {
+            // A grant made at the prompt covers the kind of command the user saw, not its
+            // destructive variants: `git status` approved "always" must not wave `git push --force`
+            // through. Rules the user wrote in config are taken as written.
+            Some(Allow)
+                if best.is_some_and(is_runtime_grant) && shell_risk(seg, workspace).is_some() =>
+            {
+                all_allowed = false
+            }
             Some(Allow) => {}
             Some(Ask) => any_ask = true,
             _ => all_allowed = false,
@@ -347,33 +406,34 @@ fn rule_matches(rule: &PermissionRule, tool_name: &str, args: &Value) -> bool {
     if rule.tool != "*" && rule.tool != tool_name {
         return false;
     }
-    if rule.patterns.is_empty() {
-        return true; // matches any args for this tool
-    }
+    rule.patterns.is_empty() || !hit_patterns(rule, tool_name, args).is_empty()
+}
+
+/// The patterns of `rule` that this call matches, in rule order. Empty when none does; a rule
+/// with no patterns matches everything and has none to name.
+fn hit_patterns<'a>(rule: &'a PermissionRule, tool_name: &str, args: &Value) -> Vec<&'a str> {
+    let all = |hits: &dyn Fn(&str) -> bool| -> Vec<&'a str> {
+        rule.patterns
+            .iter()
+            .map(String::as_str)
+            .filter(|p| hits(p))
+            .collect()
+    };
     // Shell tool: match against every effective command extracted from the command line.
     if is_shell_tool(tool_name) {
         let cmd_text = forge_types::shell_command_text(args);
         let cmd = cmd_text.as_deref().unwrap_or("");
         let (segments, parsed_ok) = effective_commands(cmd);
-        let any_glob = segments.iter().any(|seg| {
-            rule.patterns
+        let mut hit = all(&|p| {
+            segments
                 .iter()
-                .any(|p| narrowing::glob_hits(rule, p, seg))
+                .any(|seg| narrowing::glob_hits(rule, p, seg))
         });
-        if any_glob {
-            return true;
-        }
-        if rule.source == RuleSource::Builtin {
+        if hit.is_empty() && rule.source == RuleSource::Builtin {
             // Built-in denies also match against the *raw* command line. This catches
             // pipe-to-shell (`curl … | sh`) that segment-splitting would separate, and
             // other obfuscation the per-segment match misses.
-            if rule
-                .patterns
-                .iter()
-                .any(|p| narrowing::glob_hits(rule, p, cmd))
-            {
-                return true;
-            }
+            hit = all(&|p| narrowing::glob_hits(rule, p, cmd));
             // Conservative floor: if extraction was imperfect, still catch a literal deny
             // token hidden anywhere in the raw command (e.g. `bash -c 'rm -rf /'`).
             //
@@ -381,41 +441,31 @@ fn rule_matches(rule: &PermissionRule, tool_name: &str, args: &Value) -> bool {
             // single statement: newlines are where indirection hides (`X="rm -rf /"` on line 1,
             // `$X` on line 2) and a literal catastrophic token is never legitimate there. The
             // cost is a narrow false positive — a multi-line command that merely *contains* the
-            // text of a non-glob deny pattern (`rm -rf /`, `rm -rf ~`, the fork bomb, `rd /s /q /`,
-            // `rmdir /s /q /`) as data is denied. Single-line commands keep the old behaviour, so
-            // `grep "rm -rf /" script.sh` still works.
-            if !parsed_ok || segments.len() > 1 || cmd.contains(['\n', '\r']) {
-                return rule
-                    .patterns
-                    .iter()
-                    .any(|p| !p.contains('*') && narrowing::literal_hits(p, cmd));
+            // text of a non-glob deny pattern (the fork bomb, `rd /s /q /`, `rmdir /s /q /`) as
+            // data is denied. Single-line commands keep the old behaviour, so
+            // `grep "rm -rf /" script.sh` still works. The root and home deletes need the token
+            // to END there (`rm -rf /app/x && make` is not a root wipe).
+            if hit.is_empty() && (!parsed_ok || segments.len() > 1 || cmd.contains(['\n', '\r'])) {
+                hit = all(&|p| !p.contains('*') && narrowing::literal_hits(p, cmd));
             }
         }
-        return false;
+        return hit;
     }
     // Path tools: match against the path arg and its normalized variants. The target path is read
     // via the centralized `extract_path_arg` (not just the literal `"path"` key), so a write tool
     // that names its arg `file_path`/`target` is still subject to the secret denylist and path rules.
     for path in forge_types::all_path_args(args) {
         let candidates = path_candidates(&path);
-        if rule
-            .patterns
-            .iter()
-            .any(|p| candidates.iter().any(|c| narrowing::path_hits(rule, p, c)))
-        {
-            return true;
+        let hit = all(&|p| candidates.iter().any(|c| narrowing::path_hits(rule, p, c)));
+        if !hit.is_empty() {
+            return hit;
         }
-        // Fall through to the generic `"*"` check below rather than early-returning: a rule that
-        // means "match any call to this tool" (patterns = `["*"]`) must still apply to a path tool.
     }
     // Generic tools (MCP server tools, etc.): a bare "*" means "match any args". More specific
     // patterns are intentionally not supported for non-shell/non-path tools — the only meaningful
     // distinction users make is "deny any call to this tool" (deny = "*") vs "deny for specific
     // args" (which requires tool-specific pattern support we don't have yet).
-    if rule.patterns.iter().any(|p| p == "*") {
-        return true;
-    }
-    false
+    all(&|p| p == "*")
 }
 
 pub(crate) fn is_shell_tool(tool_name: &str) -> bool {
@@ -454,7 +504,7 @@ pub fn shell_trust_hint(
         return None;
     }
     // A rule that settles this call (an `ask` on one segment, say) is not lifted by trust.
-    if decide_shell_segments(tool_name, args, rules).is_some() {
+    if decide_shell_segments(tool_name, args, rules, workspace).is_some() {
         return None;
     }
     ask_shell::trust_hint(args, rules, workspace)
@@ -463,11 +513,14 @@ mod auto;
 mod auto_safe;
 mod catastrophic;
 mod narrowing;
+mod workspace_delete;
 pub use catastrophic::{catastrophic_shell, privilege_escalation};
 pub use narrowing::{
     append_withheld, narrow_read, split_denied_paths, with_withheld_note, DeniedPaths,
 };
+pub use workspace_delete::out_of_bounds_delete;
 mod expose;
+pub mod learn;
 pub use expose::{
     always_asks as is_public_expose, confirm_call, confirm_label, EXPOSE_PROMPT_PREFIX,
 };
@@ -486,6 +539,7 @@ pub(crate) fn is_read_only_shell_call(args: &Value) -> bool {
             .is_some_and(readonly_shell::is_read_only_shell)
 }
 mod shell_commands;
+use auto::shell_risk;
 pub use auto::{accept_edits_risk, auto_risk, outside_workspace, AutoVerdict};
 pub(crate) use readonly_shell::{is_read_only_shell, plan_shell_denial, PLAN_SHELL_NOTE};
 use shell_commands::effective_commands;
@@ -607,6 +661,60 @@ mod tests {
     use forge_types::PermissionDecision::*;
     use serde_json::json;
 
+    fn grant(reason: &str) -> PermissionRule {
+        PermissionRule {
+            tool: "shell".into(),
+            patterns: vec!["git *".into(), "git".into()],
+            decision: Allow,
+            source: RuleSource::Configured,
+            reason: Some(reason.into()),
+        }
+    }
+
+    #[test]
+    fn runtime_always_grant_keeps_destructive_variants_prompting() {
+        for reason in [forge_config::RUNTIME_ALWAYS_REASON, RUNTIME_SESSION_REASON] {
+            let rules = [grant(reason)];
+            // Auto-edit runs these without a grant too (its risk check is delete/write-scoped), so the
+            // grant changes nothing there; Ask is where it used to hand them over.
+            {
+                let mode = PermissionMode::Default;
+                let d = |c: &str| {
+                    decide_in(
+                        mode,
+                        SideEffect::Shell,
+                        "shell",
+                        &json!({ "command": c }),
+                        &rules,
+                        None,
+                    )
+                };
+                assert_eq!(d("git status -s"), Allow, "{mode:?}");
+                assert_eq!(d("git log"), Allow, "{mode:?}");
+                assert_eq!(d("git push --force"), Ask, "{mode:?}");
+                assert_eq!(d("git log --output=/etc/x"), Ask, "{mode:?}");
+                assert_eq!(d("git diff --ext-diff"), Ask, "{mode:?}");
+                assert_eq!(d("git show --textconv HEAD"), Ask, "{mode:?}");
+                assert_eq!(d("git reset --hard"), Ask, "{mode:?}");
+                assert_eq!(d("git status && git clean -fdx"), Ask, "{mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn config_written_allow_rule_is_taken_as_written() {
+        let rules = [grant("my own rule")];
+        let d = decide_in(
+            PermissionMode::Default,
+            SideEffect::Shell,
+            "shell",
+            &json!({ "command": "git push --force" }),
+            &rules,
+            None,
+        );
+        assert_eq!(d, Allow);
+    }
+
     // ---- mode-only behaviour (unchanged; was `decide`, now `decide_mode`) ----
 
     #[test]
@@ -717,7 +825,7 @@ mod tests {
         }];
         let call = sh_call("hostname; grep -i host ~/.ssh/config");
         let rule = denying_rule("shell", &call, &rules).expect("the ~/.ssh read is denied");
-        let text = rule_denial("shell", rule);
+        let text = rule_denial("shell", rule, &call);
         assert!(text.contains("`grep */.ssh/*`"), "{text}");
         assert!(text.contains("`shell` itself still works"), "{text}");
         assert!(denying_rule("shell", &sh_call("hostname"), &rules).is_none());
@@ -756,9 +864,10 @@ mod tests {
         ] {
             assert_eq!(decide_ae(cmd), Allow, "{cmd}");
         }
+        for cmd in ["rm -rf ../sibling", "rm -rf /srv/data"] {
+            assert_eq!(decide_ae(cmd), Deny, "{cmd}");
+        }
         for cmd in [
-            "rm -rf ../sibling",
-            "rm -rf /srv/data",
             "rm -rf $BUILD",
             "cd .. && rm -rf proj2",
             "cp build/app ~/bin/app",
@@ -933,6 +1042,38 @@ mod tests {
     }
 
     #[test]
+    fn builtin_secret_denylist_covers_the_lsp_tool() {
+        let rules = forge_config::builtin_deny_rules();
+        for p in ["./.env", "/home/u/.ssh/id_ecdsa"] {
+            assert_eq!(
+                decide(
+                    PermissionMode::Bypass,
+                    SideEffect::ReadOnly,
+                    "lsp",
+                    &path(p),
+                    &rules
+                ),
+                Deny,
+                "lsp must not open {p}"
+            );
+        }
+        assert_ne!(
+            decide(
+                PermissionMode::Default,
+                SideEffect::ReadOnly,
+                "lsp",
+                &path("./app.py"),
+                &rules
+            ),
+            Deny
+        );
+        assert!(
+            !crate::deferred_tools::is_core("lsp"),
+            "lsp is deferred unless lean_core_extra names it"
+        );
+    }
+
+    #[test]
     fn builtin_secret_denylist_covers_env_variants_and_keys() {
         // Exercises the REAL forge_config::builtin_deny_rules() end-to-end through decide(), so the
         // expanded secret list is actually enforced (not just present as strings).
@@ -972,6 +1113,37 @@ mod tests {
             Deny,
             "ordinary source must remain readable"
         );
+    }
+
+    #[test]
+    fn secret_denylist_sees_through_read_selectors() {
+        let rules = forge_config::builtin_deny_rules();
+        for spec in [
+            ".env:raw",
+            ".env:-5",
+            ".env:1-2,3-4",
+            ".env:40-",
+            "key.pem:1-5,6-9",
+            "id_rsa:-60",
+            "config/.env.production:raw",
+        ] {
+            for args in [
+                json!({ "path": spec }),
+                json!({ "paths": ["ok.txt", spec] }),
+            ] {
+                assert_eq!(
+                    decide(
+                        PermissionMode::Bypass,
+                        SideEffect::ReadOnly,
+                        "read_file",
+                        &args,
+                        &rules
+                    ),
+                    Deny,
+                    "selector must not hide a secret: {args}"
+                );
+            }
+        }
     }
 
     #[test]

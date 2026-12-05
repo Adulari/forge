@@ -146,6 +146,18 @@ pub(crate) fn confine(path_str: &str) -> Result<PathBuf, ToolError> {
 /// Read the previous text for a write preview. A missing path is a legitimate create, but any
 /// other read failure must suppress the preview rather than masquerading as an empty file.
 async fn read_preview_source(path: &str) -> Result<Option<String>, std::io::Error> {
+    // Checked before reading: a preview is drawn before the permission prompt, and a FIFO would
+    // block it forever while a huge log or generated file would be loaded whole just for a diff.
+    match tokio::fs::metadata(path).await {
+        Ok(meta) if !meta.is_file() || meta.len() > MAX_READABLE_FILE_BYTES => {
+            return Err(std::io::Error::other(
+                "not a regular file within the read limit",
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+        Ok(_) => {}
+    }
     match tokio::fs::read_to_string(path).await {
         Ok(content) => Ok(Some(content)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -296,7 +308,12 @@ impl Tool for ReadFileTool {
         json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "Single file to read." },
+                "path": { "type": "string", "description": if crate::harness::read_shaping() {
+                    "Single file to read. Ranges go in the path: `src/a.rs:50-100`, `src/a.rs:-60` \
+                     (last 60 lines), `src/a.rs:5-16,40-80`, `src/a.rs:raw` (whole file, verbatim). \
+                     A bare read of a code file of 100+ lines returns declarations only; the \
+                     footer names how to read the bodies. Reads page at 300 lines."
+                } else { "Single file to read." } },
                 "paths": {
                     "type": "array",
                     "items": { "type": "string" },
@@ -339,16 +356,46 @@ impl Tool for ReadFileTool {
         let Some(path) = named_path(args) else {
             return Err(ToolError::BadArgs("expected string 'path'".to_string()));
         };
+        let shaped = crate::harness::read_shaping();
+        let (path, mut selector) = if shaped {
+            read_shaping::split_path_spec(path)
+        } else {
+            (path, read_shaping::Selector::Bare)
+        };
         confine_read(path)?;
         check_readable_size(path).await?;
         let (start_line, end_line) = read_range(args);
+        if shaped {
+            if selector == read_shaping::Selector::Bare
+                && (start_line.is_some() || end_line.is_some())
+            {
+                selector = read_shaping::Selector::Ranges(vec![(
+                    start_line.unwrap_or(1),
+                    end_line.unwrap_or(usize::MAX),
+                )]);
+            }
+            let content = tokio::fs::read_to_string(path)
+                .await
+                .map_err(|e| io_with_path(e, path))?;
+            let path = path.to_string();
+            return tokio::task::spawn_blocking(move || {
+                read_shaping::shaped_read(&path, &content, &selector)
+            })
+            .await
+            .map_err(|e| ToolError::Failed(format!("read_file task failed: {e}")));
+        }
 
         let content = tokio::fs::read_to_string(path)
             .await
             .map_err(|e| io_with_path(e, path))?;
+        let tagged = crate::hashline_active();
         let out = if start_line.is_none() && end_line.is_none() {
             if content.len() <= READ_WHOLE_MAX_BYTES {
-                content
+                if tagged {
+                    hashline::render(&shown(path), &content, None)
+                } else {
+                    content
+                }
             } else {
                 let path = path.to_string();
                 return tokio::task::spawn_blocking(move || outline_read(&path, &content))
@@ -376,7 +423,11 @@ impl Tool for ReadFileTool {
             // Clamp start to `end` so an inverted range (start_line > end_line) yields an empty
             // slice instead of panicking `lines[7..3]` and crashing the whole turn on tool input.
             let start = start.min(end);
-            lines[start..end].join("\n")
+            if tagged {
+                hashline::render(&shown(path), &content, Some((start + 1, end)))
+            } else {
+                lines[start..end].join("\n")
+            }
         };
         Ok(cap_read(out))
     }
@@ -556,7 +607,14 @@ async fn read_many(paths: &[Value]) -> String {
         let Some(requested) = p.as_str() else {
             continue;
         };
-        let (path, range) = split_line_range(requested);
+        let shaped = crate::harness::read_shaping();
+        let (path, range, selector) = if shaped {
+            let (path, selector) = read_shaping::split_path_spec(requested);
+            (path, None, selector)
+        } else {
+            let (path, range) = split_line_range(requested);
+            (path, range, read_shaping::Selector::Bare)
+        };
         out.push_str(&format!("===== {} =====\n", shown(requested)));
         if let Err(e) = confine_read(path) {
             out.push_str(&format!("[error: {e}]\n"));
@@ -575,9 +633,17 @@ async fn read_many(paths: &[Value]) -> String {
         }
         match tokio::fs::read_to_string(path).await {
             Ok(content) => {
-                let content = match range {
-                    Some((start, end)) => slice_lines(&content, start, end),
-                    None => content,
+                let content = if crate::hashline_active() {
+                    hashline::render(&shown(path), &content, range)
+                } else {
+                    match range {
+                        Some((start, end)) => slice_lines(&content, start, end),
+                        None if shaped && selector == read_shaping::Selector::Bare => {
+                            read_shaping::cap_lines(&content).0
+                        }
+                        None if shaped => read_shaping::shape(path, &content, &selector),
+                        None => content,
+                    }
                 };
                 let body = cap_bytes(content, BATCH_READ_PER_FILE_BYTES);
                 spent += body.len();
@@ -864,6 +930,9 @@ impl Tool for EditFileTool {
     }
     async fn run(&self, args: &Value) -> Result<String, ToolError> {
         let path = str_arg(args, "path")?;
+        if crate::hashline_active() && args.get("edits").is_some() {
+            return hashline::run(path, args).await;
+        }
         let old = str_arg(args, "old")?;
         let new = str_arg(args, "new")?;
         let replace_all = args
@@ -894,6 +963,9 @@ impl Tool for EditFileTool {
 
     async fn preview(&self, args: &Value) -> Option<FileDiff> {
         let path = str_arg(args, "path").ok()?;
+        if crate::hashline_active() && args.get("edits").is_some() {
+            return hashline::preview(path, args).await;
+        }
         let old = str_arg(args, "old").ok()?;
         let new = str_arg(args, "new").ok()?;
         let replace_all = args
@@ -916,7 +988,10 @@ impl Tool for EditFileTool {
     }
 }
 
+mod edit_diagnostics;
 mod edits;
+pub(crate) mod hashline;
+mod read_shaping;
 use edits::{apply_edit_mode, edit_snippet};
 
 mod multi_edit;
@@ -1103,6 +1178,30 @@ impl Tool for DeleteFileTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_preview_never_reads_a_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_preview_source(fifo.to_str().unwrap()),
+        )
+        .await
+        .expect("must not block on a FIFO");
+        assert!(read.is_err(), "no preview for a FIFO");
+        let missing = dir.path().join("new.txt");
+        assert!(read_preview_source(missing.to_str().unwrap())
+            .await
+            .unwrap()
+            .is_none());
+    }
     use crate::discovery_tools::{
         GlobTool, ListDirTool, SearchTool, SEARCH_LINE_MAX_BYTES, SEARCH_OUTPUT_MAX_BYTES,
     };

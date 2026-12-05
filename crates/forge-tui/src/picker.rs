@@ -40,6 +40,18 @@ pub enum PickerKind {
     /// `action@seq`. The list is short, so typing never filters it: the text is the optional focus
     /// for a summary, and a digit on an empty query picks that row.
     RewindAction,
+    /// An error report waiting for a decision (ask mode, or a `/bug` preview). Each row's `id` is
+    /// `send@<id>`, `skip@<id>` or `always@<id>`.
+    ErrorReport,
+    /// The control-tools menu (`/control`): Enter switches the tool on the row on or off. Each
+    /// row's `id` is the tool name; audit rows carry an `audit` id and do nothing.
+    ControlTools,
+    /// The turn endings overlay (`/turns`): counts by end reason for the session and project, then
+    /// the recent turns that did not finish. Enter on a turn shows what happened and what to do.
+    Turns,
+    /// The goal contract table (`/contract`): one row per assertion with its state; Enter shows
+    /// the check and the full proof. Each row's `id` is `assertion:<n>`.
+    Contract,
 }
 
 /// One row in an interactive picker: an opaque `id` the loop acts on, plus two display strings.
@@ -77,6 +89,11 @@ pub struct Picker {
     /// The query when the picker last closed. The loop closes a picker before acting on the row,
     /// so this is how an action reads what was typed (a summary's focus).
     pub last_query: String,
+    /// The person chose the alternate action for the next accept (a duel's "open PR" instead of
+    /// "merge"). Set by `p` or by a remote `pr:` select, then read after the picker closes.
+    pub alt: bool,
+    /// `alt` as it stood when the picker last closed.
+    pub last_alt: bool,
 }
 
 impl Picker {
@@ -95,6 +112,7 @@ impl Picker {
     pub fn close(&mut self) {
         self.open = false;
         self.kind = None;
+        self.last_alt = std::mem::take(&mut self.alt);
         self.rows.clear();
         self.haystacks.clear();
         self.base_len = 0;
@@ -196,6 +214,13 @@ impl Picker {
         let crate::KeyKind::Char(c) = key else {
             return key;
         };
+        if self.kind == Some(PickerKind::Duel)
+            && self.query.is_empty()
+            && c.eq_ignore_ascii_case(&'p')
+        {
+            self.alt = true;
+            return crate::KeyKind::Enter;
+        }
         if self.kind != Some(PickerKind::RewindAction) || !self.query.is_empty() {
             return key;
         }

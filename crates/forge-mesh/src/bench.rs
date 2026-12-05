@@ -25,6 +25,25 @@ pub struct BenchScore {
     pub intelligence: f64,
     /// Coding-specific index (LiveCodeBench/SciCode/terminal-style benches).
     pub coding: f64,
+    /// `coding` was derived from `intelligence` by a fixed curve because the source no longer
+    /// publishes a coding index. It then carries no information of its own, and its gaps are the
+    /// curve's slope times the intelligence gap: under 0.5 at the frontier, so two rungs a full
+    /// three intelligence points apart would read as inside a one-point band. Decisions use
+    /// [`Self::quality`], which reads intelligence instead.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub coding_estimated: bool,
+}
+
+impl BenchScore {
+    /// The score a turn is judged on: the coding index for code-heavy work when it was measured,
+    /// the intelligence index otherwise.
+    pub fn quality(&self, code_heavy: bool) -> f64 {
+        if code_heavy && !self.coding_estimated {
+            self.coding
+        } else {
+            self.intelligence
+        }
+    }
 }
 
 /// One rung on a model's measured effort ladder, as the source publishes it: the effort
@@ -225,10 +244,31 @@ impl BenchmarkScores {
     /// falls at `xhigh` (75.9). Routing on the collapsed row alone scores every model as though it
     /// ran at its best-rated effort, whatever effort it is really being sent.
     pub fn insert(&mut self, name: &str, intelligence: f64, coding: f64) {
-        let score = BenchScore {
-            intelligence,
-            coding,
-        };
+        self.insert_score(
+            name,
+            BenchScore {
+                intelligence,
+                coding,
+                coding_estimated: false,
+            },
+        );
+    }
+
+    /// [`Self::insert`] for a row whose coding index was computed from its intelligence index
+    /// rather than published. See [`BenchScore::coding_estimated`].
+    pub fn insert_estimated_coding(&mut self, name: &str, intelligence: f64, coding: f64) {
+        self.insert_score(
+            name,
+            BenchScore {
+                intelligence,
+                coding,
+                coding_estimated: true,
+            },
+        );
+    }
+
+    fn insert_score(&mut self, name: &str, score: BenchScore) {
+        let intelligence = score.intelligence;
         let toks = tokens(name);
         if toks.is_empty() {
             return;
@@ -501,6 +541,9 @@ pub const RUNG_QUALITY_BAND: f64 = 1.0;
 /// ladder is nearly flat and non-monotonic (medium 76.7, high 77.1, xhigh 75.9) while the
 /// intelligence ladder climbs steadily (52.2 → 53.4 → 54.3). The same model therefore warrants
 /// medium for coding and xhigh for reasoning, and a single blended score would get both wrong.
+/// When the source stopped publishing the coding index and Forge estimated it from intelligence,
+/// the ladder is read on intelligence instead ([`BenchScore::quality`]): the estimate adds no
+/// information and its flattened gaps would put clearly better rungs inside the band.
 ///
 /// `None` when the source rated no rung Forge can request — the caller then sends no rung rather
 /// than inventing one.
@@ -513,13 +556,7 @@ pub fn select_rung(
     ceiling: Option<EffortLevel>,
     code_heavy: bool,
 ) -> Option<EffortLevel> {
-    let metric = |score: &BenchScore| {
-        if code_heavy {
-            score.coding
-        } else {
-            score.intelligence
-        }
-    };
+    let metric = |score: &BenchScore| score.quality(code_heavy);
     let cap = ceiling.map(BenchEffort::from_level);
     // The non-reasoning row is scoring evidence, never a routing choice: Forge has no pin that
     // means "turn reasoning off", so a model must not be routed onto it.
@@ -774,6 +811,27 @@ mod tests {
                 .any(|(rung, _)| *rung == BenchEffort::NonReasoning),
             "the fixture really does carry the rung this test guards against"
         );
+    }
+
+    #[test]
+    fn an_estimated_coding_ladder_is_judged_on_intelligence() {
+        // The feed's coding index is computed from intelligence by a curve that flattens at the
+        // frontier: three intelligence points (55 -> 58) become 0.7 coding points, inside the band.
+        // Judged on those, a code-heavy turn would drop to medium for a rung that measures
+        // three points better. Intelligence is the measurement; the curve only restates it.
+        let mut b = BenchmarkScores::new();
+        b.insert_estimated_coding("Frontier X (medium)", 55.0, 79.6);
+        b.insert_estimated_coding("Frontier X (high)", 58.0, 80.3);
+        let ladder = b.efforts_for("frontier-x");
+        assert_eq!(ladder.len(), 2, "both rungs are on the ladder");
+        assert_eq!(select_rung(&ladder, None, true), Some(EffortLevel::High));
+
+        // The same numbers as a MEASURED coding index are a real 0.7-point gap, inside the band.
+        let mut measured = BenchmarkScores::new();
+        measured.insert("Frontier X (medium)", 55.0, 79.6);
+        measured.insert("Frontier X (high)", 58.0, 80.3);
+        let ladder = measured.efforts_for("frontier-x");
+        assert_eq!(select_rung(&ladder, None, true), Some(EffortLevel::Medium));
     }
 
     #[test]
@@ -1167,6 +1225,7 @@ mod tests {
                 BenchScore {
                     intelligence: 46.0,
                     coding: 66.0,
+                    coding_estimated: false,
                 },
                 "{id} must inherit Qwen3.7 Max, not the fuzzier Qwen3.6 preview row"
             );
@@ -1183,6 +1242,7 @@ mod tests {
             Some(BenchScore {
                 intelligence: 39.0,
                 coding: 38.0,
+                coding_estimated: false,
             })
         );
     }
@@ -1292,6 +1352,7 @@ mod tests {
             Some(BenchScore {
                 intelligence: 60.7,
                 coding: 78.0,
+                coding_estimated: false,
             }),
             "Opus 5 must rank on its Max-Effort row, not a lesser effort variant"
         );

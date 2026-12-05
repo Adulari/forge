@@ -8,28 +8,28 @@
 class Forge < Formula
   desc "Multi-provider mesh AI coding CLI"
   homepage "https://github.com/Adulari/forge"
-  version "2.22.0"
+  version "2.31.0"
   license "AGPL-3.0-only"
 
   on_macos do
     on_arm do
       url "https://github.com/Adulari/forge/releases/download/v#{version}/forge-aarch64-apple-darwin.tar.gz"
-      sha256 "e10ff40ed043a6e0cf988f07b2185521a258d9dd8781398da09c792512fd0ee1"
+      sha256 "e7d0842ebdace29eb377a315fcc1eb5f3a293a78675e1f9e19c7983f4b1af13c"
     end
     on_intel do
       url "https://github.com/Adulari/forge/releases/download/v#{version}/forge-x86_64-apple-darwin.tar.gz"
-      sha256 "8a1e486ce2909005a0349b3448eeb0914de9f7cf5b544426da88b62d2aab854c"
+      sha256 "88dea6251eacb2255112e88cd093acbe138c0700d5ee167fe51c18eb2c1b1e3f"
     end
   end
 
   on_linux do
     on_intel do
       url "https://github.com/Adulari/forge/releases/download/v#{version}/forge-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "b765d066aee98f7663b4e90e84813769f41e38b40198b463064ea6b9d501e96b"
+      sha256 "89f4ab4194422292266ff9ab5b7308e8895bc5f6cd9099258568b6f0d5848022"
     end
     on_arm do
       url "https://github.com/Adulari/forge/releases/download/v#{version}/forge-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "1b0e07061c0f980168c743c1326e62c3c6f6f593e7a8ab5b1ad6fe22e1051242"
+      sha256 "edec6a4d8fae4ed3b190082d29469b53bd9e8ed407693d77be7f6cc66669bd2d"
     end
   end
 
@@ -41,6 +41,13 @@ class Forge < Formula
       fish_completion.install "completions/forge.fish"
     end
     man1.install "forge.1" if File.exist?("forge.1")
+  end
+
+  def caveats
+    <<~EOS
+      Run `forge` to finish setup: the first launch opens a short guided onboarding
+      (connect a model, safety and cost, search). `forge setup` reopens it any time.
+    EOS
   end
 
   test do

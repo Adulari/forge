@@ -2,11 +2,11 @@
 // stacks Toasts bottom-up, auto-dismiss 3.5s.
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { StyleSheet, View } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { isTauri } from "../../lib/platform";
 import { notifySupported, notify } from "../../lib/notify";
-import { Toast, type ToastData, type ToastTone } from "./Toast";
+import { Toast, type ToastAction, type ToastData, type ToastTone } from "./Toast";
 
 // Only escalate to a system notification when the window is backgrounded — while Forge
 // is focused the in-app toast already did the job (ARCHITECTURE.md §6.1/§6.2).
@@ -65,6 +65,11 @@ export interface ShowToastOptions {
   tone?: ToastTone;
   /** ms before auto-dismiss. Default 3500 (§5.2 Signal). */
   duration?: number;
+  /** A button on the toast. Pressing it runs `onPress` and dismisses the toast. */
+  action?: ToastAction;
+  /** Skip the system notification a toast raises while the window is in the background, for
+   * callers that decide that themselves. Default true. */
+  system?: boolean;
 }
 
 interface ToastContextValue {
@@ -102,10 +107,10 @@ export function ToastHost({ children }: { children: React.ReactNode }) {
   const show = useCallback(
     (message: string, options?: ShowToastOptions) => {
       const id = `toast-${nextId++}`;
-      setToasts((prev) => [...prev, { id, message, tone: options?.tone }]);
+      setToasts((prev) => [...prev, { id, message, tone: options?.tone, action: options?.action }]);
       const timer = setTimeout(() => dismiss(id), options?.duration ?? AUTO_DISMISS_MS);
       timers.current.set(id, timer);
-      if (isBackgrounded() && notifySupported()) {
+      if (options?.system !== false && isBackgrounded() && notifySupported()) {
         void notify("Forge", message);
       }
       return id;
@@ -114,6 +119,7 @@ export function ToastHost({ children }: { children: React.ReactNode }) {
   );
 
   const value = useMemo(() => ({ show, dismiss }), [show, dismiss]);
+  const insets = useSafeAreaInsets();
 
   return (
     <ToastContext.Provider value={value}>
@@ -121,16 +127,16 @@ export function ToastHost({ children }: { children: React.ReactNode }) {
       {/* Top-anchored: the bottom edge is owned by composers/tab bars on every surface
           (the "another session finished" toast used to sit on top of the input bar).
           On Tauri the 36px chrome bar owns the very top, so toasts start below it. */}
-      <SafeAreaView
-        style={[styles.host, { pointerEvents: "box-none", paddingTop: isTauri ? 44 : 0 }]}
-        edges={["top"]}
-      >
-        <View style={[styles.stack, { pointerEvents: "box-none" }]}>
+      {/* `pointerEvents` as a prop: inside an inline style object react-native-web writes
+          `pointer-events: box-none`, which is not CSS, so the empty 44px box swallowed every
+          click on the desktop title bar beneath it. */}
+      <View pointerEvents="box-none" style={[styles.host, { paddingTop: isTauri ? 44 : insets.top }]}>
+        <View pointerEvents="box-none" style={styles.stack}>
           {toasts.map((t) => (
             <Toast key={t.id} toast={t} onDismiss={dismiss} />
           ))}
         </View>
-      </SafeAreaView>
+      </View>
     </ToastContext.Provider>
   );
 }

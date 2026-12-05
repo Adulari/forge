@@ -14,6 +14,7 @@ name = "forge_tui"
 forge-config.workspace = true
 forge-types.workspace = true
 forge-mesh.workspace = true
+forge-onboarding.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 ratatui.workspace = true
@@ -21,6 +22,8 @@ crossterm.workspace = true
 # Cell width of glyphs (CJK/emoji = 2 cells) so mouse-selection maps screen columns → chars correctly.
 unicode-width = "0.2"
 unicode-segmentation = "1"
+# The sign-in page renders a scannable code so a flow can be finished on another device.
+qrcode = { workspace = true }
 tokio.workspace = true
 pulldown-cmark.workspace = true
 syntect.workspace = true
@@ -28,6 +31,14 @@ similar.workspace = true
 # Quote-aware tokenizing for `/loop`/`/goal --gate "<cmd with spaces>"` (already a workspace dep,
 # used by forge-core's shell-command permission parsing).
 shell-words.workspace = true
+# Escape-sequence state machine for the IDE terminal.
+vtparse = "0.6"
+# Local clock times in the provider-outage lines (outage_text.rs), on every platform.
+jiff.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# Ctrl+Z hands the terminal back and stops the process with SIGTSTP.
+libc.workspace = true
 
 [dev-dependencies]
 # In-memory secret_store for tests (resolver=2: does not leak into production builds).

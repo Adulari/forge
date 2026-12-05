@@ -24,6 +24,23 @@ pub enum StatuslineAction {
     Edit,
 }
 
+/// `/goal` verbs that steer a goal instead of setting one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GoalControl {
+    /// Stop re-driving after the turn in flight; the goal can be resumed.
+    Pause,
+    /// Continue a paused goal with its counters and budget intact.
+    Resume,
+    /// Drop the goal. A running one stops after the turn in flight.
+    Clear,
+    /// Print the goal's state and budget.
+    Status,
+    /// Reword the goal; a running one takes the new wording at its next turn.
+    Edit(String),
+    /// Raise (or set) the spend envelope: `/goal budget 30%w`, `/goal budget $10`.
+    Budget(String),
+}
+
 /// `/workflow` sub-actions (docs/rfcs/forge-workflow.md).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkflowAction {
@@ -39,11 +56,14 @@ pub enum WorkflowAction {
 
 pub use crate::heartbeat_args::HeartbeatAction;
 pub use crate::refine_args::RefineAction;
+pub use crate::stash_args::StashOp;
 
 /// What the render loop must do when a command is accepted. forge-tui produces it; the binary
 /// (which owns the `Session`) executes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandAction {
+    /// `/host` lists machines added with `forge host add`; `/host remove NAME` forgets one.
+    Host(String),
     Help,
     /// Open the `/status` inspector: every fact the header and status line can drop.
     Status,
@@ -51,6 +71,8 @@ pub enum CommandAction {
     Keys,
     ListSessions,
     Board,
+    /// Open IDE mode (`/ide`): the project review workbench.
+    Ide,
     /// Start a plan-and-dispatch on the daemon for this workspace (`/dispatch <request>`).
     Dispatch(String),
     Resume(String),
@@ -101,7 +123,15 @@ pub enum CommandAction {
         gates: Vec<String>,
         max_tokens: Option<u64>,
         max_minutes: Option<u64>,
+        /// The validated `--budget` envelope text (`claude:20%w`, `$5`); see
+        /// `forge_types::goal_envelope`.
+        budget: Option<String>,
+        /// `--contract`: first draft a validation contract and ask for approval
+        /// (docs/features/goal-contract.md).
+        contract: bool,
     },
+    /// Steer the goal that is running or paused (`/goal pause|resume|clear|status|edit <text>`).
+    GoalControl(GoalControl),
     /// Turn this session's work into a branch + commit + pull request with a provenance-rich
     /// body (`/pr [title]`).
     Pr(String),
@@ -119,13 +149,18 @@ pub enum CommandAction {
     /// distinct side-note card, not a turn (`/btw <question>`, alias `/side`). Each call is
     /// independent (docs/features/side-questions.md).
     Btw(String),
-    /// Export this session's transcript as one self-contained HTML file (`/export [path]`).
+    /// Export this session's transcript as HTML, or JSON with `--json` (`/export [--json] [path]`).
     /// `None` uses the default `forge-session-<id8>.html` in the current directory.
     Export(Option<String>),
     /// Open the usage overlay showing API spend + token breakdown (`/usage`).
     Usage,
+    /// Print the lifetime activity poster (`/stats [days]`).
+    Stats(Option<u32>),
     /// Exit the TUI and resume this conversation in Claude Code (`/claude`).
     Claude,
+    /// Bring a Claude Code conversation into Forge and continue it here (`/continue-claude [id]`):
+    /// import it the first time, sync only its new turns after. Empty opens the picker.
+    ContinueClaude(String),
     /// Open the mesh routing inspector; optional prompt to trace (`/mesh [task]`).
     Mesh(Option<String>),
     /// Toggle remote control on/off. When turning on, `mode` selects how the server is exposed.
@@ -135,6 +170,35 @@ pub enum CommandAction {
     },
     /// Show local Anywhere health and open the trusted controller surface for setup/approvals.
     Anywhere,
+    /// Open the `/notes` overlay: this project's to-dos and scratchpad.
+    Notes,
+    /// Open the project actions and ports overlay (`/run`).
+    Run,
+    /// Pick Claude Code and Codex conversations from this computer and import them (`/import`).
+    Import,
+    Issues,
+    /// Open the `/queue` overlay: the merge queue, with hold, release, front and retry.
+    Queue,
+    /// Open the `/ci` overlay: the repository's workflows as a local plan, with a one-key run.
+    Ci,
+    /// Open the `/ship` card: commit, push, open the PR and watch it to merge.
+    Ship,
+    /// Open the control-tools menu: which tools agents may use to drive the app, and what they did.
+    Control,
+    /// Open the turn endings overlay (`/turns`).
+    Turns,
+    /// Open the goal contract table (`/contract`).
+    Contract,
+    /// Open the agent CLI install/update menu (`/clis`).
+    AgentClis,
+    /// Show or hide the session strip (`/strip [on|off]`).
+    Strip(String),
+    /// Show or hide the right sidebar (`/sidebar [on|off]`, Ctrl+B).
+    Sidebar(String),
+    /// List this workspace's background shells (`/jobs`).
+    Jobs,
+    /// Search this session's whole history, folded messages included (`/history <words>`).
+    History(String),
     /// Toggle display of model reasoning/thinking blocks (`/thinking`).
     Thinking,
     /// Open the latest tool call's complete output in the full-output viewer (`/output`).
@@ -154,6 +218,13 @@ pub enum CommandAction {
     /// model pin — `/subagents free` / `/subagents pinned`. `None` = bare `/subagents`, which
     /// toggles and reports the resulting state.
     Subagents(Option<bool>),
+    /// Allow (`Some(true)`) or withhold (`Some(false)`) delegation for this thread: `/delegation
+    /// on|off`. `None` = bare `/delegation`, which toggles and reports the resulting state.
+    Delegation(Option<bool>),
+    /// `/crew [name|off]`: list the saved crews, select one for this session, or clear the choice.
+    Crew(Option<String>),
+    /// `/theme [name]`: list the accent palettes, or switch to one and save it.
+    Theme(Option<String>),
     /// List the subagent types `spawn_agents` can use (`/agents`): built-ins plus agent files.
     Agents,
     /// Enter planning mode (`/plan <task>`): read-only investigation that proposes a plan.
@@ -202,6 +273,30 @@ pub enum CommandAction {
     Doctor,
     /// Name this session (`/rename <title>`); empty shows the current name.
     Rename(String),
+    /// Star or unstar this session (`/star`).
+    Star,
+    /// Git worktrees: the overlay when empty, else `new|list|enter|exit|remove|pull` (`/worktree`).
+    Worktree(String),
+    /// The project overlay: Home, clone, git init, rename, hide (`/project`).
+    Project,
+    /// Clone a repository and offer to switch to it (`/clone <url>`).
+    Clone(String),
+    /// Switch the session to the Home scratch folder, no project (`/home`).
+    Home,
+    /// Permanently delete this session after an explicit confirmation (`/delete`).
+    Delete,
+    /// Mark this session done, or reopen it (`/done`).
+    Done,
+    /// List archived sessions, or `restore <id>` one (`/archived [restore <id>]`).
+    Archived(String),
+    /// Branch this session at its latest message into a child and continue there (`/fork [message]`).
+    Fork(Option<String>),
+    /// Park or restore a draft (`/stash [push|pop|list|clear]`).
+    Stash(StashOp),
+    /// List the skills the model can load (`/skills`).
+    Skills,
+    /// Report a problem to the maintainers (`/bug <what went wrong>`), after a preview.
+    Bug(String),
     /// Not a known command — the binary shows `unknown command: X`.
     Unknown(String),
 }
@@ -358,6 +453,7 @@ pub fn parse_command(line: &str) -> CommandAction {
         "keys" | "keybinds" | "shortcuts" => CommandAction::Keys,
         "sessions" | "ls" => CommandAction::ListSessions,
         "board" => CommandAction::Board,
+        "ide" => CommandAction::Ide,
         "dispatch" => CommandAction::Dispatch(arg),
         "resume" | "r" => {
             if arg.is_empty() {
@@ -379,7 +475,19 @@ pub fn parse_command(line: &str) -> CommandAction {
         "add-dir" => CommandAction::AddDir(arg),
         "doctor" => CommandAction::Doctor,
         "rename" => CommandAction::Rename(arg),
-        "rewind" | "undo" | "u" => CommandAction::Undo,
+        "star" => CommandAction::Star,
+        "worktree" | "wt" | "worktrees" => CommandAction::Worktree(arg),
+        "project" | "projects" => CommandAction::Project,
+        "clone" => CommandAction::Clone(arg),
+        "home" => CommandAction::Home,
+        "delete" => CommandAction::Delete,
+        "done" => CommandAction::Done,
+        "archived" => CommandAction::Archived(arg),
+        "bug" | "report" => CommandAction::Bug(arg),
+        "rewind" | "undo" | "u" | "timeline" => CommandAction::Undo,
+        "fork" | "branch" => CommandAction::Fork((!arg.is_empty()).then_some(arg)),
+        "stash" => CommandAction::Stash(StashOp::parse(&arg)),
+        "skills" => CommandAction::Skills,
         "checkpoint" | "cp" => CommandAction::Checkpoint((!arg.is_empty()).then_some(arg)),
         "checkpoints" => CommandAction::ListCheckpoints,
         "compact" => CommandAction::Compact((!arg.is_empty()).then_some(arg)),
@@ -409,6 +517,13 @@ pub fn parse_command(line: &str) -> CommandAction {
         "subagents" | "subagent" => {
             CommandAction::Subagents(subagent_args::parse_subagents_arg(&arg))
         }
+        "crew" | "crews" => {
+            CommandAction::Crew((!arg.is_empty()).then(|| arg.trim().to_lowercase()))
+        }
+        "delegation" => CommandAction::Delegation(subagent_args::parse_delegation_arg(&arg)),
+        "theme" | "palette" => {
+            CommandAction::Theme((!arg.is_empty()).then(|| arg.trim().to_lowercase()))
+        }
         "agents" => CommandAction::Agents,
         "remember" => CommandAction::Remember(arg.to_string()),
         "memories" => CommandAction::Memories,
@@ -432,6 +547,7 @@ pub fn parse_command(line: &str) -> CommandAction {
         }
         "cls" => CommandAction::ClearScreen,
         "usage" => CommandAction::Usage,
+        "stats" => CommandAction::Stats(arg.split_whitespace().next().and_then(|d| d.parse().ok())),
         "status" => CommandAction::Status,
         "mesh" => CommandAction::Mesh((!arg.is_empty()).then_some(arg)),
         "remote" | "rc" => {
@@ -452,6 +568,22 @@ pub fn parse_command(line: &str) -> CommandAction {
             CommandAction::Remote { mode }
         }
         "anywhere" | "aw" => CommandAction::Anywhere,
+        "notes" | "todo" | "todos" => CommandAction::Notes,
+        "run" | "actions" | "ports" => CommandAction::Run,
+        "import" => CommandAction::Import,
+        "issues" => CommandAction::Issues,
+        "queue" | "merge-queue" => CommandAction::Queue,
+        "ci" => CommandAction::Ci,
+        "ship" => CommandAction::Ship,
+        "host" | "hosts" => CommandAction::Host(arg.trim().to_string()),
+        "control" => CommandAction::Control,
+        "clis" | "agent-clis" => CommandAction::AgentClis,
+        "strip" => CommandAction::Strip(arg),
+        "sidebar" => CommandAction::Sidebar(arg),
+        "jobs" | "shells" => CommandAction::Jobs,
+        "turns" => CommandAction::Turns,
+        "contract" => CommandAction::Contract,
+        "history" => CommandAction::History(arg.trim().to_string()),
         "thinking" | "think" => CommandAction::Thinking,
         "output" => CommandAction::ToolOutput,
         "image" | "img" => CommandAction::Image(arg),
@@ -460,6 +592,7 @@ pub fn parse_command(line: &str) -> CommandAction {
         "execute" | "approve" | "go" => CommandAction::Execute,
         "quit" | "exit" | "q" => CommandAction::Quit,
         "claude" => CommandAction::Claude,
+        "continue-claude" | "cc" => CommandAction::ContinueClaude(arg.trim().to_string()),
         "statusline" | "sl" => {
             let action = match arg.to_lowercase().trim() {
                 "layout" | "show" | "" => StatuslineAction::Layout,
@@ -485,6 +618,21 @@ pub fn parse_command(line: &str) -> CommandAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_takes_its_search_words_and_is_in_the_palette() {
+        assert_eq!(
+            parse_command("/history retry  policy "),
+            CommandAction::History("retry  policy".into())
+        );
+        assert_eq!(
+            parse_command("/history"),
+            CommandAction::History(String::new())
+        );
+        let mut p = Palette::default();
+        p.open_with("history");
+        assert!(p.matches().iter().any(|e| e.name == "history"));
+    }
 
     #[test]
     fn palette_carries_usage_and_exposes_selected_hint() {
@@ -594,6 +742,8 @@ mod tests {
                 gates: Vec::new(),
                 max_tokens: None,
                 max_minutes: None,
+                budget: None,
+                contract: false,
             }
         );
         assert_eq!(
@@ -603,6 +753,8 @@ mod tests {
                 gates: Vec::new(),
                 max_tokens: None,
                 max_minutes: None,
+                budget: None,
+                contract: false,
             }
         );
         assert_eq!(
@@ -654,6 +806,136 @@ mod tests {
     }
 
     #[test]
+    fn goal_steering_verbs_are_whole_words_and_everything_else_is_still_a_goal() {
+        let goal = |objective: &str| CommandAction::Goal {
+            objective: objective.into(),
+            gates: Vec::new(),
+            max_tokens: None,
+            max_minutes: None,
+            budget: None,
+            contract: false,
+        };
+        assert_eq!(
+            parse_command("/goal pause"),
+            CommandAction::GoalControl(GoalControl::Pause)
+        );
+        assert_eq!(
+            parse_command("/goal  RESUME "),
+            CommandAction::GoalControl(GoalControl::Resume)
+        );
+        assert_eq!(
+            parse_command("/goal clear"),
+            CommandAction::GoalControl(GoalControl::Clear)
+        );
+        assert_eq!(
+            parse_command("/goal status"),
+            CommandAction::GoalControl(GoalControl::Status)
+        );
+        assert_eq!(
+            parse_command("/goal edit make it faster"),
+            CommandAction::GoalControl(GoalControl::Edit("make it faster".into()))
+        );
+        assert_eq!(
+            parse_command("/goal pause the nightly job"),
+            goal("pause the nightly job")
+        );
+        assert_eq!(
+            parse_command("/goal clear the cache"),
+            goal("clear the cache")
+        );
+        assert_eq!(parse_command("/goal edit"), goal("edit"));
+    }
+
+    #[test]
+    fn goal_contract_flag_is_taken_anywhere_but_not_from_inside_a_gate() {
+        let parsed = |input: &str| match parse_command(input) {
+            CommandAction::Goal {
+                objective,
+                gates,
+                contract,
+                ..
+            } => (objective, gates, contract),
+            other => panic!("not a goal: {other:?}"),
+        };
+        assert_eq!(
+            parsed("/goal --contract ship the parser"),
+            ("ship the parser".into(), Vec::new(), true)
+        );
+        assert_eq!(
+            parsed("/goal ship the parser --contract --max-minutes 5"),
+            ("ship the parser".into(), Vec::new(), true)
+        );
+        assert_eq!(
+            parsed("/goal ship the parser"),
+            ("ship the parser".into(), Vec::new(), false)
+        );
+        let (_, gates, contract) = parsed("/goal ship it --gate \"echo --contract\"");
+        assert!(!contract);
+        assert_eq!(gates, vec!["echo --contract".to_string()]);
+    }
+
+    #[test]
+    fn goal_budget_flag_is_validated_and_the_verb_needs_a_real_spec() {
+        let goal = |objective: &str, budget: &str| CommandAction::Goal {
+            objective: objective.into(),
+            gates: Vec::new(),
+            max_tokens: None,
+            max_minutes: None,
+            budget: Some(budget.into()),
+            contract: false,
+        };
+        assert_eq!(
+            parse_command("/goal harden the importer --budget claude:20%w"),
+            goal("harden the importer", "claude:20%w")
+        );
+        assert_eq!(
+            parse_command("/goal --budget $5 harden the importer"),
+            goal("harden the importer", "$5")
+        );
+        assert_eq!(
+            parse_command("/goal harden it --budget codex:15%w --max-minutes 30"),
+            CommandAction::Goal {
+                objective: "harden it".into(),
+                gates: Vec::new(),
+                max_tokens: None,
+                max_minutes: Some(30),
+                budget: Some("codex:15%w".into()),
+                contract: false,
+            }
+        );
+        assert_eq!(
+            parse_command("/goal fix the user's login bug --budget claude:20%w"),
+            goal("fix the user's login bug", "claude:20%w")
+        );
+        for bad in ["--budget", "--budget nonsense", "--budget claude:0%w"] {
+            let action = parse_command(&format!("/goal harden it {bad}"));
+            assert!(
+                matches!(&action, CommandAction::Unknown(msg) if msg.contains("nothing was started")),
+                "{bad}: {action:?}"
+            );
+        }
+        assert_eq!(
+            parse_command("/goal budget 30%w"),
+            CommandAction::GoalControl(GoalControl::Budget("30%w".into()))
+        );
+        assert_eq!(
+            parse_command("/goal budget $10"),
+            CommandAction::GoalControl(GoalControl::Budget("$10".into()))
+        );
+        assert_eq!(
+            parse_command("/goal budget the importer"),
+            CommandAction::Goal {
+                objective: "budget the importer".into(),
+                gates: Vec::new(),
+                max_tokens: None,
+                max_minutes: None,
+                budget: None,
+                contract: false,
+            }
+        );
+    }
+
+    #[test]
     fn parses_loop_and_goal_gate_and_budget_options() {
         // A single quoted gate, before the prompt.
         assert_eq!(
@@ -684,6 +966,8 @@ mod tests {
                 gates: vec!["npm run lint".into()],
                 max_tokens: None,
                 max_minutes: None,
+                budget: None,
+                contract: false,
             }
         );
         // Bare form (no options) must be untouched — exact prior behavior, whitespace and all.
@@ -976,6 +1260,10 @@ mod tests {
     fn parses_anywhere_management_command() {
         assert_eq!(parse_command("/anywhere"), CommandAction::Anywhere);
         assert_eq!(parse_command("/aw"), CommandAction::Anywhere);
+        assert_eq!(
+            parse_command("/host remove box"),
+            CommandAction::Host("remove box".into())
+        );
         assert_eq!(command_category("anywhere"), "Integrations");
     }
 
@@ -1074,6 +1362,13 @@ mod tests {
         assert_eq!(
             parse_command("/rename auth refactor"),
             CommandAction::Rename("auth refactor".into())
+        );
+        assert_eq!(parse_command("/star"), CommandAction::Star);
+        assert_eq!(parse_command("/delete"), CommandAction::Delete);
+        assert_eq!(parse_command("/done"), CommandAction::Done);
+        assert_eq!(
+            parse_command("/archived restore ab12"),
+            CommandAction::Archived("restore ab12".into())
         );
         for name in [
             "context",
@@ -1360,5 +1655,34 @@ mod tests {
         p.reset_to_base();
         assert_eq!(p.matches().len(), 0);
         assert_eq!(p.base_len(), 3);
+    }
+
+    #[test]
+    fn parses_fork_stash_skills_and_timeline() {
+        assert_eq!(parse_command("/fork"), CommandAction::Fork(None));
+        assert_eq!(
+            parse_command("/fork try the other approach"),
+            CommandAction::Fork(Some("try the other approach".into()))
+        );
+        assert_eq!(parse_command("/stash"), CommandAction::Stash(StashOp::Pop));
+        assert_eq!(
+            parse_command("/stash list"),
+            CommandAction::Stash(StashOp::List)
+        );
+        assert_eq!(parse_command("/skills"), CommandAction::Skills);
+        assert_eq!(parse_command("/timeline"), CommandAction::Undo);
+        assert_eq!(parse_command("/q"), CommandAction::Quit);
+    }
+
+    #[test]
+    fn at_picker_ranks_edited_files_first_among_equal_matches() {
+        let mut picker = AtPathPicker::default();
+        picker.open_with(
+            "lib",
+            vec!["a/lib.rs".into(), "b/lib.rs".into(), "c/lib.rs".into()],
+        );
+        picker.set_modified(["c/lib.rs".to_string()]);
+        let paths = picker.matches();
+        assert_eq!(paths[0], "c/lib.rs");
     }
 }

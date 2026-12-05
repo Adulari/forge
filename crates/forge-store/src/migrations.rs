@@ -3,6 +3,7 @@
 use super::*;
 
 mod apply;
+mod m0032_m0033_session_columns;
 mod m0034_routing_index;
 mod m0035_dispatch;
 mod m0037_fk_indexes;
@@ -15,9 +16,22 @@ mod m0043_bench_solve;
 mod m0044_session_host_state;
 mod m0045_queued_prompts;
 mod m0046_usage_api_calls;
+mod m0047_session_lifecycle;
+mod m0048_schedule_runs;
+mod m0049_account_sync_item;
+mod m0050_project_notes;
+mod m0051_message_activity_index;
+mod m0052_permission_decision;
+mod m0053_goal_state;
+mod m0054_provider_verdict;
+mod m0055_report_indexes;
+mod m0056_turn;
+mod m0057_recall_index;
+mod m0058_relay;
 pub(super) use apply::run_migrations;
 #[cfg(test)]
 pub(super) use apply::{ANYWHERE_PRERELEASE_MAX_VERSION, ANYWHERE_PRERELEASE_MIN_VERSION};
+use m0032_m0033_session_columns::{migration_0032, migration_0033};
 use m0034_routing_index::migration_0034;
 use m0035_dispatch::migration_0035;
 use m0037_fk_indexes::migration_0037;
@@ -30,50 +44,21 @@ use m0043_bench_solve::migration_0043;
 use m0044_session_host_state::migration_0044;
 use m0045_queued_prompts::migration_0045;
 use m0046_usage_api_calls::migration_0046;
+use m0047_session_lifecycle::migration_0047;
+use m0048_schedule_runs::migration_0048;
+use m0049_account_sync_item::migration_0049;
+use m0050_project_notes::migration_0050;
+use m0051_message_activity_index::migration_0051;
+use m0052_permission_decision::migration_0052;
+use m0053_goal_state::migration_0053;
+use m0054_provider_verdict::migration_0054;
+use m0055_report_indexes::migration_0055;
+use m0056_turn::migration_0056;
+use m0057_recall_index::migration_0057;
+use m0058_relay::migration_0058;
 mod usage;
+pub(super) use usage::migrate_subscription_usage;
 use usage::migration_0030;
-
-/// Migrate `subscription_usage` from its old single-column PK to the composite
-/// `(provider, window_kind)` PK. Safe to call on any DB version: a no-op when the table
-/// doesn't exist yet (schema will create it correctly) or already has the composite key.
-pub(super) fn migrate_subscription_usage(conn: &Connection) -> rusqlite::Result<()> {
-    let exists: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='subscription_usage'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap_or(0);
-    if exists == 0 {
-        return Ok(()); // table not yet created; schema will handle it
-    }
-    let pk_cols: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('subscription_usage') WHERE pk > 0",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap_or(0);
-    if pk_cols >= 2 {
-        return Ok(()); // already on composite PK
-    }
-    // Old single-column PK — recreate with composite key.
-    // subscription_usage is a transient cache; data loss on migration is acceptable.
-    conn.execute_batch(
-        "DROP TABLE IF EXISTS subscription_usage_new;
-         CREATE TABLE subscription_usage_new (
-             provider    TEXT NOT NULL,
-             window_kind TEXT NOT NULL,
-             status      TEXT NOT NULL,
-             resets_at   INTEGER,
-             fraction    REAL,
-             updated_at  INTEGER NOT NULL DEFAULT (strftime('%s','now')),
-             PRIMARY KEY (provider, window_kind)
-         );
-         DROP TABLE subscription_usage;
-         ALTER TABLE subscription_usage_new RENAME TO subscription_usage;",
-    )
-}
 
 /// Run `ALTER TABLE ADD COLUMN`, treating an "already present" error as success but surfacing any
 /// OTHER failure. Replaces the old `let _ = conn.execute(...)` that swallowed every error, so a
@@ -724,37 +709,19 @@ pub(super) const MIGRATIONS: &[fn(&Connection) -> rusqlite::Result<()>] = &[
     migration_0044,
     migration_0045,
     migration_0046,
+    migration_0047,
+    migration_0048,
+    migration_0049,
+    migration_0050,
+    migration_0051,
+    migration_0052,
+    migration_0053,
+    migration_0054,
+    migration_0055,
+    migration_0056,
+    migration_0057,
+    migration_0058,
 ];
-
-/// Migration #33: whether a session has released its subagents from the active model pin.
-///
-/// `mesh.subagents.inherit_pin` is a config-file default, so the only way to let one pinned
-/// session fan out onto other models was to edit the config and restart. `/subagents free` sets
-/// this per session instead; like the model and effort pins it lived nowhere durable, so a daemon
-/// restart or a resume would silently drag the children back onto the parent's pin. NULL = follow
-/// the config default.
-fn migration_0033(conn: &Connection) -> rusqlite::Result<()> {
-    add_column_if_missing(
-        conn,
-        "ALTER TABLE session ADD COLUMN subagent_pin_free INTEGER",
-    )
-}
-
-/// Migration #32: the loopback control endpoint a terminal-local session publishes for the daemon.
-///
-/// Terminal sessions have been visible in the fleet since [`migration_0026`], but only as
-/// read-only rows: there was no way for the phone or desktop app to answer a permission prompt
-/// raised on the laptop. A terminal chat now opens a token-gated control channel on loopback and
-/// records its URL here; `forge serve` proxies an app's WebSocket to whatever this column holds.
-///
-/// Cleared on clean exit, and — like the rest of the presence row — only trusted while
-/// `local_last_seen` is fresh, so a killed terminal's dead port is never handed to a client.
-fn migration_0032(conn: &Connection) -> rusqlite::Result<()> {
-    add_column_if_missing(
-        conn,
-        "ALTER TABLE session ADD COLUMN local_control_url TEXT",
-    )
-}
 
 /// Migration #31: give existing stores the `model_pricing.cache_read_per_1k` column.
 ///

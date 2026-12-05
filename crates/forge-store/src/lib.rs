@@ -4,37 +4,55 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, TimeZone};
 use forge_types::{Role, TaskTier, ToolCall, Usage, Visibility};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
 
+mod account_sync_store;
 mod assay_store;
 mod automation_store;
 mod bench_solve_store;
+mod brief_store;
 mod busy;
 mod checkpoint_store;
+mod child_view_store;
 mod codemode_store;
+pub mod db_safety;
 mod detached_child_store;
 mod dispatch_store;
 mod duel_store;
 mod ephemeral_session_store;
 mod fleet_message_store;
 mod fork_store;
+mod goal_state_store;
 mod handoff;
 mod handoff_types;
 mod harness_store;
 mod heartbeat_store;
+mod history_stats;
 mod host_state_store;
+mod interrupted_turn_store;
 mod lattice_store;
 mod live_session_store;
 mod maintenance;
 mod memory;
 mod migrations;
 mod model_health_store;
+mod model_report_store;
 mod notification_store;
+mod path_evidence_store;
+mod permission_decision_store;
+mod project_notes_store;
 mod provider_items_store;
+mod provider_verdict_store;
 mod queued_prompt_store;
+mod recall_store;
+mod relay_store;
+mod turn_store;
+pub use provider_verdict_store::{ProviderVerdict, VerdictChange};
+pub use queued_prompt_store::QueuedPrompt;
+pub use turn_store::{TurnRow, TurnShape};
+mod schedule_run_store;
 use migrations::{
     add_column_if_missing, migrate_subscription_usage, run_migrations, seed_singleton_rows,
 };
@@ -49,22 +67,33 @@ mod provenance_store;
 mod quota_store;
 mod schema;
 mod session_catalog_store;
+mod session_delete_store;
+pub use session_delete_store::{DeleteTarget, SessionDeletePreview, SessionDeleteReport};
 mod session_import_store;
+mod session_lifecycle_store;
 mod session_route_store;
 mod session_usage_store;
 mod spending_store;
+mod sync_account_pass;
 mod sync_files_store;
 mod sync_history_store;
 mod sync_journal;
+mod sync_outbox;
+pub use sync_account_pass::AccountPass;
+pub use sync_outbox::{RejournalOutcome, SyncOutboxBacklog};
 mod sync_store;
 mod task_store;
 mod transcript_read_store;
+mod usage_activity_store;
 mod usage_attribution;
 mod usage_prefix_store;
 mod usage_store;
 
+pub use account_sync_store::AccountSyncItem;
 pub use bench_solve_store::{BenchSolveRun, BenchSolveTotals};
+pub use brief_store::BriefSessionRow;
 pub use cc_link_store::{CcLink, CcLinkUpdate, ExportRow, SessionMeta};
+pub use child_view_store::{ChildIndexRow, ChildSessionInfo};
 pub use codemode_store::{CodemodeStats, ToolCallRow};
 pub use compaction_source_store::CompactionSource;
 pub use detached_child_store::{DetachedChild, DetachedChildStatus};
@@ -77,16 +106,28 @@ pub use handoff_types::{
     HandoffSessionImport, ImportedSessionMetadata,
 };
 pub use harness_store::{AppliedHarnessEdit, HarnessEdit, HarnessEntry, HarnessRefinement};
+pub use history_stats::RowStats;
+pub use interrupted_turn_store::{
+    classify_tail, InterruptedTail, TailRow, TailState, JOB_WAKE_NOTE, OUTAGE_BACK_MARK,
+    OUTAGE_ENTER_MARK, QUEUED_FOR_RESTART_NOTE, RESTART_INTERRUPT_NOTE, STEER_NOTE,
+    USER_INTERRUPT_NOTE,
+};
 pub use maintenance::MaintenanceReport;
 pub use memory::{Memory, MemoryAdded};
+pub use model_report_store::ModelReportRow;
+pub use project_notes_store::{project_key, ProjectNotes, ProjectTodo, ScratchpadSave};
+pub use recall_store::{FoldPreviewRow, FoldedHit, FoldedRead, FoldedRow};
+pub use relay_store::RelayLink;
 pub use session_import_store::{ImportSink, ImportedRow, ImportedSessionMeta};
+pub use transcript_read_store::HistoryFilter;
+pub use usage_activity_store::{streaks, ActivityStreaks, DayUsage};
 pub use usage_prefix_store::{CacheModelStats, UsagePrefix};
 pub use usage_store::ModelUsageRow;
 
 /// Current schema version this build understands. Bumped whenever a new entry is added to
 /// [`migrations::MIGRATIONS`]; persisted in the DB via `PRAGMA user_version`. A DB whose `user_version`
 /// exceeds this (written by a NEWER Forge) is refused, rather than silently misread.
-const SCHEMA_VERSION: i64 = 46;
+const SCHEMA_VERSION: i64 = 58;
 
 /// Max attempts a critical write makes when SQLite reports the database is busy/locked. The single
 /// WAL writer lock can be briefly held by another connection (TUI vs mcp-serve, or the indexer);
@@ -237,63 +278,48 @@ fn escape_like_pattern(s: &str) -> String {
 /// a provider adding support is picked up the next day (was 7 days — too sticky).
 const CAPABILITY_EXCLUSION_SECS: i64 = 24 * 60 * 60;
 
+/// Epoch second of local midnight on `date`, or `now` when the zone has no such instant.
+fn local_midnight_secs(date: jiff::civil::Date, now: &jiff::Zoned) -> i64 {
+    date.to_zoned(now.time_zone().clone()).map_or_else(
+        |_| now.timestamp().as_second(),
+        |z| z.timestamp().as_second(),
+    )
+}
+
 /// Half-open `[start, end)` epoch-second bounds of `now`'s **local** calendar day. Computed
 /// in Rust (not SQLite `strftime`) so the day rolls at the user's midnight and survives DST.
-pub fn day_bounds_local(now: DateTime<Local>) -> (i64, i64) {
-    let midnight = now
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .expect("valid midnight");
-    let start = Local
-        .from_local_datetime(&midnight)
-        .earliest()
-        .unwrap_or(now);
-    let end = start + ChronoDuration::days(1);
-    (start.timestamp(), end.timestamp())
+pub fn day_bounds_local(now: &jiff::Zoned) -> (i64, i64) {
+    let start = local_midnight_secs(now.date(), now);
+    // Fixed 24 hours of elapsed time, not a calendar day: the bounds have always been this wide.
+    (start, start + 86_400)
 }
 
 /// Half-open `[start, end)` covering the last `hours` hours ending at `now`.
-pub fn rolling_hours_bounds(now: DateTime<Local>, hours: i64) -> (i64, i64) {
-    let end = now.timestamp() + 1;
+pub fn rolling_hours_bounds(now: &jiff::Zoned, hours: i64) -> (i64, i64) {
+    let end = now.timestamp().as_second() + 1;
     let start = end - hours * 3600;
     (start, end)
 }
 
 /// Half-open `[start, end)` epoch-second bounds of `now`'s **local** ISO calendar week
 /// (Monday 00:00 local → 7 days later).
-pub fn week_bounds_local(now: DateTime<Local>) -> (i64, i64) {
-    use chrono::Datelike;
-    let days_since_monday = now.weekday().num_days_from_monday() as i64;
-    let monday = now.date_naive() - ChronoDuration::days(days_since_monday);
-    let start = Local
-        .from_local_datetime(&monday.and_hms_opt(0, 0, 0).expect("valid midnight"))
-        .earliest()
-        .unwrap_or(now);
-    let end = start + ChronoDuration::weeks(1);
-    (start.timestamp(), end.timestamp())
+pub fn week_bounds_local(now: &jiff::Zoned) -> (i64, i64) {
+    let days_since_monday = i64::from(now.weekday().to_monday_zero_offset());
+    let monday = now
+        .date()
+        .saturating_sub(jiff::Span::new().days(days_since_monday));
+    let start = local_midnight_secs(monday, now);
+    (start, start + 7 * 86_400)
 }
 
 /// Half-open `[start, end)` epoch-second bounds of `now`'s **local** calendar month.
-pub fn month_bounds_local(now: DateTime<Local>) -> (i64, i64) {
-    let first = now
-        .date_naive()
-        .with_day(1)
-        .and_then(|d| d.and_hms_opt(0, 0, 0))
-        .expect("valid first-of-month");
-    let start = Local.from_local_datetime(&first).earliest().unwrap_or(now);
-    let next_first = if first.month() == 12 {
-        first
-            .with_year(first.year() + 1)
-            .and_then(|d| d.with_month(1))
-    } else {
-        first.with_month(first.month() + 1)
-    }
-    .expect("valid next month");
-    let end = Local
-        .from_local_datetime(&next_first)
-        .earliest()
-        .unwrap_or(now);
-    (start.timestamp(), end.timestamp())
+pub fn month_bounds_local(now: &jiff::Zoned) -> (i64, i64) {
+    let first = now.date().first_of_month();
+    let next_first = first.saturating_add(jiff::Span::new().months(1));
+    (
+        local_midnight_secs(first, now),
+        local_midnight_secs(next_first, now),
+    )
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -498,12 +524,12 @@ struct SqliteManager {
 /// pooled connection. A startup that touches tens of megabytes of a multi-gigabyte store has no
 /// other way to name the statement responsible — `strace` is not on most machines and SQLite's
 /// own page reads carry no query identity. Off (no callback installed) unless the variable is set.
-fn install_sql_profiler(conn: &Connection) {
+fn install_sql_profiler(conn: &mut Connection) {
     if sql_profile_path().is_none() {
         return;
     }
     use rusqlite::trace::{TraceEvent, TraceEventCodes};
-    conn.trace_v2(
+    let _ = conn.trace_v2(
         TraceEventCodes::SQLITE_TRACE_PROFILE,
         Some(|event: TraceEvent<'_>| {
             use std::io::Write;
@@ -547,7 +573,7 @@ impl r2d2::ManageConnection for SqliteManager {
     type Error = rusqlite::Error;
 
     fn connect(&self) -> std::result::Result<Connection, rusqlite::Error> {
-        let conn = match &self.source {
+        let mut conn = match &self.source {
             ConnSource::File(p) => Connection::open(p)?,
             ConnSource::Memory => Connection::open_in_memory()?,
         };
@@ -570,7 +596,7 @@ impl r2d2::ManageConnection for SqliteManager {
         // and it never shrinks again; see [`WAL_SIZE_LIMIT_BYTES`]. Per-connection and not
         // persisted, hence set here rather than once during migration.
         conn.pragma_update(None, "journal_size_limit", WAL_SIZE_LIMIT_BYTES)?;
-        install_sql_profiler(&conn);
+        install_sql_profiler(&mut conn);
         Ok(conn)
     }
 
@@ -646,11 +672,7 @@ fn quota_alias_members(provider: &str) -> Vec<&str> {
 /// A quota observation is useful only while the window it describes can still be active. Unknown
 /// window names are retained briefly for forward compatibility, then discarded as dead kinds.
 fn quota_observation_is_current(provider: &str, window: &str, updated_at: i64, now: i64) -> bool {
-    let window_age = match window {
-        "five_hour" => 5 * 60 * 60,
-        "weekly" => 7 * 24 * 60 * 60,
-        _ => 30 * 24 * 60 * 60,
-    };
+    let window_age = forge_types::nominal_window_secs(window).unwrap_or(30 * 24 * 60 * 60);
     let freshness = if matches!(
         provider,
         "codex-oauth" | "codex-cli" | "opencode_go" | "kimi"
@@ -1250,12 +1272,6 @@ pub(crate) fn insert_sync_journal_row_with_base(
             | "agent"
             | "workflow"
             | "file"
-            // harness_store.rs journals under this kind for every /refine edit and rollback. It
-            // was missing here, so with Anywhere sync ENABLED the whitelist rejected the row, the
-            // `?` propagated, and the whole IMMEDIATE transaction rolled back — the Continual
-            // Harness was inoperable. Tests did not catch it because the sync-enabled gate returns
-            // early when sync is off, which is the default in tests.
-            | "harness_entry"
     ) {
         return Err(StoreError::InvalidValue(
             "record kind is not eligible for Anywhere sync".into(),
@@ -1320,6 +1336,8 @@ pub(crate) fn insert_sync_journal_row_with_base(
     }
 }
 
+const LOCAL_ONLY_SYNC_KINDS: [&str; 2] = ["harness_entry", "harness_refinement"];
+
 /// Append the next immutable snapshot for a local record inside the caller's transaction.
 pub(crate) fn append_sync_revision(
     conn: &Connection,
@@ -1328,6 +1346,12 @@ pub(crate) fn append_sync_revision(
     operation: SyncJournalOperation,
     payload: &[u8],
 ) -> Result<()> {
+    // Continual-harness rows are local learnings and the service accepts neither kind. Journaling
+    // them used to jam the strictly ordered outbox (`harness_entry`) or roll the whole write back
+    // (`harness_refinement`) whenever sync was on, so they are not journaled at all.
+    if LOCAL_ONLY_SYNC_KINDS.contains(&record_kind) {
+        return Ok(());
+    }
     let enabled = conn
         .query_row(
             "SELECT enabled FROM anywhere_sync_state WHERE singleton = 1",
@@ -1427,9 +1451,20 @@ fn restrict_db_permissions(path: &Path) {
 #[cfg(not(unix))]
 fn restrict_db_permissions(_path: &Path) {}
 
+/// A copy to roll back to if the migration this open is about to run goes wrong. Failing to take
+/// it (a full disk, a read-only directory) must not stop the store opening, so it only warns.
+fn keep_pre_migration_copy(path: &Path) {
+    match db_safety::backup_before_migration(path) {
+        Ok(Some(copy)) => tracing::info!("kept a pre-migration copy at {}", copy.display()),
+        Ok(None) => {}
+        Err(error) => tracing::warn!("could not keep a pre-migration copy of the store: {error}"),
+    }
+}
+
 impl Store {
     /// Open (creating if needed) a database file and run migrations.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        keep_pre_migration_copy(path.as_ref());
         restrict_db_permissions(path.as_ref());
         Self::build(ConnSource::File(path.as_ref().to_path_buf()), FILE_POOL_MAX)
     }
@@ -1456,6 +1491,7 @@ impl Store {
                 }
             }
         }
+        keep_pre_migration_copy(path);
         restrict_db_permissions(path);
         let store = Self::build(ConnSource::File(path.to_path_buf()), SHARED_POOL_MAX)?;
         let key = std::fs::canonicalize(path).unwrap_or(key);
@@ -1653,6 +1689,8 @@ pub struct HistoryRow {
     /// something the person typed — stored `role=user` either way (see `migration_0036` and
     /// [`Store::add_nudge_message`]). Always `false` on a synthesized `Role::Tool` call/result row.
     pub nudge: bool,
+    /// What an edit call changed and what a model reply cost (see [`RowStats`]).
+    pub stats: RowStats,
 }
 
 /// Which half of a tool interaction a `Role::Tool` [`HistoryRow`] is: the CALL the model made
@@ -1703,7 +1741,7 @@ fn parse_tool_calls(carrier_json: &str) -> Vec<ToolCall> {
 /// short one; nothing is summarized or reworded.
 fn tool_call_args_summary(args: &serde_json::Value) -> String {
     let capped = cap_json_strings(args);
-    let line = serde_json::to_string(&capped).unwrap_or_else(|_| "{}".to_string());
+    let line = identifying_keys_first(&capped);
     let mut chars = line.chars();
     let head: String = chars.by_ref().take(MAX_CALL_ARGS_CHARS).collect();
     if chars.next().is_some() {
@@ -1711,6 +1749,40 @@ fn tool_call_args_summary(args: &serde_json::Value) -> String {
     } else {
         head
     }
+}
+
+/// Keys that say what a call acts on. Objects serialize alphabetically, so a long `new`/`old`
+/// pair would otherwise push `path` past the whole-line cap and leave the row unable to say which
+/// file it edited.
+const IDENTIFYING_KEYS: [&str; 8] = [
+    "path",
+    "file_path",
+    "notebook_path",
+    "command",
+    "pattern",
+    "query",
+    "url",
+    "cwd",
+];
+
+fn identifying_keys_first(value: &serde_json::Value) -> String {
+    let Some(fields) = value.as_object() else {
+        return serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
+    };
+    let lead = IDENTIFYING_KEYS.iter().filter(|k| fields.contains_key(**k));
+    let rest = fields
+        .keys()
+        .filter(|k| !IDENTIFYING_KEYS.contains(&k.as_str()));
+    let entries: Vec<String> = lead
+        .map(|k| k.to_string())
+        .chain(rest.cloned())
+        .map(|k| {
+            let key = serde_json::to_string(&k).unwrap_or_default();
+            let val = serde_json::to_string(&fields[&k]).unwrap_or_default();
+            format!("{key}:{val}")
+        })
+        .collect();
+    format!("{{{}}}", entries.join(","))
 }
 
 /// Recursively cap every string in a JSON value to [`MAX_CALL_ARG_VALUE_CHARS`] characters,
@@ -1770,6 +1842,8 @@ pub struct ReplayEntry {
 /// possibly relative to `session_cwd`, which the caller resolves the same way the tool did.
 #[derive(Debug, Clone)]
 pub struct FileEditRow {
+    /// The `tool_call` row's id, so a client can point at the exact call that wrote a line.
+    pub tool_call_id: String,
     pub tool_name: String,
     pub args_json: String,
     pub path: String,
@@ -1777,6 +1851,18 @@ pub struct FileEditRow {
     pub session_cwd: String,
     pub model: Option<String>,
     pub seq: i64,
+    pub created_at: i64,
+}
+
+/// One successful `write_file`/`edit_file` call, without its (large) arguments: which session
+/// touched which path, and when. What the project change list attributes dirty files with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditEvent {
+    pub session_id: String,
+    /// Exactly what the model passed; resolve against `base_dir`.
+    pub path: String,
+    /// The session's working directory (its worktree when it has one) at call time.
+    pub base_dir: String,
     pub created_at: i64,
 }
 
@@ -1963,6 +2049,54 @@ pub struct Schedule {
     pub enabled: bool,
     pub created_at: i64,
     pub last_run: Option<i64>,
+    pub policy: SchedulePolicy,
+}
+
+/// How a schedule's ticks behave: the zone its calendar is read in and the limits one tick runs
+/// under. `misfire` is `"run"` (fire a tick missed while the machine was off, once) or `"skip"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchedulePolicy {
+    pub tz: Option<String>,
+    pub max_runtime_secs: Option<i64>,
+    pub max_iterations: Option<i64>,
+    pub retries: i64,
+    pub backoff_secs: i64,
+    pub misfire: String,
+    pub stop_on_error: bool,
+    pub stop_when: Option<String>,
+}
+
+impl Default for SchedulePolicy {
+    fn default() -> Self {
+        Self {
+            tz: None,
+            max_runtime_secs: None,
+            max_iterations: None,
+            retries: 0,
+            backoff_secs: 60,
+            misfire: "run".to_string(),
+            stop_on_error: false,
+            stop_when: None,
+        }
+    }
+}
+
+/// One tick of a schedule. `status`: `running` -> `ok` / `failed` / `interrupted` (the process
+/// died mid-run) / `skipped` (the previous tick was still running).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScheduleRun {
+    pub id: String,
+    pub schedule_id: String,
+    pub started_at: i64,
+    pub finished_at: Option<i64>,
+    pub status: String,
+    pub trigger: String,
+    pub attempt: i64,
+    pub session_id: Option<String>,
+    pub pid: Option<i64>,
+    pub summary: Option<String>,
+    pub error: Option<String>,
+    pub read: bool,
 }
 
 /// One `forge queue` row: a queued headless task plus, once drained, its recorded outcome.
@@ -2556,7 +2690,7 @@ mod tests {
             0.0,
             "a 1970 window excludes today's row"
         );
-        let (s, e) = day_bounds_local(Local::now());
+        let (s, e) = day_bounds_local(&jiff::Zoned::now());
         assert!(
             store.spend_between(s, e).unwrap() > 0.0,
             "today's window includes it"
@@ -2565,27 +2699,33 @@ mod tests {
 
     #[test]
     fn day_bounds_are_24h_and_exclude_prior_day() {
-        let now = Local.with_ymd_and_hms(2026, 6, 15, 13, 30, 0).unwrap();
-        let (s, e) = day_bounds_local(now);
+        let now = zoned(2026, 6, 15, 13, 30, 0);
+        let (s, e) = day_bounds_local(&now);
         assert_eq!(e - s, 86_400, "a day is 24h (no DST on this date)");
-        assert!(now.timestamp() >= s && now.timestamp() < e);
-        let prev = Local.with_ymd_and_hms(2026, 6, 14, 23, 0, 0).unwrap();
-        assert!(prev.timestamp() < s, "yesterday is excluded (AC-4)");
+        assert!(now.timestamp().as_second() >= s && now.timestamp().as_second() < e);
+        let prev = zoned(2026, 6, 14, 23, 0, 0);
+        assert!(
+            prev.timestamp().as_second() < s,
+            "yesterday is excluded (AC-4)"
+        );
     }
 
     #[test]
     fn month_bounds_exclude_prior_month() {
-        let now = Local.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap();
-        let (s, e) = month_bounds_local(now);
-        assert!(now.timestamp() >= s && now.timestamp() < e);
-        let jun1 = Local.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
+        let now = zoned(2026, 6, 15, 12, 0, 0);
+        let (s, e) = month_bounds_local(&now);
+        assert!(now.timestamp().as_second() >= s && now.timestamp().as_second() < e);
+        let jun1 = zoned(2026, 6, 1, 0, 0, 0);
         assert_eq!(
             s,
-            jun1.timestamp(),
+            jun1.timestamp().as_second(),
             "window starts at the first of the month"
         );
-        let may = Local.with_ymd_and_hms(2026, 5, 31, 23, 0, 0).unwrap();
-        assert!(may.timestamp() < s, "May is excluded from June (AC-3)");
+        let may = zoned(2026, 5, 31, 23, 0, 0);
+        assert!(
+            may.timestamp().as_second() < s,
+            "May is excluded from June (AC-3)"
+        );
     }
 
     #[test]
@@ -2952,6 +3092,81 @@ mod tests {
             .find(|row| row.tool_phase == Some(ToolPhase::Result))
             .unwrap();
         assert_eq!(result.tool_name.as_deref(), Some("read_file"));
+    }
+
+    #[test]
+    fn a_long_edit_call_row_still_names_its_file() {
+        let args = serde_json::json!({
+            "new": "n".repeat(300), "old": "o".repeat(300), "path": "src/deep/file.rs", "replace_all": false
+        });
+        let summary = tool_call_args_summary(&args);
+        assert!(
+            summary.starts_with(r#"{"path":"src/deep/file.rs""#),
+            "{summary}"
+        );
+        let plain = tool_call_args_summary(&serde_json::json!({"b": 1, "a": 2}));
+        assert_eq!(plain, r#"{"a":2,"b":1}"#, "other keys keep their order");
+    }
+
+    #[test]
+    fn history_rows_state_what_an_edit_changed_and_what_a_reply_cost() {
+        let store = Store::open_in_memory().unwrap();
+        let sid = store.create_session("/x", "default").unwrap();
+        store.add_message(&sid, 0, Role::User, "q", None).unwrap();
+        let edit = ToolCall {
+            id: "call-a".into(),
+            name: "edit_file".into(),
+            args: serde_json::json!({"path": "a.rs", "old": "one\ntwo\n", "new": "one\n2\n3\n"}),
+        };
+        let carrier = store
+            .add_message_full(&sid, 1, Role::Assistant, "", None, &[edit], None)
+            .unwrap();
+        store
+            .record_usage(
+                &sid,
+                &carrier,
+                &Usage {
+                    input_tokens: 120,
+                    output_tokens: 30,
+                    cost_usd: 0.02,
+                    ..Usage::default()
+                },
+                None,
+            )
+            .unwrap();
+        let prose = store
+            .add_message(&sid, 2, Role::Assistant, "done", None)
+            .unwrap();
+        store
+            .record_usage(
+                &sid,
+                &prose,
+                &Usage {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    cost_usd: 0.01,
+                    ..Usage::default()
+                },
+                None,
+            )
+            .unwrap();
+
+        let rows = store.load_history_page_with(&sid, None, 20, true).unwrap();
+        let call = rows
+            .iter()
+            .find(|r| r.tool_phase == Some(ToolPhase::Call))
+            .unwrap();
+        assert_eq!((call.stats.adds, call.stats.dels), (Some(2), Some(1)));
+        assert_eq!(
+            (call.stats.input_tokens, call.stats.output_tokens),
+            (Some(120), Some(30)),
+            "a carrier with no prose hands its cost to its first call row"
+        );
+        let reply = rows.iter().find(|r| r.seq == 2).unwrap();
+        assert_eq!(reply.stats.input_tokens, Some(10));
+        assert!((reply.stats.cost_usd.unwrap() - 0.01).abs() < 1e-9);
+        let user = rows.iter().find(|r| r.seq == 0).unwrap();
+        assert_eq!(user.stats, RowStats::default());
     }
 
     #[test]
@@ -3473,7 +3688,7 @@ mod tests {
             .unwrap()
             .execute(
                 "UPDATE workflow_run SET started_at = ?1 WHERE id = 'run-crash'",
-                [chrono::Utc::now().timestamp() - WORKFLOW_RUN_STALE_SECS - 1],
+                [jiff::Timestamp::now().as_second() - WORKFLOW_RUN_STALE_SECS - 1],
             )
             .unwrap();
         let crashed = store.list_workflow_runs("build", "/repo", 10).unwrap();
@@ -4325,7 +4540,7 @@ mod tests {
         // `record_quota_history_at`, which would need a fully synthetic `now` that the real
         // wall-clock row would then fall outside of.
         let store = Store::open_in_memory().unwrap();
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let resets_at = now + 3600; // 1 hour left in the window
         store
             .record_quota_history_at("claude-cli", "five_hour", 0.10, Some(resets_at), now - 1200)
@@ -4406,7 +4621,7 @@ mod tests {
     #[test]
     fn bridge_fractions_share_the_latest_codex_window_with_both_surfaces() {
         let store = Store::open_in_memory().unwrap();
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         store
             .record_quota_at(
                 &forge_types::QuotaHint {
@@ -4765,7 +4980,7 @@ mod tests {
         // Wall clock, because `subscription_age_secs`/`bridge_fractions` are `now()`-based while
         // `quota_at` takes an explicit clock; a synthetic epoch would compare the two against
         // different clocks.
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let hint = |fraction| forge_types::QuotaHint {
             provider: "opencode_go".into(),
             window: "five_hour".into(),
@@ -4864,7 +5079,7 @@ mod tests {
     #[test]
     fn subscription_pacing_covers_every_window_kind_including_monthly() {
         let store = Store::open_in_memory().unwrap();
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let month = forge_types::nominal_window_secs("monthly").unwrap();
         let five = forge_types::nominal_window_secs("five_hour").unwrap();
         // An OpenCode Go reading: the 5-hour window is fresh, the monthly one is well ahead of
@@ -4900,7 +5115,7 @@ mod tests {
     #[test]
     fn subscription_windows_keep_open_weekly_observations_with_their_age() {
         let store = Store::open_in_memory().unwrap();
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let hint = |provider: &str, window: &str, fraction| forge_types::QuotaHint {
             provider: provider.into(),
             window: window.into(),
@@ -4937,9 +5152,79 @@ mod tests {
     }
 
     #[test]
+    fn display_windows_keep_a_stale_codex_reading_but_drop_a_passed_reset() {
+        let store = Store::open_in_memory().unwrap();
+        let now = jiff::Timestamp::now().as_second();
+        let hint = |provider: &str, window: &str, resets_at, fraction| forge_types::QuotaHint {
+            provider: provider.into(),
+            window: window.into(),
+            status: forge_types::QuotaStatus::Ok,
+            resets_at,
+            fraction_used: Some(fraction),
+        };
+        // An hour old: past Codex's five-minute routing gate, still inside its week.
+        store
+            .record_quota_at(
+                &hint("codex-oauth", "weekly", Some(now + 86_400), 0.1),
+                now - 3_600,
+            )
+            .unwrap();
+        store
+            .record_quota_at(
+                &hint("codex-oauth", "five_hour", Some(now - 60), 0.5),
+                now - 3_600,
+            )
+            .unwrap();
+        assert!(store.subscription_windows().unwrap().is_empty());
+        let shown = store.subscription_windows_for_display(now).unwrap();
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert_eq!(shown[0].window_kind, "weekly");
+        assert_eq!(shown[0].updated_at, now - 3_600);
+    }
+
+    #[test]
+    fn a_full_fable_meter_is_shown_but_never_gates_the_provider() {
+        let store = Store::open_in_memory().unwrap();
+        let now = jiff::Timestamp::now().as_second();
+        let hint = |window: &str, status, fraction| forge_types::QuotaHint {
+            provider: "claude-cli".into(),
+            window: window.into(),
+            status,
+            resets_at: Some(now + 86_400),
+            fraction_used: Some(fraction),
+        };
+        store
+            .record_quota_at(&hint("weekly", forge_types::QuotaStatus::Ok, 0.2), now)
+            .unwrap();
+        store
+            .record_quota_at(
+                &hint(
+                    forge_types::subscription_pacing::FABLE_WEEKLY_WINDOW,
+                    forge_types::QuotaStatus::Exhausted,
+                    1.0,
+                ),
+                now,
+            )
+            .unwrap();
+        let quota = store.quota_at(now).unwrap();
+        assert_eq!(quota.status_for("claude-cli"), forge_types::QuotaStatus::Ok);
+        assert_eq!(quota.fraction_for("claude-cli"), 0.2);
+        assert!(!store.bridge_fractions().unwrap()["claude-cli"]
+            .contains_key(forge_types::subscription_pacing::FABLE_WEEKLY_WINDOW));
+        let pacing = store.subscription_pacing_at(now).unwrap();
+        assert_eq!(pacing["claude-cli"].window, "weekly");
+        assert!(store
+            .subscription_windows_for_display(now)
+            .unwrap()
+            .iter()
+            .any(|window| window.window_kind
+                == forge_types::subscription_pacing::FABLE_WEEKLY_WINDOW));
+    }
+
+    #[test]
     fn quota_reset_survives_fraction_only_refresh() {
         let store = Store::open_in_memory().unwrap();
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let reset = now + 5 * 60 * 60;
         let hint = |resets_at, fraction| forge_types::QuotaHint {
             provider: "claude-cli".into(),
@@ -5074,7 +5359,7 @@ mod tests {
     #[test]
     fn exclude_model_benches_long_and_soonest_skips_exclusions() {
         let store = Store::open_in_memory().unwrap();
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
 
         // A permanent exclusion: benched far into the future, reason prefixed "excluded:".
         store
@@ -5268,7 +5553,7 @@ mod tests {
 
         // Backdate `old_empty` and `old_used` past the horizon; `recent_empty` stays fresh (as if
         // just created this instant) so it must survive the sweep.
-        let past = chrono::Utc::now().timestamp() - 3600;
+        let past = jiff::Timestamp::now().as_second() - 3600;
         store
             .lock()
             .unwrap()
@@ -5316,7 +5601,7 @@ mod tests {
                 .unwrap()
                 .execute(
                     "UPDATE session SET created_at = ?1 WHERE id = ?2",
-                    rusqlite::params![chrono::Utc::now().timestamp() - 3600, id],
+                    rusqlite::params![jiff::Timestamp::now().as_second() - 3600, id],
                 )
                 .unwrap();
         };
@@ -5334,7 +5619,10 @@ mod tests {
             .unwrap()
             .execute(
                 "UPDATE session SET local_last_seen = ?1 WHERE id = ?2",
-                rusqlite::params![chrono::Utc::now().timestamp() - 3600, abandoned_terminal],
+                rusqlite::params![
+                    jiff::Timestamp::now().as_second() - 3600,
+                    abandoned_terminal
+                ],
             )
             .unwrap();
         for id in [&in_terminal, &in_daemon, &abandoned_terminal] {
@@ -5369,7 +5657,7 @@ mod tests {
             .unwrap()
             .execute(
                 "UPDATE session SET local_last_seen = ?1 WHERE id = ?2",
-                rusqlite::params![chrono::Utc::now().timestamp() - 600, sid],
+                rusqlite::params![jiff::Timestamp::now().as_second() - 600, sid],
             )
             .unwrap();
         let quiet = store.local_claim(&sid).unwrap().expect("still claimed");
@@ -5408,7 +5696,7 @@ mod tests {
         store.deactivate_messages_from(&sid, 0).unwrap();
 
         // Backdate past the empty-session horizon, as if the sweep ran much later.
-        let past = chrono::Utc::now().timestamp() - 3600;
+        let past = jiff::Timestamp::now().as_second() - 3600;
         store
             .lock()
             .unwrap()
@@ -5980,7 +6268,7 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let sid = store.create_session("/tmp", "default").unwrap();
         store.set_session_agent_active(&sid, true).unwrap();
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let set_age = |days: i64| {
             store
                 .lock()
@@ -7636,6 +7924,31 @@ mod tests {
     }
 
     #[test]
+    fn prune_keeps_starred_sessions_and_sessions_with_a_live_worktree() {
+        let store = Store::open_in_memory().unwrap();
+        let starred = store.create_session("/tmp", "default").unwrap();
+        let worktree = store.create_session("/tmp", "default").unwrap();
+        let gone_worktree = store.create_session("/tmp", "default").unwrap();
+        let plain = store.create_session("/tmp", "default").unwrap();
+        store.set_session_starred(&starred, true).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        store
+            .set_session_worktree(&worktree, &dir.path().display().to_string())
+            .unwrap();
+        store
+            .set_session_worktree(&gone_worktree, "/nonexistent/forge-worktree")
+            .unwrap();
+        assert_eq!(store.prune(-1, 50).unwrap(), 2);
+        assert!(store.session_cost(&starred).is_ok(), "starred kept");
+        assert!(store.session_cost(&worktree).is_ok(), "live worktree kept");
+        assert!(
+            store.session_cost(&gone_worktree).is_err(),
+            "removed worktree pruned"
+        );
+        assert!(store.session_cost(&plain).is_err());
+    }
+
+    #[test]
     fn mesh_outcomes_are_bounded_and_aggregate_without_prompt_content() {
         let store = Store::open_in_memory().unwrap();
         for n in 0..130 {
@@ -7853,5 +8166,68 @@ mod tests {
         assert!(!destination
             .session_handoff_blocked(&imported.session_id)
             .unwrap());
+    }
+}
+
+#[cfg(test)]
+fn zoned(year: i16, month: i8, day: i8, hour: i8, minute: i8, second: i8) -> jiff::Zoned {
+    jiff::civil::date(year, month, day)
+        .at(hour, minute, second, 0)
+        .to_zoned(jiff::tz::TimeZone::system())
+        .unwrap()
+}
+
+#[cfg(test)]
+mod time_pins {
+    use super::*;
+
+    fn at(y: i16, m: i8, d: i8, h: i8, min: i8) -> jiff::Zoned {
+        zoned(y, m, d, h, min, 0)
+    }
+
+    #[test]
+    fn week_bounds_start_on_the_local_monday_and_span_seven_days() {
+        let (s, e) = week_bounds_local(&at(2026, 6, 17, 12, 0));
+        assert_eq!(s, at(2026, 6, 15, 0, 0).timestamp().as_second());
+        assert_eq!(e - s, 7 * 86_400);
+        let (s, _) = week_bounds_local(&at(2026, 6, 21, 23, 59));
+        assert_eq!(
+            s,
+            at(2026, 6, 15, 0, 0).timestamp().as_second(),
+            "Sunday belongs to the week before"
+        );
+        let (s, _) = week_bounds_local(&at(2026, 6, 15, 0, 0));
+        assert_eq!(
+            s,
+            at(2026, 6, 15, 0, 0).timestamp().as_second(),
+            "Monday midnight starts its own week"
+        );
+    }
+
+    #[test]
+    fn month_bounds_end_at_the_next_local_first_including_the_year_rollover() {
+        let (s, e) = month_bounds_local(&at(2026, 6, 15, 12, 0));
+        assert_eq!(s, at(2026, 6, 1, 0, 0).timestamp().as_second());
+        assert_eq!(e, at(2026, 7, 1, 0, 0).timestamp().as_second());
+        let (s, e) = month_bounds_local(&at(2026, 12, 31, 23, 59));
+        assert_eq!(s, at(2026, 12, 1, 0, 0).timestamp().as_second());
+        assert_eq!(e, at(2027, 1, 1, 0, 0).timestamp().as_second());
+        let (_, e) = month_bounds_local(&at(2028, 2, 29, 12, 0));
+        assert_eq!(e, at(2028, 3, 1, 0, 0).timestamp().as_second());
+    }
+
+    #[test]
+    fn day_bounds_start_at_local_midnight() {
+        let (s, e) = day_bounds_local(&at(2026, 6, 15, 23, 59));
+        assert_eq!(s, at(2026, 6, 15, 0, 0).timestamp().as_second());
+        assert_eq!(e - s, 86_400);
+    }
+
+    #[test]
+    fn rolling_bounds_include_the_current_second() {
+        let now = at(2026, 6, 15, 12, 0);
+        let (s, e) = rolling_hours_bounds(&now, 5);
+        assert_eq!(e, now.timestamp().as_second() + 1);
+        assert_eq!(e - s, 5 * 3600);
     }
 }

@@ -133,6 +133,16 @@ fn discovery_status_line(status: &ProviderDiscoveryStatus) -> String {
             status.provider,
             status.detail.as_deref().unwrap_or("not listable")
         ),
+        DiscoveryStatusKind::Failed if discovery::key_rejection(status).is_some() => {
+            let (kind, reason) = discovery::key_rejection(status)
+                .unwrap_or((forge_provider::KeyFailure::Rejected, String::new()));
+            format!(
+                "  ✗ {:<18} {}: {reason} (`forge auth {}` to replace)",
+                status.provider,
+                kind.headline(),
+                status.provider
+            )
+        }
         DiscoveryStatusKind::Failed => format!(
             "  ⚠ {:<18} discovery failed: {}",
             status.provider,
@@ -357,9 +367,7 @@ pub(crate) async fn models(
                     .resets_at
                     .map(|resets_at| format!(
                         " · resets {}",
-                        chrono::DateTime::from_timestamp(resets_at, 0)
-                            .map(|instant| instant.format("%Y-%m-%d %H:%M UTC").to_string())
-                            .unwrap_or_default()
+                        crate::timefmt::utc(resets_at, "%Y-%m-%d %H:%M UTC").unwrap_or_default()
                     ))
                     .unwrap_or_default(),
             );
@@ -432,8 +440,43 @@ pub(crate) async fn models(
     Ok(())
 }
 
+/// `forge models --report`: the per-model report card, from local counts only (no discovery, no
+/// network). Benchmark scores come from the cached catalog when there is one.
+pub(crate) fn model_report_cmd(repo: Option<String>, days: u32, json: bool) -> Result<()> {
+    let repo = repo
+        // A repo that no longer exists on disk can still have history, so fall back to the text.
+        .map(|path| {
+            std::fs::canonicalize(&path).map_or(path, |p| p.to_string_lossy().into_owned())
+        });
+    let catalog = load_cached_catalog_aged().map(|(catalog, _, _)| catalog);
+    let store = open_store()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    let report = crate::model_report::build(
+        &store,
+        &|model| catalog.as_ref().and_then(|c| c.benchmark_for(model)),
+        days,
+        repo.as_deref(),
+        now,
+    )?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", crate::model_report::render(&report));
+    }
+    Ok(())
+}
+
 /// `forge benchmarks [--refresh]` — show measured model scores + catalog coverage (ADR-0011).
-pub(crate) async fn benchmarks_cmd(refresh: bool) -> Result<()> {
+pub(crate) async fn benchmarks_cmd(
+    refresh: bool,
+    export_mirror: Option<std::path::PathBuf>,
+    previous: Option<std::path::PathBuf>,
+) -> Result<()> {
+    if let Some(path) = export_mirror {
+        return benchmarks::export_mirror(&path, previous.as_deref()).await;
+    }
     forge_config::inject_provider_keys();
     let config = super::load_config()?;
     if !config.mesh.benchmark_ranking {
@@ -449,17 +492,23 @@ pub(crate) async fn benchmarks_cmd(refresh: bool) -> Result<()> {
     let scores = benchmarks::ensure(&config, &models, refresh).await;
     let Some(scores) = scores.filter(|s| !s.is_empty()) else {
         println!(
-            "no benchmark data yet. Set a free Artificial Analysis key to enable real-performance \
-             ranking:\n  export ARTIFICIALANALYSIS_API_KEY=…   (or `forge auth artificialanalysis`)\n\
+            "no benchmark data available (the mirror was unreachable and no snapshot loaded). \
+             Set a free Artificial Analysis key to rank on real performance directly:\n  \
+             export ARTIFICIALANALYSIS_API_KEY=…   (or `forge auth artificialanalysis`)\n\
              then `forge benchmarks --refresh`. Until then the mesh ranks on the family heuristic."
         );
         return Ok(());
     };
     let (covered, total) = cat.benchmark_coverage();
     println!(
-        "{} models scored · {covered}/{total} catalog models matched\n",
+        "{} models scored · {covered}/{total} catalog models matched",
         scores.len()
     );
+    println!("{}", benchmarks::ATTRIBUTION_LINE);
+    if let Some(line) = benchmarks::provenance_line() {
+        println!("{line}");
+    }
+    println!();
     let mut rows: Vec<(String, Option<forge_mesh::BenchScore>)> = cat
         .models()
         .iter()
@@ -670,25 +719,7 @@ pub(crate) async fn mesh_explain(prompt: String, json: bool, smoke: bool) -> Res
     // `/mesh` must score exactly like a real session: static benchmark data remains dominant,
     // while sufficiently broad local outcome evidence provides a small quality/latency tie-break.
     let cat = apply_outcome_calibration(cat, &store);
-    if store
-        .subscription_age_secs("claude-cli")
-        .is_none_or(|a| a > 300)
-    {
-        let limits = tokio::task::spawn_blocking(bridge_stats::probe_claude_limits)
-            .await
-            .unwrap_or_default();
-        for (window, frac, resets_at) in limits {
-            // Live probe — its observation time genuinely is now.
-            seed_store_quota_with_reset(
-                &store,
-                "claude-cli",
-                &window,
-                Some(frac * 100.0),
-                None,
-                resets_at,
-            );
-        }
-    }
+    refresh_claude_quota_if_stale(&store, 300).await;
     let readiness = forge_core::readiness::ProviderReadiness::snapshot(&config, &store);
     let quota = readiness.quota;
     let health = readiness.health;
@@ -807,6 +838,33 @@ pub(crate) async fn mesh_explain(prompt: String, json: bool, smoke: bool) -> Res
 /// `resets_at` is the window's reset instant when the source reports one (Claude's
 /// `anthropic-ratelimit-unified-*-reset` headers). Without it the row can never be displayed or
 /// paced against.
+/// Probe Claude's subscription windows (5h, weekly, weekly Fable) when the stored reading is older
+/// than `max_age` seconds. The probe is one tiny Haiku turn on the user's plan, so callers pick a
+/// gate that matches how often they are asked. Skipped when the `claude` bridge is not routable.
+pub(crate) async fn refresh_claude_quota_if_stale(store: &Store, max_age: i64) {
+    if store
+        .subscription_age_secs("claude-cli")
+        .is_some_and(|age| age <= max_age)
+        || !forge_provider::CliKind::ClaudeCode.routable()
+    {
+        return;
+    }
+    let limits = tokio::task::spawn_blocking(bridge_stats::probe_claude_limits)
+        .await
+        .unwrap_or_default();
+    for (window, frac, resets_at) in limits {
+        // Live probe — its observation time genuinely is now.
+        seed_store_quota_with_reset(
+            store,
+            "claude-cli",
+            &window,
+            Some(frac * 100.0),
+            None,
+            resets_at,
+        );
+    }
+}
+
 pub(crate) fn seed_store_quota_with_reset(
     store: &Store,
     provider: &str,
@@ -1036,9 +1094,22 @@ mod discovery_status_tests {
             provider: "openai".into(),
             kind: DiscoveryStatusKind::Failed,
             models: 0,
+            detail: Some("connection reset by peer".into()),
+        };
+        assert!(
+            discovery_status_line(&failed).contains("discovery failed: connection reset by peer")
+        );
+
+        // A refused key is a verdict the user can act on, not a generic discovery failure.
+        let refused = ProviderDiscoveryStatus {
+            provider: "openai".into(),
+            kind: DiscoveryStatusKind::Failed,
+            models: 0,
             detail: Some("unauthorized".into()),
         };
-        assert!(discovery_status_line(&failed).contains("discovery failed: unauthorized"));
+        let line = discovery_status_line(&refused);
+        assert!(!line.contains("discovery failed"), "{line}");
+        assert!(line.contains("`forge auth openai` to replace"), "{line}");
 
         let timed_out = ProviderDiscoveryStatus {
             provider: "nim".into(),

@@ -17,6 +17,16 @@ tokio::task_local! {
     // Extra allowed roots (config `tools.extra_roots`) the in-tool confinement net honors
     // alongside the workspace, so read_file/write_file reach them the same as the arg validators.
     pub(crate) static SESSION_EXTRA_ROOTS: Vec<std::path::PathBuf>;
+    // `[harness] edit_mode` for the running call, scoped by `WorkspaceTool` from the registry's
+    // setting. Unset (an unbound registry, a direct tool call) means `replace`.
+    pub(crate) static SESSION_EDIT_MODE: forge_config::EditMode;
+}
+
+/// True while a tool call runs in `edit_mode = "hashline"`.
+pub(crate) fn hashline_active() -> bool {
+    SESSION_EDIT_MODE
+        .try_with(|mode| mode.is_hashline())
+        .unwrap_or(false)
 }
 
 mod arg_shape;
@@ -26,10 +36,16 @@ mod device;
 mod discovery_tools;
 pub mod evidence;
 pub mod fs_write;
+pub mod harness;
+mod job_object;
+pub mod kernel;
 mod lattice_tool;
+pub mod lsp_tool;
 mod open_pr;
 mod proxy;
 mod sandbox;
+pub mod schema_check;
+mod search_paging;
 mod shell;
 pub mod tunnel;
 mod web;
@@ -49,25 +65,31 @@ pub(crate) mod test_state {
     }
 }
 
-pub use arg_shape::normalize_args;
-pub use browser::{set_attach_endpoint, BrowserNetworkTool, BrowserTool};
+pub use arg_shape::{compact_schema, normalize_args, type_mismatches};
+pub use browser::{set_attach_endpoint, set_browser_permissions, BrowserNetworkTool, BrowserTool};
+pub use core_tools::hashline::file_tag as hashline_file_tag;
 pub use core_tools::{
     AppendFileTool, ApplyPatchTool, DeleteFileTool, EditFileTool, MultiEditTool, NotebookEditTool,
     ReadFileTool, WriteFileTool,
 };
 pub use device::{DeviceLogsTool, DeviceTool};
 pub use evidence::scope_session;
+pub use harness::set_harness;
+pub use kernel::PYTHON_TOOL;
+#[cfg(unix)]
+pub use kernel::{discover_python, PythonTool};
 pub use lattice_tool::LatticeTool;
 pub use open_pr::{
-    set_open_pr_settings, OpenPrSettings, OpenPrTool, ProvenanceFn, RedactFn, RepoFlagFn,
-    OPEN_PR_TOOL,
+    create_pr_for_session, create_pr_in, set_open_pr_settings, OpenPrSettings, OpenPrTool,
+    ProvenanceFn, RedactFn, RepoFlagFn, OPEN_PR_TOOL,
 };
 pub use proxy::{ProxyNetworkTool, ProxyTool};
 pub use sandbox::{ApplyResult, SandboxPolicy};
 pub use shell::{
-    reap_orphan_tunnels, scope_job_exit_sink, set_preview_settings, JobExit, JobExitSink,
-    PreviewSettings, ReapReason, ReapReport, ReapedTunnel, RtkRewriter, ShellJobTool, ShellTool,
-    TunnelRecord, JOB_HINT,
+    job_tail, job_views, reap_orphan_tunnels, scope_job_exit_sink, scope_live_tail,
+    set_preview_settings, stop_job, JobExit, JobExitSink, JobView, LiveTail, PreviewSettings,
+    ReapReason, ReapReport, ReapedTunnel, RtkRewriter, ShellJobTool, ShellTool, TunnelRecord,
+    JOB_HINT, LIVE_TAIL_LINES,
 };
 pub use web::{
     Bing, BraveKeyless, BraveSearch, DuckDuckGo, SearchBackend, SearchResult, SearxNg,
@@ -138,6 +160,7 @@ pub struct ToolRegistry {
     tools: HashMap<String, Box<dyn Tool>>,
     workspace: Option<std::sync::Arc<std::sync::RwLock<std::path::PathBuf>>>,
     extra_roots: std::sync::Arc<std::sync::RwLock<Vec<std::path::PathBuf>>>,
+    edit_mode: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ToolRegistry {
@@ -154,6 +177,22 @@ impl ToolRegistry {
             .map_err(|_| ToolError::Failed("extra tool roots binding poisoned".to_string()))? =
             roots;
         Ok(())
+    }
+
+    /// Apply `[harness] edit_mode`. In hashline mode `read_file` tags lines, `edit_file` takes
+    /// line anchors, and `multi_edit` is withdrawn (the anchored `edit_file` already takes a
+    /// list). Needs a workspace-bound registry; an unbound one stays in replace mode.
+    pub fn set_edit_mode(&mut self, mode: forge_config::EditMode) {
+        use std::sync::atomic::Ordering;
+        if self.workspace.is_none() {
+            return;
+        }
+        self.edit_mode.store(mode.is_hashline(), Ordering::Relaxed);
+        if mode.is_hashline() {
+            self.remove("multi_edit");
+        } else if self.get("multi_edit").is_none() {
+            self.register(Box::new(MultiEditTool));
+        }
     }
 
     pub fn with_core_tools_in(workspace: &std::path::Path) -> Self {
@@ -179,6 +218,7 @@ impl ToolRegistry {
                         inner,
                         workspace: std::sync::Arc::clone(&binding),
                         extra_roots: std::sync::Arc::clone(&self.extra_roots),
+                        hashline: std::sync::Arc::clone(&self.edit_mode),
                     }) as Box<dyn Tool>,
                 )
             })
@@ -235,6 +275,7 @@ impl ToolRegistry {
                 inner: tool,
                 workspace: std::sync::Arc::clone(workspace),
                 extra_roots: std::sync::Arc::clone(&self.extra_roots),
+                hashline: std::sync::Arc::clone(&self.edit_mode),
             }) as Box<dyn Tool>
         } else {
             tool
@@ -390,6 +431,48 @@ mod tests {
             .is_ok());
         assert!(!origin.join("node_modules/new.js").exists());
         assert!(wt.join("node_modules/new.js").exists());
+    }
+
+    #[tokio::test]
+    async fn workspace_bound_registry_keeps_full_output() {
+        struct FullTool;
+        #[async_trait]
+        impl Tool for FullTool {
+            fn name(&self) -> &str {
+                "full_probe"
+            }
+            fn description(&self) -> &str {
+                "probe"
+            }
+            fn side_effect(&self) -> SideEffect {
+                SideEffect::ReadOnly
+            }
+            fn schema(&self) -> Value {
+                serde_json::json!({ "type": "object" })
+            }
+            async fn run(&self, _args: &Value) -> Result<String, ToolError> {
+                Ok("short".into())
+            }
+            async fn run_full(&self, _args: &Value) -> Result<ToolRun, ToolError> {
+                Ok(ToolRun {
+                    model: "short".into(),
+                    full: Some("the whole output".into()),
+                })
+            }
+        }
+        let workspace = std::env::temp_dir().join(format!("forge-run-full-{}", std::process::id()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut registry = ToolRegistry::default();
+        registry.bind_workspace(&workspace);
+        registry.register(Box::new(FullTool));
+        let run = registry
+            .get("full_probe")
+            .unwrap()
+            .run_full(&serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(run.full.as_deref(), Some("the whole output"));
+        let _ = std::fs::remove_dir_all(&workspace);
     }
 
     #[tokio::test]

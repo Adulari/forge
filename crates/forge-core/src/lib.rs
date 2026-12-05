@@ -55,14 +55,20 @@ use build_command::is_env_setup_command;
 mod catalog_feed;
 mod local_evidence;
 pub use local_evidence::apply_local_evidence;
+mod advisor;
 pub mod assay;
 pub mod auto_classifier;
 mod auxiliary_candidates;
 mod auxiliary_policy;
 mod bridge_trace;
 mod btw_policy;
+pub mod expert;
+pub mod goal_contract;
 pub mod goal_evaluator;
 mod goal_evidence;
+pub mod goal_mission;
+mod goal_qa;
+pub mod goal_relay;
 mod shell_batch;
 mod silence_guard;
 mod workspace_policy;
@@ -77,6 +83,8 @@ pub mod codemode;
 mod commit_policy;
 mod compaction_budget;
 mod compaction_chain;
+mod compaction_checkpoint;
+mod compaction_episodes;
 mod compaction_headroom;
 mod compaction_input;
 mod compaction_policy;
@@ -88,11 +96,16 @@ pub(crate) mod completion;
 mod context_floor;
 pub mod context_pack;
 pub(crate) mod context_pipeline;
+pub mod control;
 pub mod deferred_tools;
 mod detached_subagents;
 pub mod dispatch;
+mod droid_loop;
 pub mod duel;
+pub mod duel_judge;
 mod empty_reply;
+mod error_report;
+mod eval_kernel;
 pub mod evidence_capture;
 mod exact_effort;
 mod failure_verdict;
@@ -101,6 +114,7 @@ pub mod fleet;
 pub(crate) mod git_hygiene;
 mod harness_notes;
 mod harness_profile;
+mod hashline_note;
 pub mod heartbeat;
 pub mod hooks;
 mod hooks_async;
@@ -114,11 +128,20 @@ mod hooks_model;
 pub mod hooks_session;
 mod hooks_subagent;
 mod hooks_turn;
+mod turn_record;
+pub use turn_record::{
+    describe_end, end_fails_run, end_label, expert_of_detail, is_resumable, shape_label, stop_note,
+    TurnEndView,
+};
 mod hooks_worktree;
 pub mod host_move;
+mod stop_guards;
 pub use hooks_cc::forge_tool_to_cc;
 pub mod bridge_progress;
+mod child_ask;
 pub mod context_report;
+mod crew_guidance;
+pub mod delegation_flag;
 mod file_restore;
 mod instructions;
 pub mod job_wake;
@@ -150,6 +173,7 @@ pub mod project_context;
 pub mod push_notify;
 mod quality_gates;
 pub mod readiness;
+pub mod recall;
 mod recent_files;
 pub mod redact;
 mod refinement;
@@ -160,6 +184,7 @@ mod routing_policy;
 pub mod run_budget;
 mod run_overrides;
 mod shell_diagnosis;
+pub mod subagent_wait;
 pub use run_budget::RunBudget;
 pub use session_restore::RestoredTurnState;
 mod pin_availability;
@@ -170,6 +195,9 @@ pub use session_lifecycle::UNCLEAN_EXIT_NOTICE;
 mod session_restore;
 mod session_rewind;
 pub use session_rewind::{RewindScope, SummarizeOutcome, SUMMARIZED_FROM_HERE};
+pub mod host_limits;
+pub mod outage_wait;
+mod scouts;
 pub mod session_slash_controls;
 mod session_usage_detail;
 mod session_virtual_tools;
@@ -196,6 +224,9 @@ mod user_shell;
 pub use user_shell::UserShellRun;
 pub mod wakeup;
 pub(crate) use tool_output::tool_detail;
+pub mod project_ops;
+pub mod project_registry;
+pub mod remote_url;
 mod spend_guard;
 mod turn_context;
 pub mod turn_contract;
@@ -207,14 +238,22 @@ pub mod workflow;
 pub mod workflow_meta;
 mod workspace_context;
 pub mod worktree;
+pub mod worktree_base;
 pub mod worktree_ops;
 pub mod worktree_reclaim;
+pub mod worktree_setup;
 pub mod zero_retention;
 
+pub use expert::{
+    consult_expert_spec, expert_config_problem, expert_tool_configured, BridgeExpert,
+    CONSULT_EXPERT_TOOL,
+};
 pub use llm_router::LlmRouter;
 pub use pinned_context::render_task_list;
+pub use recall::{recall_spec, RECALL_TOOL};
 use replay::messages_to_replay_items;
-pub use session_usage_detail::SessionUsageDetail;
+pub use replay::stored_replay_items;
+pub use session_usage_detail::{row_notional_cost, SessionUsageDetail};
 use session_virtual_tools::ASK_USER_TOOL;
 pub use session_virtual_tools::{remember_spec, REMEMBER_TOOL};
 use text_policy::{completed_tasks_recap, memory_scope_at, recap_line, sanitize_suggestion};
@@ -352,6 +391,7 @@ Tools:
 - During long multi-step work, include a one-sentence progress note for the user every several \
 tool calls, in the same response as the next tool calls (never instead of them).
 - When you need several independent reads or searches, request them together in one step.
+- When waiting on a result, poll for the condition (shell poll mode or a background job); never a fixed sleep.
 - edit_file replaces ONE exact, unique occurrence — include enough surrounding context in `old` to \
 match exactly once, and read the file first so whitespace matches. To change one file in several \
 places at once, multi_edit applies a list of edits atomically. For a large or multi-file change, \
@@ -419,6 +459,10 @@ pub enum CoreError {
         reason: &'static str,
         last_error: String,
     },
+    /// A provider that stayed down for the whole `mesh.outage_wait_secs` allowance. The turn
+    /// ends with [`StopReason::ProviderDown`] rather than as an ordinary failure.
+    #[error("{message}")]
+    ProviderDown { model: String, message: String },
     /// The auto-review gate found findings at/above the configured severity and `gate_mode =
     /// "block"` is set — the turn is aborted so the model can fix them before proceeding.
     #[error("auto-review gate blocked: {0}")]
@@ -428,6 +472,16 @@ pub enum CoreError {
     /// aborting the whole process mid-turn.
     #[error("internal invariant violated: {0}")]
     Internal(String),
+}
+
+impl CoreError {
+    /// How a turn that ended in this error is recorded.
+    pub fn stop_reason(&self) -> StopReason {
+        match self {
+            Self::ProviderDown { .. } => StopReason::ProviderDown,
+            _ => StopReason::NoOutput,
+        }
+    }
 }
 
 /// Result of a [`Session::rewind_to`] / [`Session::undo`]: what the file-restore did, plus the
@@ -532,6 +586,16 @@ const PINNED_RL_DELAY_CAP_SECS: u64 = 60;
 /// or `Retry-After` that would exceed the remaining budget fails the turn with the real error
 /// instead of blocking indefinitely.
 const PINNED_RL_TOTAL_WAIT_SECS: u64 = 180;
+
+/// Cheap jitter in [0,1) without a rand dependency: sub-second wall-clock nanos.
+fn wall_clock_jitter() -> f64 {
+    f64::from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0),
+    ) / 1e9
+}
 
 /// One pinned-backoff delay. `attempt` is 1-based. A server `Retry-After` (when the provider
 /// error carried one) is respected verbatim — the server knows its own reset better than our
@@ -766,7 +830,8 @@ fn prompt_requires_fault_seam_audit(prompt: &str) -> bool {
 /// real repository.
 fn working_tree_status(root: Option<&std::path::Path>) -> Option<Vec<u8>> {
     let mut cmd = std::process::Command::new("git");
-    cmd.args(["status", "--porcelain"]);
+    cmd.args(["status", "--porcelain"])
+        .env("GIT_OPTIONAL_LOCKS", "0");
     if let Some(r) = root {
         cmd.current_dir(r);
     }
@@ -1082,13 +1147,16 @@ impl TaskScope {
                 | "notebook_edit"
                 | "apply_patch"
                 | "shell"
+                | forge_tools::PYTHON_TOOL
                 | "spawn_agents"
                 | "send_to_agent"
+                | "steer_subagent"
                 | "run_workflow"
                 | "update_tasks"
                 | "remember"
                 | WORKTREE_TOOL
-        )
+        ) && !control::side_effect_of(tool)
+            .is_some_and(|effect| effect != forge_types::SideEffect::ReadOnly)
     }
 
     fn audit_digest(&self) -> String {
@@ -1346,7 +1414,8 @@ fn classify_tool_failure(result: &str) -> Option<ErrorCategory> {
     let lower = result.to_ascii_lowercase();
     let is_failure = lower.starts_with("error:")
         || lower.starts_with("permission denied")
-        || shell_command_did_fail(result);
+        || shell_command_did_fail(result)
+        || eval_kernel::cell_failed(result);
     if !is_failure {
         return None;
     }
@@ -1404,6 +1473,8 @@ fn context_fill_tokens(model: &str, transcript_est: u64, reported_input: u64) ->
 /// transient backoff before benching the model.
 fn should_retry_same_model_transient(model: &str, error: &forge_provider::ProviderError) -> bool {
     match error {
+        // A busy gateway wants a pause, not three half-second hammer retries.
+        forge_provider::ProviderError::Overloaded { .. } => false,
         forge_provider::ProviderError::Unavailable(message) => {
             model.starts_with("codex-oauth::")
                 && message
@@ -1463,6 +1534,7 @@ pub struct RoutingInspector {
     effort: Option<EffortLevel>,
     project: ProjectContext,
     routing_context: RoutingContext,
+    family_profiles: bool,
 }
 
 impl RoutingInspector {
@@ -1504,6 +1576,11 @@ impl RoutingInspector {
         } else {
             "llm".to_string()
         };
+        explanation.rationale = routing_policy::with_family_note(
+            std::mem::take(&mut explanation.rationale),
+            &explanation.pick,
+            self.family_profiles,
+        );
         explanation
     }
 }
@@ -1544,6 +1621,8 @@ pub struct Session {
     checkpoint_root_custom: bool,
     /// The seq that began the current turn (its user message), keying this turn's snapshot dir.
     current_turn_seq: i64,
+    /// Id of the open `turn` row (0 = none); shared with the cancellation guard (turn_record.rs).
+    turn_row: Arc<std::sync::atomic::AtomicI64>,
     /// The discovered model catalog (auto-discovery mesh), kept so the TUI `/models` browser can
     /// classify + group what's available without re-running discovery. `None` for mock/offline.
     catalog: Option<ModelCatalog>,
@@ -1551,11 +1630,21 @@ pub struct Session {
     /// session adopted (see `catalog_feed.rs`).
     catalog_feed: Option<forge_mesh::LiveCatalog>,
     catalog_feed_seen: Option<std::sync::Arc<ModelCatalog>>,
+    /// Model ids the user was last told about, and whether the adopted catalog has drifted from
+    /// them since (announced once, at the start of the next turn).
+    catalog_announced: Vec<String>,
+    catalog_unannounced: bool,
     /// The agent's task list (the `update_tasks` tool), rehydrated from the store on resume.
     tasks: Vec<forge_types::TodoItem>,
     /// A plan proposed this turn via `present_plan` (planning mode), awaiting interactive approval
     /// at turn end. `Some` between the proposal and the approve/revise/cancel decision.
     pending_plan: Option<forge_types::PlanProposal>,
+    /// A `/goal --contract` waiting for its first turn to draft and get the contract approved.
+    pending_contract_goal: Option<String>,
+    /// The pending contract is a mission (`/goal --mission`): milestones, not one flat list.
+    pending_mission: bool,
+    /// What the contract flow decided, until the goal loop takes it.
+    contract_outcome: Option<crate::goal_contract::ContractOutcome>,
     /// Immutable authority for the active turn. Observational scopes cannot mutate state or spawn.
     task_scope: Option<TaskScope>,
     /// Connected external MCP servers (mcp-client.md). `None` when no servers are configured —
@@ -1586,6 +1675,8 @@ pub struct Session {
     /// this in — see `fleet.rs`). `None` outside `forge serve`, so `message_session` is simply
     /// not advertised there.
     fleet: Option<Arc<dyn fleet::FleetMessaging>>,
+    /// Control toolset host (see `control.rs`); `None` leaves those tools unadvertised.
+    control: Option<Arc<dyn control::ControlHost>>,
     /// Plan-and-dispatch host, wired only into coordinator sessions (see [`dispatch`]).
     dispatch: Option<Arc<dyn dispatch::SessionDispatch>>,
     /// In-session model pin set (`/model <id>`). When set, mesh routing still classifies the prompt
@@ -1613,6 +1704,12 @@ pub struct Session {
     /// releases this session's children from the active model pin so they route the mesh on their
     /// own; `Some(false)` forces inheritance. `None` = follow `mesh.subagents.inherit_pin`.
     subagent_pin_free: Option<bool>,
+    /// Per-thread switch that withholds delegation (`/delegation off`): `spawn_agents` and its
+    /// companions are neither advertised nor run. Session-scoped, like `exact_effort`: a column
+    /// for it would mean a schema migration.
+    delegation_off: bool,
+    /// The saved crew every turn delegates to (`/crew <name>`); `None` = only `@crew:` mentions.
+    active_crew: Option<String>,
     /// Per-turn shrinking cap on the usable context window (tokens), armed only after a provider
     /// context-overflow error and reset at the start of each turn. Each overflow retry lowers it so
     /// the SENT transcript view trims harder — a non-destructive self-heal (the stored transcript is
@@ -1718,6 +1815,8 @@ pub struct Session {
     /// Where the last compaction left the context, so auto-compaction waits for regrowth
     /// (compaction_budget.rs).
     compact_guard: compaction_budget::ThrashGuard,
+    /// Slices landed since the last checkpoint fold (`compaction_checkpoint.rs`).
+    checkpoint: compaction_checkpoint::CheckpointTracker,
     /// Pinned session context: recalled memories, goal, plan and the task list snapshot.
     pinned: pinned_context::PinnedState,
     /// Files this session read or edited most recently, newest first, for the restore after a
@@ -1731,6 +1830,8 @@ pub struct Session {
     /// Count of successful writes made by `invoke_tool` in the current turn. Reset at the start
     /// of each turn; used to gate the autofix stage (skip it when nothing was edited).
     edits_this_turn: u32,
+    /// The model asked the user a question this turn; their answer decides, so no empty-diff nudge.
+    asked_user_this_turn: bool,
     /// Successful state-changing tool calls (side effect Write or Shell on the direct path, a
     /// mutating tool name on the CLI-bridge stream) summed across EVERY model loop this turn.
     /// Broader than `edits_this_turn`, which only counts in-process file writes: a turn whose only
@@ -1772,13 +1873,23 @@ pub struct Session {
     turn_forced_stop: Option<StopReason>,
     /// The harness profile of the model currently driving the turn (harness_profile.rs).
     harness_profile: forge_config::HarnessProfile,
+    /// The `[harness]` loop flags for that model, after family defaults (model_family.rs).
+    harness_flags: forge_config::model_family::HarnessFlags,
+    /// The routed model driving the turn; picks the family prompt delta.
+    harness_model: String,
     /// The empty-reply nudge is spent until the model makes tool progress again (empty_reply.rs).
     empty_reply_nudged: bool,
+    /// Empty-reply retries spent in the current streak (`[harness] stop_retries`).
+    empty_reply_retries: u8,
     /// USD spend guards for the active turn and the session (`spend_guard.rs`).
     spend: spend_guard::SpendState,
     /// Tracked tasks still open when this turn ended, if any. Latched by the halt paths so the
     /// turn is recorded as `TasksUnfinished` instead of a clean final answer.
     turn_unfinished_tasks: Vec<String>,
+    /// The advisor has reviewed this turn (one shot, spent even by an error; advisor.rs).
+    advisor_reviewed: bool,
+    /// Expert-on-call consults, per turn and per session (expert.rs).
+    expert: expert::ExpertState,
     /// The latest turn was refused by a spend cap before any model call; a `/goal` driver reads
     /// it to stop instead of re-driving refused turns.
     turn_budget_refused: bool,
@@ -1804,6 +1915,10 @@ pub struct Session {
     /// One-shot latch for the deadline-reconciliation instruction; re-armed by
     /// [`Session::set_turn_deadline`].
     deadline_reconciled: bool,
+    /// The provider outage this turn is waiting out (`outage_wait.rs`). On the session, not in
+    /// the model loop's locals, so every pass of one turn shares a single horizon. Cleared when
+    /// the provider answers and at the start of each turn.
+    outage: Option<outage_wait::OutageEpisode>,
     /// Env-fight spend cap (quality guards wave 4): consecutive failed env-provisioning shell
     /// commands this turn + the once-per-turn nudge latch. Reset at each turn start.
     env_fight: EnvFightTracker,
@@ -2290,10 +2405,20 @@ impl Session {
     /// task's completion, not by which presenter event fired) — the gap was purely "no visible
     /// error signal", not "stuck busy forever".
     pub fn notify_error(&mut self, msg: &str) {
+        self.notify_failure(msg, StopReason::NoOutput);
+    }
+
+    /// [`Session::notify_error`] for a failed turn: ends it with the stop reason the error
+    /// carries, so a provider that stayed down is `ProviderDown` and not a turn that did nothing.
+    pub fn notify_turn_error(&mut self, msg: &str, error: &CoreError) {
+        self.notify_failure(msg, error.stop_reason());
+    }
+
+    fn notify_failure(&mut self, msg: &str, stop_reason: StopReason) {
         self.presenter.emit(PresenterEvent::Error(msg.to_string()));
         self.presenter.emit(PresenterEvent::Done {
             final_text: String::new(),
-            stop_reason: StopReason::NoOutput,
+            stop_reason,
         });
     }
 
@@ -2333,22 +2458,31 @@ impl Session {
                 schema: t.schema(),
             })
             .collect();
+        if self.config.harness.wait_job {
+            specs.iter_mut().for_each(droid_loop::advertise_job_wait);
+        }
         // Advertise the subagent virtual tool to the top-level model (RFC
         // subagent-orchestration). Children may receive it separately only when the explicitly
         // configured recursion depth allows another generation.
         if self.config.mesh.subagents.enabled
+            && !self.delegation_off
             && self
                 .task_scope
                 .as_ref()
                 .is_none_or(|scope| scope.permits_tool(subagent::SPAWN_AGENTS_TOOL))
         {
-            specs.push(subagent::spawn_agents_spec_for(
+            let mut spawn_spec = subagent::spawn_agents_spec_for(
                 self.config.mesh.subagents.max_agents,
                 self.workspace.root(),
                 &self.config.mesh.subagents.agents_dir,
-            ));
+            );
+            if self.config.harness.subagent_output_schema {
+                subagent::structured::advertise_output_schema(&mut spawn_spec);
+            }
+            specs.push(spawn_spec);
             // Follow-ups to already-spawned children (persistent subagents). Advertised beside
             // spawn_agents — a fresh session simply has no children yet and the tool says so.
+            specs.extend(scouts::specs(&self.config.harness));
             specs.push(subagent::send_to_agent_spec());
             specs.push(workflow::run_workflow_spec());
             // Retained async subagents (RFC retained-async-subagents): status + cancellation for
@@ -2356,6 +2490,8 @@ impl Session {
             // gate, same "empty until first use" story as send_to_agent above.
             specs.push(subagent::list_subagents_spec());
             specs.push(subagent::cancel_subagent_spec());
+            specs.push(subagent_wait::wait_for_subagents_spec());
+            specs.push(subagent_wait::steer_subagent_spec());
         }
         if self
             .task_scope
@@ -2372,15 +2508,30 @@ impl Session {
                 .as_ref()
                 .is_none_or(|scope| scope.permits_tool(codemode::RUN_CODE_TOOL))
         {
-            specs.push(codemode::run_code_spec());
+            let mut spec = codemode::run_code_spec();
+            if !self.task_tool_on() {
+                spec.description = spec
+                    .description
+                    .replace(codemode::TASKS_IN_SCRIPT_SENTENCE, "");
+            }
+            specs.push(spec);
         }
         // The task-tracking tool — always advertised so the model can keep a live todo list.
-        if self
-            .task_scope
-            .as_ref()
-            .is_none_or(|scope| scope.permits_tool(UPDATE_TASKS_TOOL))
+        if self.task_tool_on()
+            && self
+                .task_scope
+                .as_ref()
+                .is_none_or(|scope| scope.permits_tool(UPDATE_TASKS_TOOL))
         {
             specs.push(update_tasks_spec());
+        }
+        if self.expert_tool_on()
+            && self
+                .task_scope
+                .as_ref()
+                .is_none_or(|scope| scope.permits_tool(CONSULT_EXPERT_TOOL))
+        {
+            specs.push(consult_expert_spec());
         }
         // The on-demand memory tool — model calls this to persist a durable fact at any
         // point during a turn, not just via end-of-turn auto-capture.
@@ -2390,6 +2541,15 @@ impl Session {
             .is_none_or(|scope| scope.permits_tool(REMEMBER_TOOL))
         {
             specs.push(remember_spec());
+        }
+        // The folded-history reader: only once a compaction has folded something away.
+        if self
+            .task_scope
+            .as_ref()
+            .is_none_or(|scope| scope.permits_tool(RECALL_TOOL))
+            && self.recall_on()
+        {
+            specs.push(recall_spec());
         }
         // Agent-created recurring re-entry prompts — distinct from the user's own `/heartbeat`.
         if self
@@ -2418,7 +2578,12 @@ impl Session {
         // the approve→Auto-edit→build flow non-recursive (the build turn can't re-propose a plan).
         if self.mode == PermissionMode::Plan {
             specs.push(present_plan_spec());
-            specs.retain(|s| !matches!(s.name.as_str(), "append_file" | "multi_edit"));
+            specs.retain(|s| {
+                !matches!(
+                    s.name.as_str(),
+                    "append_file" | "multi_edit" | forge_tools::PYTHON_TOOL
+                )
+            });
             for spec in specs.iter_mut().filter(|s| s.name == "shell") {
                 spec.description.push_str(permission::PLAN_SHELL_NOTE);
             }
@@ -2449,6 +2614,7 @@ impl Session {
         {
             specs.push(fleet::list_sessions_spec());
         }
+        specs.extend(self.control_specs());
         // Plan and dispatch — only a coordinator session has a dispatch host, so neither an ordinary
         // session nor a dispatched worker can start a dispatch of its own.
         if let Some(host) = &self.dispatch {
@@ -2732,6 +2898,7 @@ impl Session {
             self.store
                 .add_message(&self.id, seq, Role::User, prompt, None)?;
             self.transcript.push(Message::user(prompt));
+            self.open_turn_row(seq);
             // UI-only: the note ends the turn for the USER; a model resuming this session gains
             // nothing from stale budget chrome in its prompt.
             let seq = self.next_seq();
@@ -2751,6 +2918,7 @@ impl Session {
             self.store
                 .add_message(&self.id, seq, Role::User, prompt, None)?;
             self.transcript.push(Message::user(prompt));
+            self.open_turn_row(seq);
             let seq = self.next_seq();
             self.store.add_ui_note(&self.id, seq, Role::System, &msg)?;
             self.transcript.push(Message::system(&msg).ui_only());
@@ -2777,146 +2945,170 @@ impl Session {
 
         // Route around any currently-benched models (failover): the snapshot excludes models
         // whose cooldown hasn't elapsed, even across restarts (docs/features/mesh-routing.md).
-        let readiness = self.provider_readiness();
-        let health = readiness.health;
-        // Quota-aware routing (L3): demote/skip a subscription that the bridge reported is near or
-        // over its plan limit (recorded after earlier turns from the CLI's rate-limit events).
-        let quota = readiness.quota;
-        // A per-turn `tier_override` (command/skill `tier:` hint) wins; otherwise the in-session
-        // tier pin (set by the `tier_up`/`tier_down` keybinds) biases routing.
-        let effective_tier = tier_override.or(self.pinned_tier);
-        // Whether THIS turn has image attachments queued (vision input) — route around a
-        // text-only model so an image doesn't land on a provider that 404s on it.
-        let has_images = self.transcript_carries_images();
-        // Routing happens before the current user message is appended, so the transcript is
-        // exactly the bounded prior-turn context needed to interpret "continue", "fix that", etc.
-        let routing_context = RoutingContext::from_messages(&self.transcript)
-            .with_session_affinity(
-                self.route_affinity.clone(),
-                self.estimated_reusable_prefix_tokens(),
-            )
-            .with_prior_tier(self.inheritable_prior_tier(effective_tier));
-        let decision = match self.pinned_model.as_deref() {
-            // `/model <id>`/`/model a,b` override: route restricted to the pinned set. The mesh
-            // still classifies (for tier stats) but the actual call + failover chain stay within
-            // the set — a single pin is strict (no cross-model fallback), a set ranks within
-            // itself and fails over only to other set members.
-            Some(pin) => {
-                self.router
-                    .route_with_pin_set(
-                        pin,
-                        prompt,
-                        has_images,
-                        budget,
-                        &health,
-                        &quota,
-                        self.pinned_effort,
-                        &self.project,
-                    )
-                    .await
-            }
-            None => {
-                self.router
-                    .route_contextual(
-                        prompt,
-                        has_images,
-                        budget,
-                        &health,
-                        &quota,
-                        effective_tier,
-                        self.pinned_effort,
-                        &self.project,
-                        &routing_context,
-                    )
-                    .await
-            }
-        };
-        // `[mesh] min_tier`: a turn classified below the floor is routed as the floor tier. An
-        // explicit tier hint or in-session tier pin is the user's own choice and is left alone; a
-        // pinned model keeps its model and only takes the floor's tier (and so its tool surface).
-        let decision = match self.config.mesh.min_tier {
-            Some(floor) if tier_rank(decision.tier) < tier_rank(floor) => {
-                if self.pinned_model.is_none() && effective_tier.is_none() {
-                    let mut floored = self
-                        .router
+        // Routed again after a wait when the only reason nothing is routable is that every
+        // candidate was benched moments ago by an outage (`wait_out_benches`).
+        self.outage = None;
+        let mut waiting_prompt_seq: Option<i64> = None;
+        let (decision, routing_context) = loop {
+            let readiness = self.provider_readiness();
+            let health = readiness.health;
+            // Quota-aware routing (L3): demote/skip a subscription that the bridge reported is near or
+            // over its plan limit (recorded after earlier turns from the CLI's rate-limit events).
+            let quota = readiness.quota;
+            // A per-turn `tier_override` (command/skill `tier:` hint) wins; otherwise the in-session
+            // tier pin (set by the `tier_up`/`tier_down` keybinds) biases routing.
+            let effective_tier = tier_override.or(self.pinned_tier);
+            // Whether THIS turn has image attachments queued (vision input) — route around a
+            // text-only model so an image doesn't land on a provider that 404s on it.
+            let has_images = self.transcript_carries_images();
+            // Routing happens before the current user message is appended, so the transcript is
+            // exactly the bounded prior-turn context needed to interpret "continue", "fix that", etc.
+            let routing_context = RoutingContext::from_messages(&self.transcript)
+                .with_session_affinity(
+                    self.route_affinity.clone(),
+                    self.estimated_reusable_prefix_tokens(),
+                )
+                .with_prior_tier(self.inheritable_prior_tier(effective_tier));
+            let decision = match self.pinned_model.as_deref() {
+                // `/model <id>`/`/model a,b` override: route restricted to the pinned set. The mesh
+                // still classifies (for tier stats) but the actual call + failover chain stay within
+                // the set — a single pin is strict (no cross-model fallback), a set ranks within
+                // itself and fails over only to other set members.
+                Some(pin) => {
+                    self.router
+                        .route_with_pin_set(
+                            pin,
+                            prompt,
+                            has_images,
+                            budget,
+                            &health,
+                            &quota,
+                            self.pinned_effort,
+                            &self.project,
+                        )
+                        .await
+                }
+                None => {
+                    self.router
                         .route_contextual(
                             prompt,
                             has_images,
                             budget,
                             &health,
                             &quota,
-                            Some(floor),
+                            effective_tier,
                             self.pinned_effort,
                             &self.project,
                             &routing_context,
                         )
-                        .await;
-                    floored.tier = floor;
-                    floored
-                } else {
-                    let mut floored = decision;
-                    floored.tier = floor;
-                    floored
+                        .await
                 }
+            };
+            // `[mesh] min_tier`: a turn classified below the floor is routed as the floor tier. An
+            // explicit tier hint or in-session tier pin is the user's own choice and is left alone; a
+            // pinned model keeps its model and only takes the floor's tier (and so its tool surface).
+            let decision = match self.config.mesh.min_tier {
+                Some(floor) if tier_rank(decision.tier) < tier_rank(floor) => {
+                    if self.pinned_model.is_none() && effective_tier.is_none() {
+                        let mut floored = self
+                            .router
+                            .route_contextual(
+                                prompt,
+                                has_images,
+                                budget,
+                                &health,
+                                &quota,
+                                Some(floor),
+                                self.pinned_effort,
+                                &self.project,
+                                &routing_context,
+                            )
+                            .await;
+                        floored.tier = floor;
+                        floored
+                    } else {
+                        let mut floored = decision;
+                        floored.tier = floor;
+                        floored
+                    }
+                }
+                _ => decision,
+            };
+            // BACKSTOP: a pin is a contract, and it was being honoured per-call-site rather than in one
+            // place — so any routing path that forgot it (the architect plan phase builds its failover
+            // chain from an unpinned Complex-tier route; last-resort filtered on keys but not the pin)
+            // could dispatch a model the user never asked for. Reported live twice: a session pinned to
+            // a local model answered from `gpt-5.6-luna`, and another died on an OpenRouter model it was
+            // never pinned to. Clamp the decision here, after every routing path has produced it, so
+            // escaping the pin is structurally impossible rather than a property each site must
+            // remember. Fallbacks are confined to the pin set for the same reason.
+            let (decision, left_pin_for_vision) = self
+                .vision_switch(
+                    decision,
+                    prompt,
+                    budget,
+                    &health,
+                    &quota,
+                    effective_tier,
+                    &routing_context,
+                )
+                .await;
+            let mut decision = decision;
+            if let Some(pin) = self.effective_pin().filter(|_| !left_pin_for_vision) {
+                if !pin.iter().any(|m| m == &decision.model) {
+                    let forced = pin[0].clone();
+                    self.presenter.emit(PresenterEvent::Warning(format!(
+                        "routing tried {} while pinned to {forced} — honouring the pin",
+                        decision.model
+                    )));
+                    decision.model = forced;
+                    decision.pinned = true;
+                }
+                decision.fallbacks.retain(|m| pin.iter().any(|p| p == m));
             }
-            _ => decision,
+            self.apply_fallback_models(&mut decision);
+            // Same reasoning as the pin backstop above, for the same reason: `decision.effort` is read
+            // at six call sites, so honouring an exact rung at each one is a bug waiting to happen.
+            // Clamp it once, here, after every routing path has produced a decision.
+            //
+            // Resolved against the ROUTED model's provider ladder — the pin may have just changed which
+            // model this is — so an exact rung can never name something the provider does not offer.
+            // An invoked skill's `effort:` outranks the session rung for its one turn.
+            if let Some(exact) = self.turn_effort().or(self.exact_effort) {
+                decision.effort =
+                    forge_types::effort::resolve_id(&decision.model, Some(exact)).sent;
+            }
+            // After every pin backstop: a session pin the router never saw must not reach a retaining
+            // provider either.
+            forge_mesh::privacy::enforce_on_decision(&self.config, &mut decision);
+            let decision = decision;
+            if decision.unroutable
+                && self
+                    .wait_out_benches(
+                        &decision.model,
+                        (!resume_absorbed).then_some(prompt),
+                        &mut waiting_prompt_seq,
+                    )
+                    .await
+            {
+                continue;
+            }
+            break (decision, routing_context);
         };
-        // BACKSTOP: a pin is a contract, and it was being honoured per-call-site rather than in one
-        // place — so any routing path that forgot it (the architect plan phase builds its failover
-        // chain from an unpinned Complex-tier route; last-resort filtered on keys but not the pin)
-        // could dispatch a model the user never asked for. Reported live twice: a session pinned to
-        // a local model answered from `gpt-5.6-luna`, and another died on an OpenRouter model it was
-        // never pinned to. Clamp the decision here, after every routing path has produced it, so
-        // escaping the pin is structurally impossible rather than a property each site must
-        // remember. Fallbacks are confined to the pin set for the same reason.
-        let (decision, left_pin_for_vision) = self
-            .vision_switch(
-                decision,
-                prompt,
-                budget,
-                &health,
-                &quota,
-                effective_tier,
-                &routing_context,
-            )
-            .await;
-        let mut decision = decision;
-        if let Some(pin) = self.effective_pin().filter(|_| !left_pin_for_vision) {
-            if !pin.iter().any(|m| m == &decision.model) {
-                let forced = pin[0].clone();
-                self.presenter.emit(PresenterEvent::Warning(format!(
-                    "routing tried {} while pinned to {forced} — honouring the pin",
-                    decision.model
-                )));
-                decision.model = forced;
-                decision.pinned = true;
-            }
-            decision.fallbacks.retain(|m| pin.iter().any(|p| p == m));
-        }
-        self.apply_fallback_models(&mut decision);
-        // Same reasoning as the pin backstop above, for the same reason: `decision.effort` is read
-        // at six call sites, so honouring an exact rung at each one is a bug waiting to happen.
-        // Clamp it once, here, after every routing path has produced a decision.
-        //
-        // Resolved against the ROUTED model's provider ladder — the pin may have just changed which
-        // model this is — so an exact rung can never name something the provider does not offer.
-        // An invoked skill's `effort:` outranks the session rung for its one turn.
-        if let Some(exact) = self.turn_effort().or(self.exact_effort) {
-            decision.effort = forge_types::effort::resolve_id(&decision.model, Some(exact)).sent;
-        }
-        // After every pin backstop: a session pin the router never saw must not reach a retaining
-        // provider either.
-        forge_mesh::privacy::enforce_on_decision(&self.config, &mut decision);
-        let decision = decision;
         if decision.unroutable {
+            // Gave up waiting for the benches, or never waited: the episode ends with the turn.
+            self.outage = None;
             let has_credentials = forge_config::known_key_providers()
                 .any(forge_config::has_api_key)
                 || forge_provider::CliKind::all().iter().any(|k| k.available());
             let msg = unroutable_message(&decision.rationale, has_credentials);
             self.presenter.emit(PresenterEvent::Error(msg.clone()));
-            let seq = self.next_seq();
-            self.store
-                .add_message(&self.id, seq, Role::User, prompt, None)?;
+            if waiting_prompt_seq.is_none() {
+                let seq = self.next_seq();
+                self.store
+                    .add_message(&self.id, seq, Role::User, prompt, None)?;
+                self.open_turn_row(seq);
+            }
             self.transcript.push(Message::user(prompt));
             let seq = self.next_seq();
             self.store.add_ui_note(&self.id, seq, Role::System, &msg)?;
@@ -2951,6 +3143,7 @@ impl Session {
             self.store
                 .add_message(&self.id, seq, Role::User, prompt, None)?;
             self.transcript.push(Message::user(prompt));
+            self.open_turn_row(seq);
             // UI-only, same reasoning as the budget-stop note above.
             let seq = self.next_seq();
             self.store.add_ui_note(&self.id, seq, Role::System, &msg)?;
@@ -3060,6 +3253,7 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
         // Reset the per-turn edit counter so the autofix stage only fires when THIS turn wrote
         // something (not a carry-over from a prior turn).
         self.edits_this_turn = 0;
+        self.asked_user_this_turn = false;
         self.repetition_pressure = 0;
         self.ledger.begin_turn();
         self.mutations_this_turn = 0;
@@ -3071,9 +3265,13 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
         self.turn_forced_stop = None;
         self.bridge_stall = None;
         self.empty_reply_nudged = false;
+        self.empty_reply_retries = 0;
         self.trim_watch.begin_turn();
         self.spend.begin_turn();
         self.turn_unfinished_tasks.clear();
+        self.advisor_reviewed = false;
+        self.expert.begin_turn();
+        self.note_expert_problem();
         self.env_fight = EnvFightTracker::default();
 
         // 2. Persist + record the user message. Its seq keys this turn's code-snapshot dir
@@ -3141,8 +3339,13 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
                 }
             }
         }
-        let mut seq = self.next_seq();
-        if !resume_absorbed {
+        // A prompt that waited out benches at turn start was saved, with its turn row, before the
+        // wait (`wait_out_benches`).
+        let mut seq = match waiting_prompt_seq {
+            Some(saved) => saved,
+            None => self.next_seq(),
+        };
+        if !resume_absorbed && waiting_prompt_seq.is_none() {
             // The row can land past `seq` (a side-call usage anchor took it, or another writer
             // raced us). Rewind checkpoints and snapshot dirs are keyed by the row's REAL seq.
             let (_, landed) =
@@ -3154,6 +3357,9 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
             seq = landed;
         }
         self.current_turn_seq = seq;
+        if waiting_prompt_seq.is_none() {
+            self.open_turn_row(seq);
+        }
         let turn_start_head = git_head(Some(self.workspace.root()));
         self.turn_start_baseline = if self.config.mesh.verify_completeness
             && forge_provider::is_cli_bridge(&routed_model)
@@ -3227,6 +3433,8 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
         // prefix on every request (clock.rs explains the trade-off).
         self.inject_turn_clock(&mut context_pack)?;
         self.inject_git_branch_if_changed(&mut context_pack)?;
+        self.pre_scout(&mut context_pack, prompt, seq, &routed_model)
+            .await?;
 
         // Commit discipline (git_hygiene.rs): while files this session edited are still
         // uncommitted, say so once per turn; when the branch is well ahead of its upstream, ask
@@ -3503,6 +3711,7 @@ hook — do NOT add Claude/Codex/Anthropic co-author lines yourself.\n\
             && self.edits_this_turn == 0
             && !halted_by_loop_guard
             && !pure_answer_turn
+            && !self.asked_user_this_turn
         {
             let mut continuation_count = 0usize;
             loop {
@@ -4329,6 +4538,10 @@ fn ask_user_spec() -> ToolSpec {
                             "allow_note": {
                                 "type": "boolean",
                                 "description": "let the user attach an optional note (default true)"
+                            },
+                            "requires_human": {
+                                "type": "boolean",
+                                "description": "only the user may answer this (a secret, money, a destructive or irreversible choice, a matter of taste): it is never delegated to an expert when the user is away (default false)"
                             }
                         },
                         "required": ["question"]
@@ -4402,6 +4615,18 @@ pub fn use_skill_spec(catalog: &forge_skills::Catalog, allow_project: bool) -> T
 
 /// The task-tracking virtual tool name.
 pub const UPDATE_TASKS_TOOL: &str = "update_tasks";
+
+/// `FORGE_SYSTEM` without its task-list bullet, for `[harness] task_tool = false`.
+pub(crate) fn strip_task_bullet(system: &str) -> String {
+    const START: &str = "- For any non-trivial task, make a short plan";
+    const NEXT: &str = "\n- Make the smallest change";
+    match (system.find(START), system.find(NEXT)) {
+        (Some(start), Some(next)) if start < next => {
+            format!("{}{}", &system[..start], &system[next + 1..])
+        }
+        _ => system.to_string(),
+    }
+}
 
 /// Parse the `update_tasks` arguments into a task list (tolerant of missing/loose fields).
 /// Shared by the in-process intercept and the CLI-bridge `mcp-serve` handler.
@@ -4704,6 +4929,25 @@ where
     stream_with_first_event_timeout(fut, activity, active_tools, idle, idle).await
 }
 
+/// The first-event deadline for a call: the configured one (clamped to the idle window, as
+/// `stream_with_first_event_timeout` documents), raised to the provider's prefill allowance for a
+/// prompt of `prompt_tokens`. Only a model that prefills multi-million-token prompts silently has
+/// an allowance; for every other model this is the configured deadline unchanged.
+pub(crate) fn first_event_deadline(
+    model: &str,
+    idle: std::time::Duration,
+    configured_secs: u64,
+    prompt_tokens: u64,
+) -> std::time::Duration {
+    let configured = std::time::Duration::from_secs(configured_secs);
+    let base = if configured.is_zero() || configured >= idle {
+        idle
+    } else {
+        configured
+    };
+    forge_provider::prefill_allowance(model, prompt_tokens).map_or(base, |a| base.max(a))
+}
+
 /// [`stream_with_idle_timeout`] with a separate, tighter deadline for the *first* event. A model
 /// that never starts (dead gateway, queued request) otherwise burns the whole idle window — 180s
 /// by default — before failover; an established stream keeps the longer `idle` tolerance. Any
@@ -4726,7 +4970,9 @@ where
     if idle.is_zero() {
         return fut.await;
     }
-    let first_event = if first_event.is_zero() || first_event >= idle {
+    // A first-event window longer than `idle` is deliberate (a multi-million-token prefill, see
+    // `first_event_deadline`); only zero falls back to the idle window.
+    let first_event = if first_event.is_zero() {
         idle
     } else {
         first_event
@@ -4764,10 +5010,7 @@ where
                     } else {
                         "stream stalled"
                     };
-                    return Err(forge_provider::ProviderError::Unavailable(format!(
-                        "{what} — no data for {}s",
-                        effective_idle.as_secs()
-                    )));
+                    return Err(crate::droid_loop::stall_error(what, effective_idle.as_secs()));
                 }
             }
         }
@@ -4948,6 +5191,10 @@ mod tests {
     use forge_types::SideEffect;
     use std::sync::{Arc, Mutex};
 
+    #[path = "ask_user_no_nudge.rs"]
+    mod ask_user_no_nudge_tests;
+    #[path = "expert_question.rs"]
+    mod expert_question_tests;
     #[path = "mid_intent.rs"]
     mod mid_intent_tests;
 
@@ -4961,6 +5208,12 @@ mod tests {
 
     #[path = "compaction_summary.rs"]
     mod compaction_summary_tests;
+
+    #[path = "recall.rs"]
+    mod recall_tests;
+
+    #[path = "checkpoint.rs"]
+    mod checkpoint_tests;
 
     #[path = "transcript_mark.rs"]
     mod transcript_mark_tests;
@@ -4983,8 +5236,19 @@ mod tests {
     #[path = "deferred_dispatch.rs"]
     mod deferred_dispatch_tests;
 
+    #[path = "control_tools.rs"]
+    mod control_tools_tests;
+
+    #[path = "detached_agents.rs"]
+    mod detached_agents_tests;
+    #[path = "mcp_elicitation.rs"]
+    mod mcp_elicitation_tests;
     #[path = "placeholder_args.rs"]
     mod placeholder_args_tests;
+    #[path = "scouts.rs"]
+    mod scouts_tests;
+    #[path = "subagent_schema.rs"]
+    mod subagent_schema_tests;
 
     #[path = "completeness_gate.rs"]
     mod completeness_gate_tests;
@@ -5003,6 +5267,11 @@ mod tests {
 
     #[path = "no_op_turn.rs"]
     mod no_op_turn_tests;
+
+    #[path = "outage_drill.rs"]
+    mod outage_drill_tests;
+    #[path = "turn_end_reason.rs"]
+    mod turn_end_reason_tests;
 
     #[path = "bridge_stall.rs"]
     mod bridge_stall_tests;
@@ -5040,6 +5309,9 @@ mod tests {
     #[path = "prompt_answers.rs"]
     mod prompt_answers_tests;
 
+    #[path = "approvals_learn.rs"]
+    mod approvals_learn_tests;
+
     #[path = "tool_marks.rs"]
     mod tool_marks_tests;
 
@@ -5064,6 +5336,9 @@ mod tests {
     #[path = "shell_batching.rs"]
     mod shell_batching_tests;
 
+    #[path = "shell_live_tail.rs"]
+    mod shell_live_tail_tests;
+
     #[path = "live_cost.rs"]
     mod live_cost_tests;
 
@@ -5078,6 +5353,9 @@ mod tests {
 
     #[path = "security_floor.rs"]
     mod security_floor_tests;
+
+    #[path = "eval_kernel.rs"]
+    mod eval_kernel_tests;
 
     #[path = "user_shell.rs"]
     mod user_shell_tests;
@@ -5115,8 +5393,31 @@ mod tests {
     #[path = "harness_profile.rs"]
     mod harness_profile_tests;
 
+    #[path = "stop_integrity.rs"]
+    mod stop_integrity_tests;
+
+    #[path = "droid_loop.rs"]
+    mod droid_loop_tests;
+    #[path = "hashline_edit.rs"]
+    mod hashline_edit_tests;
+
     #[path = "goal_evaluator.rs"]
     mod goal_evaluator_tests;
+
+    #[path = "goal_contract.rs"]
+    mod goal_contract_tests;
+
+    #[path = "goal_qa.rs"]
+    mod goal_qa_tests;
+
+    #[path = "goal_relay.rs"]
+    mod goal_relay_session_tests;
+
+    #[path = "advisor.rs"]
+    mod advisor_tests;
+
+    #[path = "expert.rs"]
+    mod expert_tests;
 
     #[test]
     fn inheritable_prior_tier_reads_latest_active_routing_decision() {
@@ -5924,10 +6225,15 @@ mod tests {
         attended: bool,
         /// What `ask` returns; empty falls back to the first option (the old deterministic default).
         ask_answer: String,
+        /// Every stored end reason the session handed to the surface.
+        end_reasons: Arc<Mutex<Vec<String>>>,
     }
     impl Presenter for CapturePresenter {
         fn emit(&mut self, event: PresenterEvent) {
             self.events.lock().unwrap().push(event);
+        }
+        fn turn_end_reason(&mut self, reason: &str) {
+            self.end_reasons.lock().unwrap().push(reason.to_string());
         }
         fn confirm(
             &mut self,
@@ -9911,6 +10217,66 @@ mod tests {
         assert_eq!(result, "buffered stream completed");
     }
 
+    #[test]
+    fn a_cold_multi_million_token_prompt_gets_a_longer_first_event_window() {
+        let idle = std::time::Duration::from_secs(180);
+        let cfg = 120;
+        let secs = |d: std::time::Duration| d.as_secs();
+        // Everyone else keeps the configured deadline, however large the prompt.
+        assert_eq!(
+            secs(first_event_deadline("kimi::k3", idle, cfg, 4_000_000)),
+            120
+        );
+        assert_eq!(
+            secs(first_event_deadline("openai::gpt-5.6", idle, cfg, 0)),
+            120
+        );
+        // SubQ scales with the prompt: never below the configured window, and well past it at 2M.
+        assert_eq!(
+            secs(first_event_deadline(
+                "subq::subq-savant-1.4",
+                idle,
+                cfg,
+                1_000
+            )),
+            120
+        );
+        assert!(
+            secs(first_event_deadline(
+                "subq::subq-savant-1.4",
+                idle,
+                cfg,
+                2_000_000
+            )) >= 600
+        );
+        assert!(
+            secs(first_event_deadline(
+                "subq::subq-savant-1.4",
+                idle,
+                cfg,
+                4_000_000
+            )) >= 1_000
+        );
+    }
+
+    #[tokio::test]
+    async fn first_event_window_longer_than_idle_is_honoured_until_the_first_event() {
+        let activity = std::sync::atomic::AtomicU64::new(0);
+        let started = std::time::Instant::now();
+        // idle 1s but first-event 5s: a silent stream is cut at ~5s, not at 1s.
+        let err = stream_with_first_event_timeout(
+            std::future::pending(),
+            &activity,
+            None,
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(started.elapsed() >= std::time::Duration::from_secs(4));
+        assert!(err.to_string().contains("no response"), "{err}");
+    }
+
     #[tokio::test]
     async fn first_event_deadline_fires_on_a_stream_that_never_yields() {
         let activity = std::sync::atomic::AtomicU64::new(0);
@@ -10222,6 +10588,13 @@ mod tests {
         assert!(fitted.starts_with("line 0 "));
         assert!(fitted.ends_with(&"z".repeat(40)) && fitted.contains("line 4999 "));
         assert!(fitted.contains("/tmp/out.log") && fitted.contains("sed -n '"));
+        // A file holding a different (uncut) text than this copy gets no line range.
+        let other = tool_output::fit_for_model_of(body, Some("/tmp/out.log"), false);
+        assert!(other.contains("/tmp/out.log") && other.contains("grep it"));
+        assert!(
+            !other.contains("lines 1") && !other.contains("sed -n '1"),
+            "{other}"
+        );
         // Small results pass through untouched.
         assert_eq!(tool_output::fit_for_model("ok".into(), None), "ok");
     }
@@ -11955,7 +12328,7 @@ mod tests {
                         id: new_id(),
                         name: "spawn_agents".into(),
                         args: serde_json::json!({
-                            "agents": [ { "agent": "scout", "task": "scan the auth module" } ]
+                            "agents": [ { "agent": "surveyor", "task": "scan the auth module" } ]
                         }),
                     }],
                 ),
@@ -11965,7 +12338,7 @@ mod tests {
                         id: new_id(),
                         name: "send_to_agent".into(),
                         args: serde_json::json!({
-                            "agent": "scout",
+                            "agent": "surveyor",
                             "message": "dig deeper on that finding"
                         }),
                     }],
@@ -12014,7 +12387,7 @@ mod tests {
         assert_eq!(children.len(), 1, "follow-up must not create a new child");
         let (child_id, title) = &children[0];
         // Named at spawn — the send_to_agent address book works by this title.
-        assert_eq!(title.as_deref(), Some("scout"));
+        assert_eq!(title.as_deref(), Some("surveyor"));
 
         // The child transcript holds BOTH exchanges: task + first answer, follow-up + deeper
         // answer (the provider itself asserts the follow-up turn saw the first finding).
@@ -12024,6 +12397,60 @@ mod tests {
         assert!(msgs
             .iter()
             .any(|m| m.role == Role::Assistant && m.content.contains("deeper: confirmed")));
+    }
+
+    #[tokio::test]
+    async fn a_user_message_to_a_child_runs_it_in_the_childs_own_session() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let config = tiered_config();
+        let mut session = Session::start(
+            Arc::clone(&store),
+            Arc::new(SpawnThenFollowUpProvider),
+            Arc::new(HeuristicRouter::new(config.clone())),
+            ToolRegistry::with_core_tools_in(test_workspace()),
+            Box::new(HeadlessPresenter::new(false)),
+            config,
+            test_workspace().to_str().expect("workspace path is UTF-8"),
+        )
+        .unwrap();
+        let parent_id = session.id().to_string();
+        let child_id = store
+            .create_child_session(".", "default", &parent_id)
+            .unwrap();
+        store.set_session_title(&child_id, "surveyor").unwrap();
+        store
+            .add_message(&child_id, 0, Role::User, "scan the auth module", None)
+            .unwrap();
+        store
+            .add_message(
+                &child_id,
+                1,
+                Role::Assistant,
+                "first finding: suspicious module",
+                None,
+            )
+            .unwrap();
+        let before = store.load_messages(&child_id).unwrap().len();
+
+        let outcome = session
+            .message_child(&child_id, "and the session module?")
+            .await
+            .unwrap();
+        assert!(outcome.ok);
+        let msgs = store.load_messages(&child_id).unwrap();
+        assert!(
+            msgs.len() > before,
+            "the exchange is persisted on the child"
+        );
+        assert!(msgs
+            .iter()
+            .any(|m| m.role == Role::User && m.content == "and the session module?"));
+        assert_eq!(
+            store.named_child_sessions(&parent_id).unwrap().len(),
+            1,
+            "no second child"
+        );
+        assert!(session.message_child("not-a-child", "hi").await.is_err());
     }
 
     #[test]
@@ -13184,6 +13611,306 @@ mod tests {
         }
     }
 
+    /// Answers `Overloaded` with the SAME text every time, instantly, `fail_first` times, then
+    /// succeeds: the shape of a gateway shedding load (`503 gateway_overloaded`).
+    struct OverloadedThenOkProvider {
+        calls: std::sync::atomic::AtomicUsize,
+        fail_first: usize,
+        retry_after: Option<std::time::Duration>,
+        error: fn(Option<std::time::Duration>) -> forge_provider::ProviderError,
+    }
+    fn gateway_overloaded(
+        retry_after: Option<std::time::Duration>,
+    ) -> forge_provider::ProviderError {
+        forge_provider::ProviderError::Overloaded {
+            status: 503,
+            reason: "gateway_overloaded".into(),
+            message: "Gateway is temporarily busy.".into(),
+            retry_after,
+        }
+    }
+    fn no_provider_route(
+        retry_after: Option<std::time::Duration>,
+    ) -> forge_provider::ProviderError {
+        forge_provider::ProviderError::Overloaded {
+            status: 503,
+            reason: "no provider route".into(),
+            message: "No provider route is available. The gateway could not find an available provider route for this model and request. Try again shortly".into(),
+            retry_after,
+        }
+    }
+    fn stalled_stream(_: Option<std::time::Duration>) -> forge_provider::ProviderError {
+        // A real stall takes the whole watchdog window, so two never look like an instant
+        // identical rejection; vary the text to stand in for that.
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        forge_provider::ProviderError::Unavailable(format!(
+            "no response from the model — no data for {}s",
+            120 + n
+        ))
+    }
+    #[async_trait::async_trait]
+    impl Provider for OverloadedThenOkProvider {
+        async fn complete(
+            &self,
+            model: &str,
+            _messages: &[Message],
+            _tools: &[ToolSpec],
+            on_event: &mut forge_provider::EventSink<'_>,
+        ) -> Result<forge_provider::ModelResponse, forge_provider::ProviderError> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n < self.fail_first {
+                return Err((self.error)(self.retry_after));
+            }
+            on_event(StreamEvent::Text(model.into()));
+            Ok(forge_provider::ModelResponse {
+                reasoning: String::new(),
+                reasoning_items: Vec::new(),
+                content: model.into(),
+                tool_calls: vec![],
+                usage: forge_types::Usage::default(),
+                quotas: Vec::new(),
+            })
+        }
+    }
+
+    async fn overload_run(
+        fail_first: usize,
+        retry_after_ms: u64,
+        budget_secs: u64,
+        attended: bool,
+    ) -> (
+        Result<String, CoreError>,
+        Vec<PresenterEvent>,
+        std::time::Duration,
+    ) {
+        overload_run_with(
+            gateway_overloaded,
+            fail_first,
+            retry_after_ms,
+            budget_secs,
+            attended,
+        )
+        .await
+    }
+
+    async fn overload_run_with(
+        error: fn(Option<std::time::Duration>) -> forge_provider::ProviderError,
+        fail_first: usize,
+        retry_after_ms: u64,
+        budget_secs: u64,
+        attended: bool,
+    ) -> (
+        Result<String, CoreError>,
+        Vec<PresenterEvent>,
+        std::time::Duration,
+    ) {
+        let provider = Arc::new(OverloadedThenOkProvider {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            fail_first,
+            retry_after: Some(std::time::Duration::from_millis(retry_after_ms)),
+            error,
+        });
+        let router = Arc::new(PinnedRouter {
+            model: "pin::model".into(),
+            fallbacks: vec![],
+        });
+        let (_store, mut session) = fixed_session(provider, router);
+        session.config.mesh.pin_outage_wait_secs = budget_secs;
+        let capture = CapturePresenter {
+            attended,
+            ..CapturePresenter::default()
+        };
+        let events = capture.events.clone();
+        session.presenter = Box::new(capture);
+        let started = std::time::Instant::now();
+        let result = session.run_turn("fix the bug").await.map(|o| o.text);
+        let elapsed = started.elapsed();
+        let events = events.lock().unwrap().clone();
+        (result, events, elapsed)
+    }
+
+    #[tokio::test]
+    async fn repeated_instant_overload_is_retried_not_rejected() {
+        // Terminal-Bench: a gateway answered an identical, instant 503 overload and the turn died
+        // as "its provider rejected it twice". Busy is not refused: retry until it clears.
+        for attended in [true, false] {
+            let (result, events, _) = overload_run(3, 1000, 600, attended).await;
+            assert_eq!(result.unwrap(), "pin::model", "attended={attended}");
+            assert!(
+                events.iter().any(|e| matches!(e, PresenterEvent::Warning(w)
+                    if w.contains("provider busy (503 gateway_overloaded), retrying in"))),
+                "the warning names the real provider reason: {events:?}"
+            );
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, PresenterEvent::Warning(w) if w.contains("rejected"))),
+                "never described as a rejection"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_no_provider_route_is_waited_out_and_announced() {
+        // Terminal-Bench on ModelGateway: `503 No provider route` ended 17 of 63 trials on the
+        // first answer as "model not available on this account".
+        for attended in [true, false] {
+            let (result, events, _) =
+                overload_run_with(no_provider_route, 4, 3000, 600, attended).await;
+            assert_eq!(result.unwrap(), "pin::model", "attended={attended}");
+            let warnings: Vec<&String> = events
+                .iter()
+                .filter_map(|e| match e {
+                    PresenterEvent::Warning(w) if w.contains("no provider route") => Some(w),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                warnings.len(),
+                4,
+                "every wait of 3s or more is announced: {warnings:?}"
+            );
+            assert!(
+                warnings[2].contains(
+                    "provider busy (503 no provider route), retrying in 3s \
+                     (attempt 3, 9s of 10m budget used)"
+                ),
+                "{}",
+                warnings[2]
+            );
+            assert!(!warnings.iter().any(|w| w.contains("isn't available")));
+        }
+    }
+
+    #[tokio::test]
+    async fn exhausted_route_budget_fails_with_the_real_gateway_text() {
+        let (result, _, _) = overload_run_with(no_provider_route, 100, 600, 1, false).await;
+        let text = result.unwrap_err().to_string();
+        assert!(
+            text.contains("provider busy (503 no provider route)")
+                && text.contains("No provider route is available"),
+            "{text}"
+        );
+        assert!(!text.contains("isn't available"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_stalled_provider_announces_every_wait_not_just_the_halfway_point() {
+        let (result, events, _) = overload_run_with(stalled_stream, 2, 0, 600, false).await;
+        assert!(result.is_ok());
+        let first = events
+            .iter()
+            .find_map(|e| match e {
+                PresenterEvent::Warning(w) if w.contains("unreachable") => Some(w.clone()),
+                _ => None,
+            })
+            .expect("the first wait is announced");
+        assert!(
+            first.contains("provider unreachable (no response from the model — no data for 12")
+                && first.contains("(attempt 1, ")
+                && first.contains("s of 10m budget used)"),
+            "{first}"
+        );
+    }
+
+    #[tokio::test]
+    async fn overload_retry_after_sets_the_wait() {
+        let (result, _, elapsed) = overload_run(2, 1500, 600, true).await;
+        assert!(result.is_ok());
+        assert!(
+            elapsed >= std::time::Duration::from_millis(3000),
+            "two Retry-After waits of 1.5s must both be honoured, took {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(8),
+            "Retry-After replaces the 5s blind schedule, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_after_zero_cannot_spin_and_the_warning_is_rate_limited() {
+        let (result, events, elapsed) = overload_run(1000, 0, 4, true).await;
+        let text = result.unwrap_err().to_string();
+        assert!(
+            text.contains("provider busy (503 gateway_overloaded)"),
+            "{text}"
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_secs(3),
+            "a Retry-After of 0 is floored at 1s, took {elapsed:?}"
+        );
+        let busy_warnings = events
+            .iter()
+            .filter(|e| matches!(e, PresenterEvent::Warning(w) if w.contains("provider busy")))
+            .count();
+        assert!(
+            busy_warnings <= 1,
+            "one warning for the first four retries: {busy_warnings}"
+        );
+    }
+
+    #[tokio::test]
+    async fn exhausted_overload_budget_fails_with_the_real_provider_text() {
+        let (result, _, _) = overload_run(100, 600, 1, true).await;
+        let text = result.unwrap_err().to_string();
+        assert!(
+            text.contains("provider busy (503 gateway_overloaded)")
+                && text.contains("Gateway is temporarily busy"),
+            "{text}"
+        );
+        assert!(!text.contains("isn't available"), "{text}");
+    }
+
+    fn connection_refused(_m: &str) -> forge_provider::ProviderError {
+        forge_provider::ProviderError::Unavailable(
+            "could not connect: error sending request for url \
+             (http://127.0.0.1:1/v1/chat/completions): tcp connect error: Connection refused \
+             (os error 111)"
+                .into(),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_connection_is_backed_off_not_called_a_rejection() {
+        // An unreachable provider answers instantly with the same text every time, which is the
+        // shape of a rejection. It failed the turn after one 5s backoff as "its provider rejected
+        // it twice" and told the user to pick another model; nothing had answered at all.
+        let provider = Arc::new(EchoProvider {
+            bad: ["pin::model".to_string()].into_iter().collect(),
+            err: connection_refused,
+        });
+        let router = Arc::new(PinnedRouter {
+            model: "pin::model".into(),
+            fallbacks: vec![],
+        });
+        let (_store, mut session) = fixed_session(provider, router);
+        session.config.mesh.pin_outage_wait_secs = 120;
+        let capture = CapturePresenter {
+            attended: true,
+            ..CapturePresenter::default()
+        };
+        let events = capture.events.clone();
+        session.presenter = Box::new(capture);
+        let started = tokio::time::Instant::now();
+        let err = session
+            .run_turn("fix the bug")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("rejected"), "{err}");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(60),
+            "the pinned budget is spent before the turn gives up, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            events.lock().unwrap().iter().any(|e| matches!(e,
+                PresenterEvent::Warning(w) if w.contains("provider unreachable (could not connect"))),
+            "the wait is announced as an unreachable provider"
+        );
+    }
+
     #[tokio::test]
     async fn pinned_model_fails_fast_on_an_identical_instant_rejection() {
         // Live case (OpenCode Go, 2026-09-02): a model served on a different endpoint answered
@@ -13364,8 +14091,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pinned_outage_backoff_warns_once_at_halfway_then_fails_on_exhaustion() {
-        // A small budget (6s) so the halfway warning and exhaustion are both reachable without a
+    async fn pinned_outage_backoff_announces_the_wait_then_fails_on_exhaustion() {
+        // A small budget (6s) so the announced wait and exhaustion are both reachable without a
         // long real-time sleep: attempt 1's delay (jittered 4-6s off the 5s base) already exceeds
         // 50% of a 6s budget regardless of jitter, and attempt 2's delay (jittered 12-18s off the
         // 15s base) always exceeds whatever budget remains, so exhaustion follows without needing
@@ -13394,10 +14121,13 @@ mod tests {
         let halfway = events
             .iter()
             .filter(|e| {
-                matches!(e, PresenterEvent::Warning(w) if w.contains("provider unreachable") && w.contains("retrying pinned model"))
+                matches!(e, PresenterEvent::Warning(w) if w.contains("provider unreachable") && w.contains("retrying in"))
             })
             .count();
-        assert_eq!(halfway, 1, "the 50%-budget warning must fire exactly once");
+        assert_eq!(
+            halfway, 1,
+            "the one wait that fits the budget is announced once"
+        );
         let exhausted = events
             .iter()
             .filter(|e| matches!(e, PresenterEvent::Warning(w) if w.contains("still unreachable")))
@@ -15990,6 +16720,9 @@ mod tests {
         // server `retry_after`; the wait path has its own test that re-enables it with a tiny reset.
         let mut config = Config::default();
         config.mesh.rate_limit_wait_secs = 0;
+        // The hours-long outage wait is opt-in per test: leaving it on would turn every test that
+        // exhausts a pinned budget into an eight hour sleep.
+        config.mesh.outage_wait_secs = 0;
         Session::start(
             store,
             provider,

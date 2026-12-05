@@ -10,41 +10,47 @@
 // parent has usually stopped rendering this card entirely (permission_prompt
 // went null).
 import React, { useEffect, useRef, useState } from "react";
-import { Platform, StyleSheet, Text, useWindowDimensions, View } from "react-native";
+import { Platform, Pressable, StyleSheet, Text, useWindowDimensions, View } from "react-native";
 import Animated, { FadeOut, useAnimatedStyle, useReducedMotion, withTiming } from "react-native-reanimated";
 
 import { Button } from "../ds/Button";
 import { Card } from "../ds/Card";
 import { CommitIcon } from "../ds/CommitIcon";
+import { Input } from "../ds/Input";
 import { useToast } from "../ds/ToastHost";
 import { haptics } from "../../lib/haptics";
+import { allowInput } from "../../lib/permissionNote";
 import { useHotkey } from "../../lib/shortcuts";
-import { type Diff, type RemoteInput } from "../../lib/ws";
+import { type Diff, type PermissionSuggestion, type RemoteInput } from "../../lib/ws";
 import { durations, easings } from "../../theme/motion";
 import { useTokens } from "../../theme/ThemeProvider";
 import { hexToRgba, space } from "../../theme/tokens";
 import { formatRelativeTime, type as typeScale } from "../../theme/typography";
 import { DiffCard } from "../review/DiffCard";
-import { displayPermissionPrompt } from "../../lib/permissionPrompt";
+import { offersSessionAllow, permissionPromptParts, suggestionCopy } from "../../lib/permissionPrompt";
 
 export interface PermissionCardProps {
   prompt: string;
   diff: Diff | null;
   promptSeq: number;
+  /** A project rule the host offers because this shape was allowed several times here. */
+  suggestion?: PermissionSuggestion | null;
   send: (input: RemoteInput) => boolean;
   onQueueAnswer?: (input: Extract<RemoteInput, { kind: "allow" | "answer" }>) => void;
 }
 
 // A large embedded diff must never push Allow/Deny off-screen (this card sits in a
 // non-scrolling slot above the composer) — cap it at a fraction of the window height with its
-// own internal scroll instead.
-const DIFF_MAX_HEIGHT_RATIO = 0.4;
+// own internal scroll instead. A quarter, not more: the session header, the queued-prompt chips,
+// the slash-command strip and the composer share the same column, and at 0.4 an 800px-tall
+// desktop window pushed the composer below the window edge while a permission was pending.
+const DIFF_MAX_HEIGHT_RATIO = 0.25;
 
 // How long Allow/Deny stay locked waiting for the real unlock (a new `prompt_seq`) before giving
 // up and re-enabling them.
 const ACK_TIMEOUT_MS = 5_000;
 
-export function PermissionCard({ prompt, diff, promptSeq, send, onQueueAnswer }: PermissionCardProps) {
+export function PermissionCard({ prompt, diff, promptSeq, suggestion, send, onQueueAnswer }: PermissionCardProps) {
   const tokens = useTokens();
   const reduced = useReducedMotion();
   const toast = useToast();
@@ -52,6 +58,9 @@ export function PermissionCard({ prompt, diff, promptSeq, send, onQueueAnswer }:
   const [lockedSeq, setLockedSeq] = useState<number | null>(null);
   const [committed, setCommitted] = useState<"allow" | "deny" | null>(null);
   const [queued, setQueued] = useState(false);
+  // One-line reason/instruction the model reads with the tool result (Deny: why; Allow: how).
+  const [noteOpen, setNoteOpen] = useState(false);
+  const [note, setNote] = useState("");
   const ackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Hearth header reads "permission · waiting Ns" — the daemon has no waitingSince field on
@@ -69,6 +78,8 @@ export function PermissionCard({ prompt, diff, promptSeq, send, onQueueAnswer }:
     setLockedSeq(null);
     setCommitted(null);
     setQueued(false);
+    setNoteOpen(false);
+    setNote("");
     const t = Date.now();
     setWaitingSince(t);
     setNow(t);
@@ -99,16 +110,18 @@ export function PermissionCard({ prompt, diff, promptSeq, send, onQueueAnswer }:
   }));
 
   const locked = lockedSeq === promptSeq;
+  const parts = permissionPromptParts(prompt);
 
-  const respond = (yes: boolean) => {
+  const respond = (yes: boolean, scope?: "session" | "rule") => {
     if (locked) return;
     setLockedSeq(promptSeq);
     setCommitted(yes ? "allow" : "deny");
     if (yes) haptics.allow();
     else haptics.deny();
-    if (!send({ kind: "allow", yes, seq: promptSeq })) {
+    const input = allowInput(yes, promptSeq, note, noteOpen, scope);
+    if (!send(input)) {
       if (onQueueAnswer) {
-        onQueueAnswer({ kind: "allow", yes, seq: promptSeq });
+        onQueueAnswer(input);
         setQueued(true);
         return;
       } else {
@@ -146,10 +159,20 @@ export function PermissionCard({ prompt, diff, promptSeq, send, onQueueAnswer }:
       <Card variant="feature" style={{ borderColor: hexToRgba(tokens.danger, 0.35) }}>
         <Animated.View style={dim}>
           <Text style={[typeScale.section, styles.header, { color: tokens.danger }]}>
-            {`permission · ${formatRelativeTime(waitingSince, now)}`}
+            {"permission · "}
+            <Text style={styles.elapsed}>{formatRelativeTime(waitingSince, now)}</Text>
           </Text>
 
-          <Text style={[typeScale.body, { color: tokens.ink }, styles.prompt]}>{displayPermissionPrompt(prompt)}</Text>
+          <Text style={[typeScale.body, { color: tokens.ink }, styles.prompt]}>{parts.question}</Text>
+          {parts.subject ? (
+            <Text
+              selectable
+              numberOfLines={4}
+              style={[typeScale.code, styles.subject, { color: tokens.ink, backgroundColor: tokens.bg2, borderColor: tokens.border }]}
+            >
+              {parts.subject}
+            </Text>
+          ) : null}
 
           {diff?.pending ? (
             <View style={styles.diffSlot}>
@@ -157,7 +180,47 @@ export function PermissionCard({ prompt, diff, promptSeq, send, onQueueAnswer }:
             </View>
           ) : null}
 
+          {noteOpen ? (
+            <Input
+              value={note}
+              onChangeText={setNote}
+              placeholder="Reason for the model (optional)"
+              maxLength={500}
+              autoFocus
+              disabled={locked}
+              returnKeyType="done"
+              blurOnSubmit
+              accessibilityLabel="Reason for the model"
+              testID="permission-note"
+              containerStyle={styles.noteField}
+            />
+          ) : null}
+          {noteOpen ? <Text style={[typeScale.sub, { color: tokens.ink3 }, styles.noteHint]}>Sent with Allow or Deny</Text> : null}
           {queued ? <Text style={[typeScale.sub, { color: tokens.ink3 }]}>will send on reconnect</Text> : null}
+          {suggestion ? (
+            <View style={styles.suggestion}>
+              <Button
+                label={suggestionCopy(suggestion).label}
+                variant="secondary"
+                onPress={() => respond(true, "rule")}
+                disabled={locked}
+                accessibilityLabel={`Always allow ${suggestion.rule} in this project`}
+                testID="permission-accept-rule"
+              />
+              <Text style={[typeScale.sub, { color: tokens.ink3 }, styles.suggestionHint]}>
+                {suggestionCopy(suggestion).detail}
+              </Text>
+            </View>
+          ) : null}
+          {offersSessionAllow(prompt) ? (
+            <Button
+              label="Allow for session"
+              variant="secondary"
+              onPress={() => respond(true, "session")}
+              disabled={locked}
+              style={styles.sessionBtn}
+            />
+          ) : null}
           <View style={styles.actionsRow}>
             <View style={styles.actions}>
               <Button
@@ -177,6 +240,20 @@ export function PermissionCard({ prompt, diff, promptSeq, send, onQueueAnswer }:
                 style={styles.denyBtn}
               />
             </View>
+            <Pressable
+              onPress={() => {
+                if (noteOpen) setNote("");
+                setNoteOpen((open) => !open);
+              }}
+              disabled={locked}
+              accessibilityRole="button"
+              accessibilityState={{ expanded: noteOpen }}
+              accessibilityLabel={noteOpen ? "Hide reason" : "Add a reason"}
+              hitSlop={8}
+              testID="permission-note-toggle"
+            >
+              <Text style={[typeScale.sub, { color: tokens.accent }]}>{noteOpen ? "Hide reason" : "Add reason"}</Text>
+            </Pressable>
             {Platform.OS === "web" ? (
               <Text style={[typeScale.monoMeta, { color: tokens.ink3 }]}>y · n</Text>
             ) : null}
@@ -189,10 +266,24 @@ export function PermissionCard({ prompt, diff, promptSeq, send, onQueueAnswer }:
 
 const styles = StyleSheet.create({
   header: { letterSpacing: 0.6, marginBottom: space.space8 },
+  // The waiting time stays lower-case ("13s", not "13S") inside the upper-case section label.
+  elapsed: { textTransform: "none" },
   prompt: { marginBottom: space.space12 },
+  subject: {
+    marginTop: -space.space4,
+    marginBottom: space.space12,
+    paddingHorizontal: space.space12,
+    paddingVertical: space.space8,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
   diffSlot: { marginBottom: space.space12 },
+  noteField: { marginBottom: space.space4 },
+  noteHint: { marginBottom: space.space12 },
   actionsRow: { flexDirection: "row", alignItems: "center", gap: space.space12 },
   actions: { flex: 1, flexDirection: "row", gap: space.space8 },
   allowBtn: { flex: 1.4 },
   denyBtn: { flex: 1 },
+  sessionBtn: { marginBottom: space.space8 },
+  suggestion: { marginBottom: space.space8 },
+  suggestionHint: { marginTop: space.space4 },
 });

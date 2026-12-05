@@ -78,26 +78,6 @@ pub(crate) enum AssayFormat {
     Sarif,
 }
 
-#[derive(Clone, Copy, ValueEnum, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum FailOnSeverity {
-    Low,
-    Medium,
-    High,
-    Critical,
-}
-
-impl FailOnSeverity {
-    pub(crate) fn matches(self, sev: forge_types::Severity) -> bool {
-        let sev_ord = match sev {
-            forge_types::Severity::Low => FailOnSeverity::Low,
-            forge_types::Severity::Medium => FailOnSeverity::Medium,
-            forge_types::Severity::High => FailOnSeverity::High,
-            forge_types::Severity::Critical => FailOnSeverity::Critical,
-        };
-        sev_ord >= self
-    }
-}
-
 #[path = "args/bench.rs"]
 pub(crate) mod bench_args;
 pub(crate) use bench_args::BenchCmd;
@@ -239,10 +219,26 @@ pub(crate) mod anywhere;
 pub(crate) use anywhere::AnywhereCmd;
 #[path = "args/claude_compat.rs"]
 pub(crate) mod claude_compat;
+#[path = "args/host.rs"]
+pub(crate) mod host;
+#[path = "args/hosts.rs"]
+pub(crate) mod hosts;
 pub(crate) use claude_compat::ClaudeCompat;
+pub(crate) use hosts::HostCmd;
+#[path = "args/severity.rs"]
+pub(crate) mod severity;
+pub(crate) use severity::FailOnSeverity;
 #[path = "args/session_flags.rs"]
 pub(crate) mod session_flags;
 pub(crate) use session_flags::SessionFlags;
+#[path = "args/schedule.rs"]
+pub(crate) mod schedule;
+pub(crate) use schedule::ScheduleCmd;
+#[path = "args/ci.rs"]
+pub(crate) mod ci;
+#[path = "args/notes.rs"]
+pub(crate) mod notes;
+pub(crate) use notes::NotesCmd;
 #[path = "args/stats.rs"]
 pub(crate) mod stats;
 pub(crate) use stats::StatsCmd;
@@ -256,6 +252,12 @@ pub(crate) enum Command {
     /// `--resume <id>` reattaches by id, `--continue` reattaches the most-recent session of this
     /// directory (`--all-dirs`: of any directory), and a bare `--resume` opens the interactive
     /// picker (TUI only).
+    ///
+    /// Permissions: a tool call the mode does not already allow is asked about on the terminal
+    /// (`y`, `a` for always, or no) only when stdin is a terminal. Piped, redirected or
+    /// `--permission-mode dontAsk` runs have no one to ask, so they deny the call (`--verbose`
+    /// prints "denying … non-interactive session") and answer an `ask_user` question with no
+    /// answer. For autonomous tool use pass `--mode accept-edits` or `--mode bypass`.
     Run {
         /// The prompt / task for the agent.
         prompt: Vec<String>,
@@ -303,6 +305,11 @@ pub(crate) enum Command {
         /// publish_local_runs` is on by default, so this is how a single run opts out.
         #[arg(long = "no-publish-to-fleet", conflicts_with = "publish_to_fleet")]
         no_publish_to_fleet: bool,
+        /// Wait out a provider outage (up to `[mesh] outage_wait_secs`, 8h by default) instead of
+        /// failing fast with `end_reason = "provider_down"`. `[mesh] headless_outage_wait = true`
+        /// makes this the default. A `/goal` run always waits.
+        #[arg(long = "wait-for-outage")]
+        wait_for_outage: bool,
         /// After the turn, write what the session consumed (tokens incl. cache splits, calls,
         /// cost, notional cost, wall time) as one JSON object to this path. Implies a local run.
         #[arg(long, value_name = "PATH", conflicts_with = "publish_to_fleet")]
@@ -323,6 +330,9 @@ pub(crate) enum Command {
         /// First message, sent as soon as the session is up; the chat stays open afterwards.
         #[arg(value_name = "PROMPT")]
         prompt: Vec<String>,
+        /// First message as a flag (same as the trailing PROMPT, for launchers).
+        #[arg(long = "prompt", value_name = "TEXT", conflicts_with = "prompt")]
+        prompt_flag: Option<String>,
         /// Use the offline deterministic mock provider.
         #[arg(long)]
         mock: bool,
@@ -343,16 +353,13 @@ pub(crate) enum Command {
         /// Force plain line output instead of the interactive TUI.
         #[arg(long)]
         plain: bool,
-        /// Use the interactive TUI (this is already the default for `chat`; accepted for symmetry
-        /// with `forge run --tui`).
+        /// Use the interactive TUI (the default for `chat`; accepted for symmetry with `run`).
         #[arg(long, conflicts_with = "plain")]
         tui: bool,
-        /// Run the TUI inline in the terminal's native scrollback instead of full-screen.
-        /// Overrides the `[tui] fullscreen` config for this invocation.
+        /// Run the TUI inline in the terminal's scrollback; overrides `[tui] fullscreen`.
         #[arg(long, conflicts_with = "fullscreen")]
         inline: bool,
-        /// Force the full-screen (alternate-screen) TUI, overriding the config. This is the
-        /// default; use `--inline` to opt out.
+        /// Force the full-screen (alternate-screen) TUI, overriding the config (the default).
         #[arg(long)]
         fullscreen: bool,
         /// Pin a specific model or a comma-separated set (e.g. `openai::gpt-4o` or
@@ -361,10 +368,9 @@ pub(crate) enum Command {
         #[arg(long)]
         model: Option<String>,
     },
-    /// Run the headless multi-session daemon: host any number of concurrent sessions,
-    /// driveable from a phone/browser at a STABLE origin (fixed port + persisted token, so the
-    /// installed PWA survives forever). Sessions keep running when every client disconnects;
-    /// create/attach/archive them from the page. See docs/features/remote-control.md.
+    /// Run the headless multi-session daemon: any number of concurrent sessions, driveable from a
+    /// phone/browser at a STABLE origin (fixed port + persisted token). Sessions keep running when
+    /// every client disconnects. `pair`/`clients` manage devices; docs/features/remote-control.md.
     Serve {
         /// Bind loopback only (control from this machine, plain HTTP).
         #[arg(long, conflicts_with_all = ["tunnel", "anywhere"])]
@@ -378,8 +384,11 @@ pub(crate) enum Command {
         /// Deprecated alias for `--tunnel`; managed Forge Anywhere uses `forge anywhere`.
         #[arg(long, hide = true, conflicts_with_all = ["local", "lan", "tunnel"])]
         anywhere: bool,
-        /// Listen port. Defaults to `[remote] port` from config, else 7420. Keep it stable —
-        /// the PWA install is bound to the origin.
+        /// Also publish the daemon on your tailnet with `tailscale serve` and put the MagicDNS
+        /// HTTPS address (a trusted certificate) in the pairing QR.
+        #[arg(long, conflicts_with_all = ["local", "tunnel", "anywhere"])]
+        tailscale: bool,
+        /// Listen port (default `[remote] port`, else 7420). Keep it stable: the PWA is bound to it.
         #[arg(long)]
         port: Option<u16>,
         /// Regenerate the persisted daemon token (revocation: every installed PWA/link dies).
@@ -388,6 +397,13 @@ pub(crate) enum Command {
         /// New sessions use the offline deterministic mock provider (testing).
         #[arg(long)]
         mock: bool,
+        #[command(subcommand)]
+        cmd: Option<mcp::serve::ServeCmd>,
+    },
+    /// Add other machines to your fleet over SSH: install, start the service, pair.
+    Host {
+        #[command(subcommand)]
+        cmd: HostCmd,
     },
     /// Securely reach Forge through the optional managed Anywhere companion.
     Anywhere {
@@ -439,6 +455,15 @@ pub(crate) enum Command {
         #[arg(long, conflicts_with = "project")]
         all: bool,
     },
+    /// IDE mode: review what agents changed, with per-hunk stage and revert (F2 or Esc leaves).
+    Ide {
+        #[arg(long, help = "Project directory (default: here)")]
+        cwd: Option<String>,
+        #[arg(long, help = "Daemon base URL")]
+        url: Option<String>,
+        #[arg(long, help = "Daemon token")]
+        token: Option<String>,
+    },
     /// Plan and dispatch: hand one request to a coordinator session on the running `forge serve`
     /// daemon, which reads the project and proposes a split into work items. Nothing starts until
     /// you approve the split (all of it, or `--only` some items), ask for a revision, or cancel;
@@ -455,6 +480,22 @@ pub(crate) enum Command {
         /// Daemon token. Defaults to the persisted `serve-token` in the config dir (what
         /// `forge serve` reads).
         #[arg(long, global = true)]
+        token: Option<String>,
+    },
+    /// What your sessions did while you were away: how each one ended (finished, failed, waiting
+    /// on you, interrupted, still working), what it spent and whether it has changes to land.
+    Brief {
+        /// How far back to look: 90m, 8h, 2d. A bare number is hours.
+        #[arg(long, default_value = "8h")]
+        since: String,
+        /// Print the daemon's JSON instead of text.
+        #[arg(long)]
+        json: bool,
+        /// Daemon base URL. Defaults to the local daemon's loopback origin.
+        #[arg(long)]
+        url: Option<String>,
+        /// Daemon token. Defaults to the persisted `serve-token` in the config dir.
+        #[arg(long)]
         token: Option<String>,
     },
     /// Send a message to another daemon-hosted (fleet) session's `forge serve` daemon, without
@@ -482,6 +523,80 @@ pub(crate) enum Command {
         #[arg(long)]
         token: Option<String>,
     },
+    /// Ship a finished session in one step: commit its changes with a generated message, push the
+    /// branch (never forced), open the pull request with a generated title and body plus the
+    /// session's provenance, and arm PR Watch in merge mode so Forge merges it when checks pass.
+    /// Stops at the first refusal (detached HEAD, the base branch, a failing commit hook, no write
+    /// access) and says why. Needs the daemon (`forge serve --local`) and a signed-in `gh`.
+    Ship {
+        /// Session id (a unique prefix is accepted) of a session running on the daemon.
+        session: String,
+        /// Pull request title instead of the generated one.
+        #[arg(long)]
+        title: Option<String>,
+        /// Commit message instead of the generated one.
+        #[arg(long, short = 'm')]
+        message: Option<String>,
+        /// Base branch for the pull request (default: the repository's default branch).
+        #[arg(long)]
+        base: Option<String>,
+        /// Open the pull request as a draft.
+        #[arg(long)]
+        draft: bool,
+        /// How PR Watch merges once checks pass.
+        #[arg(long, value_parser = ["squash", "merge", "rebase", "auto"])]
+        method: Option<String>,
+        /// Daemon base URL. Defaults to the local daemon's loopback origin.
+        #[arg(long)]
+        url: Option<String>,
+        /// Daemon token. Defaults to the persisted `serve-token` in the config dir.
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// List this project's GitHub issues, or start a session on one. `--start N` opens a worktree
+    /// session whose first prompt carries the issue (title, body, comments), arms PR Watch for it,
+    /// and tells the agent to open a pull request containing `Fixes #N`. Needs the daemon
+    /// (`forge serve --local`) and a signed-in `gh`.
+    Issues {
+        /// Start a session on this issue number instead of listing.
+        #[arg(long, value_name = "N")]
+        start: Option<u64>,
+        /// With --start or --drain: work in the project checkout instead of a new worktree.
+        #[arg(long)]
+        no_worktree: bool,
+        /// With --start or --drain: PR Watch mode for the session.
+        #[arg(long, value_parser = ["off", "fix", "merge"], default_value = "fix")]
+        watch: String,
+        /// With --start --watch merge: how to merge (squash, merge, rebase, auto).
+        #[arg(long, value_parser = ["squash", "merge", "rebase", "auto"])]
+        method: Option<String>,
+        /// Which issues to list.
+        #[arg(long, value_parser = ["open", "closed", "all"], default_value = "open")]
+        state: String,
+        /// Drain a backlog: start these issues (comma-separated) a few at a time, each like
+        /// `--start`, the next as one finishes. `--watch`, `--method` and `--no-worktree` apply.
+        #[arg(long, value_name = "N,N,...", value_delimiter = ',', conflicts_with_all = ["start", "drain_status", "cancel_drain"])]
+        drain: Vec<u64>,
+        /// With --drain: how many issue sessions run at once (1-8).
+        #[arg(long, value_name = "N", requires = "drain", value_parser = clap::value_parser!(u8).range(1..=8))]
+        parallel: Option<u8>,
+        /// With --drain: stop starting issues once this slice of a subscription window is spent
+        /// (`claude:30%w`, `codex:15%w`, `$5`); starting resumes after the window resets.
+        #[arg(long, value_name = "SPEC", requires = "drain")]
+        budget: Option<String>,
+        /// Show every drain and where each issue stands.
+        #[arg(long, conflicts_with_all = ["start", "cancel_drain"])]
+        drain_status: bool,
+        /// Stop a drain starting more issues (sessions already running are left alone).
+        #[arg(long, value_name = "ID", conflicts_with = "start")]
+        cancel_drain: Option<String>,
+        /// Daemon base URL. Defaults to the local daemon's loopback origin.
+        #[arg(long)]
+        url: Option<String>,
+        /// Daemon token. Defaults to the persisted `serve-token` in the config dir.
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// Run an OpenAI-compatible HTTP endpoint backed by Forge's model mesh — embed Forge as your
     /// app's AI backend. Point any OpenAI-compatible client's `base_url` at `http://<host>:<port>/v1`
     /// and every chat completion is routed through the mesh (tier-based model choice, cross-provider
@@ -503,7 +618,8 @@ pub(crate) enum Command {
         mock: bool,
     },
     /// List past sessions (newest first). Archived sessions are hidden unless asked for; resuming
-    /// one (`forge chat --resume <id>`) or `--unarchive <id>` brings it back.
+    /// one (`forge chat --resume <id>`) or `--unarchive <id>` brings it back. `--delete <id>`
+    /// removes one for good.
     Sessions {
         /// List only archived sessions.
         #[arg(long, conflicts_with = "all")]
@@ -514,6 +630,21 @@ pub(crate) enum Command {
         /// Un-archive this session (id or unique prefix) so it shows in the normal list again.
         #[arg(long, value_name = "ID", conflicts_with_all = ["archived", "all"])]
         unarchive: Option<String>,
+        /// PERMANENTLY delete this session (id or unique prefix): its messages, tool records,
+        /// subagent sessions, usage and snapshots, and its copy on synced devices. Shows what goes
+        /// and asks you to type the short id first. Refuses a session that is open in a terminal,
+        /// running in the daemon, or still owns a worktree, and says what to do instead. The
+        /// database is scrubbed (secure_delete + WAL truncate), not just unlinked.
+        #[arg(long, value_name = "ID", conflicts_with_all = ["archived", "all", "unarchive"])]
+        delete: Option<String>,
+        /// With --delete: skip the confirmation prompt.
+        #[arg(long, requires = "delete")]
+        yes: bool,
+        /// With --delete: also VACUUM the database file afterwards so it shrinks. Needs the daemon
+        /// stopped and no `forge chat` open (it takes exclusive access); the delete itself is
+        /// already scrubbed without it.
+        #[arg(long, requires = "delete")]
+        compact_db: bool,
     },
     /// Replay a past session from the record: one id prints its turn-by-turn transcript
     /// (model, tokens, cost, time per turn); two ids diff their summaries.
@@ -539,6 +670,10 @@ pub(crate) enum Command {
         /// PEM keys, Bearer …) and `password=…`-style values as `[redacted]`.
         #[arg(long)]
         no_redact: bool,
+        /// Search the session's whole history for these words instead of replaying it, folded
+        /// (compacted-away) messages included. Prints ranked hits with their seq. Single id only.
+        #[arg(long, value_name = "WORDS", conflicts_with_all = ["html", "rerun"])]
+        search: Option<String>,
     },
     /// The counterfactual: branch a past session BEFORE turn N — every earlier turn held
     /// verbatim as fixed context — and re-ask that one prompt, optionally on a different model.
@@ -615,6 +750,21 @@ pub(crate) enum Command {
         /// Remove an entry added by `--disable`, letting the mesh route to it again, then exit.
         #[arg(long, value_name = "MODEL_OR_PROVIDER")]
         enable: Option<String>,
+        /// Print a report card per model: how each one did FOR YOU over the last `--days` days
+        /// (calls, share that completed, failed, failed over, median latency and cost, tool-error
+        /// rate) beside its benchmark score. Reads only counts from the local store, then exits.
+        #[arg(long)]
+        report: bool,
+        /// With `--report`, limit to sessions in a repository (default: the current directory
+        /// when given without a value; omit the flag for all repos).
+        #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = ".", requires = "report")]
+        repo: Option<String>,
+        /// With `--report`, how many trailing days to cover.
+        #[arg(long, default_value_t = 30, requires = "report")]
+        days: u32,
+        /// With `--report`, emit JSON instead of the table.
+        #[arg(long, requires = "report")]
+        json: bool,
     },
     /// Explain how the mesh routes — classification, scored candidates, quota pressure, the
     /// conservation roll, and the final pick. With a PROMPT, explains that prompt; without one,
@@ -635,14 +785,22 @@ pub(crate) enum Command {
         smoke: bool,
     },
     /// Show measured model benchmark scores (Artificial Analysis, ADR-0011) and how well they
-    /// cover the discovered catalog. `--refresh` forces a re-fetch (needs ARTIFICIALANALYSIS_API_KEY
-    /// or `forge auth artificialanalysis`).
+    /// cover the discovered catalog. No key needed: scores come from the published Forge mirror,
+    /// or your own key (ARTIFICIALANALYSIS_API_KEY or `forge auth artificialanalysis`) when set.
+    /// `--refresh` forces a re-fetch.
     ///
     /// See also: `forge models` (the discovered catalog + per-tier picks) and `forge mesh`
     /// (how those scores drive routing for a specific prompt).
     Benchmarks {
         #[arg(long)]
         refresh: bool,
+        /// Publisher use: fetch the feed with the key in the environment and write the Forge
+        /// mirror document to PATH instead of showing scores.
+        #[arg(long, hide = true, value_name = "PATH")]
+        export_mirror: Option<std::path::PathBuf>,
+        /// With `--export-mirror`: the previously published document, to reject a truncated feed.
+        #[arg(long, hide = true, value_name = "PATH", requires = "export_mirror")]
+        previous: Option<std::path::PathBuf>,
     },
     /// Manage local LLMs (Ollama): detect specs, install/run a Gemma model that fits, list/start.
     Local {
@@ -651,14 +809,26 @@ pub(crate) enum Command {
     },
     /// Diagnose your setup — config, providers/keys, CLI bridges, Ollama, git, terminal — with
     /// actionable fixes. Paste its output into bug reports. Exits non-zero if anything is broken.
-    Doctor,
+    Doctor {
+        /// Update outdated agent CLIs (claude, codex, agy) by running each vendor's own updater.
+        #[arg(long)]
+        fix: bool,
+    },
+    /// Automatic error reports: see exactly what would be sent, what was sent, switch the mode,
+    /// or report a problem yourself. Reports never contain prompts, replies, code, paths or keys.
+    Report(crate::report_args::ReportArgs),
     /// Update Forge to the latest release. A standalone binary install (curl/zip) is replaced in
     /// place; Homebrew/cargo installs print the right upgrade command. `--check` only reports.
     Update {
         /// Only check whether a newer release exists; download/replace nothing.
         #[arg(long)]
         check: bool,
+        /// Put back the build the last update replaced (a standalone install keeps it beside the
+        /// binary as `forge.prev`). Running it again undoes the rollback.
+        #[arg(long, conflicts_with = "check")]
+        rollback: bool,
     },
+    Backup(host::BackupArgs),
     /// Internal: run Forge's tool registry as an MCP server (spawned by the CLI bridge so
     /// claude/codex use Forge's tools under Forge's permission gate). Defaults to stdio; pass
     /// `--transport http --bind <addr>` to serve over streamable-HTTP for remote orchestration
@@ -736,6 +906,12 @@ pub(crate) enum Command {
     },
     #[command(subcommand, about = "Attach Forge to a logged-in browser")]
     Browser(crate::browser_args::BrowserOp),
+    /// Pull requests Forge is watching. `forge prs queue` shows the merge queue: which PR lands
+    /// next, which wait behind it, and which were handed back to their session. Needs the daemon.
+    Prs {
+        #[command(subcommand)]
+        op: PrsOp,
+    },
     /// Git worktrees — what they cost on disk, and reclaiming the ones that are safe to remove.
     Worktree {
         #[command(subcommand)]
@@ -807,6 +983,15 @@ pub(crate) enum Command {
         #[command(subcommand)]
         action: SelfMcpAction,
     },
+    /// The repository's own CI, run locally: `forge ci plan` lists what would run (and what is
+    /// skipped, with the reason), `forge ci run` runs it. Overrides live in `.forge/ci.toml`.
+    Ci(ci::CiArgs),
+    /// The project's scratchpad and to-do list: `forge notes`, `add`, `done`, `rm`, `pad`. The
+    /// same notes the desktop, web and mobile Notes surface and the TUI `/notes` overlay edit.
+    Notes {
+        #[command(subcommand)]
+        cmd: Option<NotesCmd>,
+    },
     /// Register/list/remove recurring tasks that fire `forge run` on a native OS timer (systemd
     /// on Linux, launchd on macOS, Task Scheduler on Windows) — the headless analog to
     /// `/loop`/`/goal`. With no subcommand, lists registered schedules.
@@ -830,6 +1015,12 @@ pub(crate) enum Command {
         #[command(subcommand)]
         cmd: Option<QueueCmd>,
     },
+    /// Inspect `/goal` runs recorded by the daemon. `forge goal show [SESSION]` prints the
+    /// validation contract table (assertion, pass/fail, proof) of a `--contract` goal.
+    Goal {
+        #[command(subcommand)]
+        cmd: GoalCmd,
+    },
     /// The model scoreboard for this repo: wins/losses and the resulting routing boost per
     /// model, learned from `/duel` arenas and `forge queue run --shadow` passes.
     Scoreboard,
@@ -838,6 +1029,30 @@ pub(crate) enum Command {
     Stats {
         #[command(subcommand)]
         cmd: StatsCmd,
+    },
+
+    /// How turns ended: counts by end reason and the last turns that did not finish
+    /// (`final_answer`, `stalled`, `provider_error`, `interrupted`, ...). `--backfill` classifies
+    /// history from before turns were recorded; it prints unless `--write` is given.
+    Turns {
+        /// Look back this far (`7d`, `12h`, `30m`).
+        #[arg(long, default_value = "7d")]
+        since: String,
+        /// Only this session (id or unique prefix).
+        #[arg(long)]
+        session: Option<String>,
+        /// How many unfinished turns to list.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+        /// Classify historical turns from the transcript (shape only).
+        #[arg(long)]
+        backfill: bool,
+        /// With `--backfill`: store the result instead of printing it.
+        #[arg(long, requires = "backfill")]
+        write: bool,
     },
 
     /// A 2-minute guided tour of Forge — what it does and the commands to try, no API keys
@@ -867,90 +1082,6 @@ pub(crate) enum Command {
         #[command(subcommand)]
         op: VoiceOp,
     },
-}
-
-/// `forge dispatch` subcommands. Every dispatch id accepts a unique prefix.
-#[derive(Subcommand)]
-pub(crate) enum DispatchCmd {
-    /// Start a dispatch: a coordinator session reads the project and proposes how to split the
-    /// request. Review it with `forge dispatch show` or on `forge board`.
-    Start {
-        /// The request, as one quoted argument.
-        prompt: String,
-        /// Project directory. Defaults to the current directory.
-        #[arg(long)]
-        cwd: Option<std::path::PathBuf>,
-        /// Run every item in the project directory itself instead of a git worktree of its own
-        /// (items must then not edit the same files). Needed outside a git repository.
-        #[arg(long)]
-        no_worktree: bool,
-        /// Permission mode of the item sessions (default: accept-edits).
-        #[arg(long, value_enum)]
-        mode: Option<DispatchModeArg>,
-        /// How many item sessions may run at once (1-8, default 4).
-        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=8))]
-        parallel: Option<u32>,
-        /// The most items the coordinator may propose (1-12, default 8).
-        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=12))]
-        max_items: Option<u32>,
-        /// Model for the coordinator session only; item sessions route as usual.
-        #[arg(long)]
-        model: Option<String>,
-    },
-    /// List dispatches, newest first: status, finished/total items, age, and the request.
-    List,
-    /// Show a dispatch: the request, the proposed split, and each item's state and session.
-    Show {
-        /// Dispatch id (a unique prefix is accepted).
-        id: String,
-    },
-    /// Approve the proposed split and start it.
-    Approve {
-        /// Dispatch id (a unique prefix is accepted).
-        id: String,
-        /// Approve only these item numbers, e.g. `1,3`. An item that depends on one left out
-        /// does not start either.
-        #[arg(long)]
-        only: Option<String>,
-    },
-    /// Ask the coordinator for a different split before anything starts.
-    Revise {
-        /// Dispatch id (a unique prefix is accepted).
-        id: String,
-        /// What should change, in one quoted argument.
-        feedback: String,
-    },
-    /// Cancel a dispatch: nothing new starts; sessions already running keep running.
-    Cancel {
-        /// Dispatch id (a unique prefix is accepted).
-        id: String,
-    },
-    /// Merge every finished item back into the project, in item order, one commit each on the
-    /// current branch. Stops at the first conflict; earlier merges stay committed.
-    Merge {
-        /// Dispatch id (a unique prefix is accepted).
-        id: String,
-    },
-}
-
-/// Permission mode of a dispatch's item sessions — `forge_types::PermissionMode` minus plan, which
-/// would leave every item unable to do its work.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub(crate) enum DispatchModeArg {
-    Default,
-    AcceptEdits,
-    Bypass,
-}
-
-impl DispatchModeArg {
-    /// The `mode` value `POST /api/dispatch` accepts.
-    pub(crate) fn wire(self) -> &'static str {
-        match self {
-            DispatchModeArg::Default => "default",
-            DispatchModeArg::AcceptEdits => "accept-edits",
-            DispatchModeArg::Bypass => "bypass",
-        }
-    }
 }
 
 #[derive(Subcommand)]
@@ -1030,219 +1161,6 @@ pub(crate) enum SelfMcpAction {
 }
 
 #[derive(Subcommand)]
-pub(crate) enum SkillCmd {
-    /// Install a skill pack from a GitHub repository (owner/repo[@ref]) or HTTPS URL.
-    ///
-    /// Fetches every `.md` file from the repo root (or a `skills/` subdir if one exists) and
-    /// writes them into the user skills directory (`~/.config/forge/skills/`).
-    ///
-    /// See also: `forge plugin install` is the canonical, marketplace-aware pack installer
-    /// (`forge plugin install owner/repo [--marketplace <name>]`); this `skill install` is the
-    /// simpler GitHub/URL fetcher. Both land packs in the same skills directory.
-    ///
-    /// Examples:
-    ///   forge skill install anthropics/forge-skills
-    ///   forge skill install anthropics/forge-skills@main
-    Install {
-        /// GitHub `owner/repo[@ref]` shorthand or a full HTTPS URL.
-        url: String,
-    },
-    /// Distil a past session's transcript into a reusable Forge skill.
-    ///
-    /// Reads the persisted transcript of SESSION_ID, calls a cheap model to synthesise a
-    /// SKILL.md (a generalised, reusable methodology), and writes it where Forge discovers skills.
-    /// The new skill is immediately invokable in future sessions.
-    ///
-    /// Examples:
-    ///   forge skill from-session abc123
-    ///   forge skill from-session abc123 --name refactor-workflow --scope project
-    FromSession {
-        /// Session id (or unambiguous prefix) — see `forge sessions`.
-        session_id: String,
-        /// Override the skill slug (kebab-case, e.g. `refactor-workflow`).
-        /// Derived from the session's first user prompt when absent.
-        #[arg(long)]
-        name: Option<String>,
-        /// Where to write the skill: `user` (default), `project`, or `local` (`.forge/skills/`).
-        #[arg(long, default_value = "user")]
-        scope: Scope,
-    },
-    /// Export this machine's Forge skills, commands, and agents to a portable directory — the
-    /// inverse of `forge import`. Writes `<dest>/commands`, `<dest>/skills`, `<dest>/agents` in the
-    /// same layout import reads, so the bundle can be copied to another machine or shared. Existing
-    /// files in the destination are kept (never overwritten).
-    ///
-    /// Examples:
-    ///   forge skill export ./my-forge-skills
-    ///   forge skill export /tmp/bundle --scope project
-    Export {
-        /// Destination directory (created if absent).
-        dest: std::path::PathBuf,
-        /// Which scope to export: `user`, `project`, or `all` (default — the effective merged set).
-        #[arg(long, default_value = "all")]
-        scope: ExportScope,
-    },
-    /// Load a Forge bundle (a directory produced by `forge skill export`) into your skills —
-    /// the inverse of export, closing the round-trip. Alias: `load`.
-    ///
-    /// NOT to be confused with `forge import` (which pulls commands/skills from ANOTHER AI CLI —
-    /// Claude Code, Codex, Cursor, Aider); `forge skill import` loads a Forge-native bundle.
-    /// Reads `<src>/{commands,skills,agents}` and merges them via the real catalog readers
-    /// (malformed files skipped + warned); anything already present is kept, never overwritten.
-    ///
-    /// Examples:
-    ///   forge skill import ./my-forge-skills
-    ///   forge skill load /tmp/bundle --scope project
-    #[command(alias = "load")]
-    Import {
-        /// Source bundle directory (as written by `forge skill export`).
-        src: std::path::PathBuf,
-        /// Where to import: `user` (default), `project`, or `local` (`.forge/`).
-        #[arg(long, default_value = "user")]
-        scope: Scope,
-    },
-    /// Re-run path and binary normalization on all installed skills and commands in-place:
-    /// replaces legacy `~/.claude/` paths and `claude`/`codex` command references with their
-    /// Forge equivalents. Safe to run multiple times — only writes files that actually changed.
-    ///
-    /// Examples:
-    ///   forge skill normalize
-    ///   forge skill normalize --scope project
-    Normalize {
-        /// Which skills to normalize: `user` (default) or `project`/`local` (`.forge/`).
-        #[arg(long, value_enum)]
-        scope: Option<Scope>,
-        /// Legacy alias for `--scope project` (hidden; kept for back-compat).
-        #[arg(long, hide = true, conflicts_with = "scope")]
-        project: bool,
-    },
-    /// Re-fetch installed skill packs and update them in place, using the source recorded in the
-    /// lockfile (`~/.config/forge/installed-skills.toml`). With NAME, update only that pack;
-    /// without, update every recorded pack. Honors the pinned `@ref`/tag from install time.
-    ///
-    /// Examples:
-    ///   forge skill update
-    ///   forge skill update my-pack
-    Update {
-        /// Installed pack name to update (omit to update all).
-        name: Option<String>,
-    },
-}
-
-#[derive(Clone, Copy, ValueEnum, PartialEq, Eq)]
-pub(crate) enum ExportScope {
-    User,
-    Project,
-    All,
-}
-
-#[derive(Subcommand)]
-pub(crate) enum GitCmd {
-    /// Install the `prepare-commit-msg` git hook that strips Claude/Codex co-author lines and
-    /// adds `Co-Authored-By: Forge <forge@adulari.dev>`. Works in linked worktrees and submodules,
-    /// keeps (and chains) an existing hook, and reports `core.hooksPath` instead of ignoring it. Requires `[git] coauthor = true` in
-    /// `.forge/config.toml` (or pass `--force` to install regardless).
-    Setup {
-        /// Install the hook even if `[git] coauthor` is not set in config.
-        #[arg(long)]
-        force: bool,
-    },
-    /// Print the hook script, for calling from your own hook when `core.hooksPath` is set.
-    Hook,
-}
-
-#[derive(Subcommand)]
-pub(crate) enum WorktreeOp {
-    /// Every worktree with source and build-artifact sizes reported separately, age, branch, and
-    /// merged/dirty/live state — worst offender first.
-    List,
-    /// Remove the worktrees that are provably safe: a stale registration, or a branch merged into
-    /// the default branch with a clean tree, no unpushed commits, and no live session. Everything
-    /// else is listed with the reason it was kept. Dry run unless `--yes`.
-    Reclaim {
-        /// Actually delete. Without this nothing is removed.
-        #[arg(long)]
-        yes: bool,
-        /// Also prune stale Cargo `target/` directories, including from worktrees being kept.
-        #[arg(long)]
-        artifacts: bool,
-        /// Require this many quiet hours since the newest artifact modification.
-        #[arg(long, default_value_t = 24)]
-        artifact_min_age_hours: u64,
-    },
-}
-
-#[derive(Subcommand)]
-pub(crate) enum LatticeOp {
-    /// (Re)index the working directory into the graph — incremental by file content hash.
-    Update {
-        /// Root to index (default: current directory).
-        path: Option<String>,
-        /// Index the root even though it exceeds the indexable-file ceiling. Does not unlock the
-        /// home/system directory — that root is never indexable.
-        #[arg(long)]
-        force: bool,
-    },
-    /// List every repository root that has rows in the index, flagging roots whose directory is
-    /// gone. The store is shared across projects, so a mistaken root (a home directory, a deleted
-    /// scratch clone) lingers here until pruned.
-    Roots,
-    /// Delete an indexed root — its files, symbols, edges and references — and optionally reclaim
-    /// the freed disk with VACUUM.
-    Prune {
-        /// Root to remove (as printed by `forge lattice roots`).
-        root: Option<String>,
-        /// Remove every root whose directory no longer exists on disk.
-        #[arg(long)]
-        stale: bool,
-        /// Rebuild the database file afterwards to actually return the space to the filesystem.
-        /// Requires exclusive access and temporarily needs free space of the database's own size.
-        #[arg(long)]
-        vacuum: bool,
-    },
-    /// Find symbols by name (case-insensitive); prints kind, location, and signature.
-    Query {
-        /// Symbol name or fragment.
-        query: String,
-    },
-    /// Blast radius: everything that references a symbol (transitively) — "what breaks if I change X".
-    Impact {
-        /// Symbol name.
-        symbol: String,
-        /// Confine the blast radius to a repo-relative path prefix (e.g. `crates/forge-core`), so a
-        /// symbol that exists in several crates doesn't mix their references together.
-        #[arg(long)]
-        scope: Option<String>,
-    },
-    /// Shortest call/reference chain of symbol names from A to B.
-    Path {
-        /// Source symbol name.
-        from: String,
-        /// Target symbol name.
-        to: String,
-    },
-    /// Decision provenance: who last changed a symbol's definition, when, and in which commit.
-    Why {
-        /// Symbol name.
-        symbol: String,
-    },
-    /// Compute + store embeddings for nodes lacking them (semantic retrieval). Uses the
-    /// `[lattice.embeddings]` backend (ollama by default). Runs automatically on startup when
-    /// embeddings are enabled — this is the manual trigger / one-off.
-    Embed,
-    /// Show index counts (files, symbols, edges, refs).
-    Status,
-    /// Print a compact, importance-ranked overview of the repo's key definitions, grouped by file
-    /// (aider-style repo-map). Selection is by PageRank so high-centrality symbols appear first;
-    /// within each file symbols are shown in source order. Output is token-budgeted.
-    Map {
-        /// Token budget for the map (default: 2000). Larger = more symbols shown.
-        #[arg(long, short = 'b')]
-        budget: Option<usize>,
-    },
-}
-
-#[derive(Subcommand)]
 pub(crate) enum MemoryCmd {
     /// Add a memory by hand.
     Add {
@@ -1264,43 +1182,6 @@ pub(crate) enum MemoryCmd {
     },
     /// Delete every memory in the scope.
     Clear,
-}
-
-#[derive(Subcommand)]
-pub(crate) enum ScheduleCmd {
-    /// Register a recurring task and install the native OS timer that fires it. Exactly one of
-    /// `--every` / `--at` / `--cron` selects the schedule.
-    ///
-    /// Examples:
-    ///   forge schedule add "check the deploy" --every 30m
-    ///   forge schedule add "morning standup summary" --at 09:00
-    Add {
-        /// The prompt / task each tick runs (quote it).
-        task: Vec<String>,
-        /// Fire on a fixed interval: `<N><unit>` with unit s/m/h/d, e.g. `30m`, `1h`, `1d`.
-        #[arg(long, conflicts_with_all = ["at", "cron"])]
-        every: Option<String>,
-        /// Fire once a day at this local time (`HH:MM`).
-        #[arg(long, conflicts_with_all = ["every", "cron"])]
-        at: Option<String>,
-        /// Raw OS-native calendar expression (systemd `OnCalendar=` syntax on Linux; not
-        /// supported on macOS/Windows).
-        #[arg(long, conflicts_with_all = ["every", "at"])]
-        cron: Option<String>,
-        /// Permission mode passed to each `forge run` tick (e.g. `bypass`, `accept-edits`).
-        #[arg(long)]
-        mode: Option<String>,
-        /// Pin a specific model for each tick.
-        #[arg(long)]
-        model: Option<String>,
-    },
-    /// List registered schedules.
-    List,
-    /// Uninstall a schedule's OS timer and delete it (id or unambiguous prefix).
-    Remove {
-        /// Schedule id, or a prefix of one (see `forge schedule list`).
-        id: String,
-    },
 }
 
 #[derive(Subcommand)]
@@ -1345,61 +1226,10 @@ pub(crate) enum ServiceCmd {
     Stop,
     /// Restart the installed service.
     Restart,
+    Logs(host::LogsArgs),
     /// Emit the daemon-failure notification. Invoked by the unit's `OnFailure=`, not by hand.
     #[command(hide = true)]
     Alert,
-}
-
-#[derive(Subcommand)]
-pub(crate) enum QueueCmd {
-    /// Queue a task for the next drain.
-    ///
-    /// Examples:
-    ///   forge queue add "migrate the auth module to the new API" --budget 2.50
-    ///   forge queue add "add integration tests for billing" --mode bypass
-    Add {
-        /// The task each drained run works on (quote it).
-        task: Vec<String>,
-        /// Kill the run when its session cost crosses this USD cap (partial work is kept on the
-        /// branch, marked `over-budget`).
-        #[arg(long, value_name = "USD")]
-        budget: Option<f64>,
-        /// Permission mode for the run (default `accept-edits` — the worktree is the sandbox).
-        #[arg(long)]
-        mode: Option<String>,
-        /// Pin a specific model for the run.
-        #[arg(long)]
-        model: Option<String>,
-    },
-    /// List queued and drained tasks.
-    List,
-    /// Remove a task (id or unambiguous prefix). A running task refuses.
-    Remove {
-        /// Queue task id, or a prefix of one (see `forge queue list`).
-        id: String,
-    },
-    /// Drain this project's pending tasks now — one isolated worktree + result branch per task.
-    /// Point a `forge schedule` timer at this for the overnight autopilot.
-    Run {
-        /// Run the assay gate on each result diff; tasks with findings at or above this
-        /// severity are marked `gated` (their branch is still kept). Values: low|medium|high.
-        #[arg(long, value_name = "SEVERITY")]
-        gate: Option<FailOnSeverity>,
-        /// Drain at most this many tasks.
-        #[arg(long)]
-        max: Option<usize>,
-        /// Forward --mock to each run (offline deterministic provider; for tests/demos).
-        #[arg(long)]
-        mock: bool,
-        /// After each task that finishes `done`, re-run it on a free/subscription model
-        /// (credit-mode strict — a shadow never spends paid credit) in a throwaway worktree,
-        /// and record whether it kept up into the per-repo routing boosts `/duel` feeds.
-        /// See `forge scoreboard`.
-        #[arg(long)]
-        shadow: bool,
-    },
-    /// The morning digest: outcomes, branches, costs, and replay pointers, most recent first.
-    Report,
 }
 
 #[path = "args/import.rs"]
@@ -1408,7 +1238,8 @@ pub(crate) use import::ImportSource;
 
 #[path = "args/mcp.rs"]
 pub(crate) mod mcp;
-pub(crate) use mcp::{McpCmd, ServeTransportArg};
+#[allow(unused_imports)] // used by the binary, not the completions facade
+pub(crate) use mcp::{ControlCmd, McpCmd, ServeTransportArg};
 
 #[path = "args/plugins.rs"]
 pub(crate) mod plugins;
@@ -1462,3 +1293,39 @@ impl From<Mode> for forge_types::PermissionMode {
         }
     }
 }
+
+#[derive(Subcommand)]
+pub(crate) enum GoalCmd {
+    /// Print a goal's state and its validation contract: each assertion, pass or fail, and the
+    /// proof (the tail of the check's output). Without a session, the newest goal on record.
+    Show {
+        /// Session id or unique prefix.
+        session: Option<String>,
+        /// Print the stored record as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[path = "args/dispatch.rs"]
+pub(crate) mod dispatch;
+#[allow(unused_imports)] // used by the binary, not the completions facade
+pub(crate) use dispatch::{DispatchCmd, DispatchModeArg};
+
+#[path = "args/skill.rs"]
+pub(crate) mod skill;
+#[allow(unused_imports)] // used by the binary, not the completions facade
+pub(crate) use skill::{ExportScope, SkillCmd};
+
+#[path = "args/vcs.rs"]
+pub(crate) mod vcs;
+#[allow(unused_imports)] // used by the binary, not the completions facade
+pub(crate) use vcs::{GitCmd, PrsOp, QueueAction, QueueTarget, ReviewArgs, WorktreeOp};
+
+#[path = "args/lattice.rs"]
+pub(crate) mod lattice;
+pub(crate) use lattice::LatticeOp;
+
+#[path = "args/queue.rs"]
+pub(crate) mod queue;
+pub(crate) use queue::QueueCmd;

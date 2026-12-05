@@ -536,6 +536,7 @@ fn question_form_renders_tabs_checkboxes_other_and_note_rows() {
             header: "Scope".into(),
             multi: true,
             allow_note: true,
+            requires_human: false,
             ..forge_types::Question::single(
                 "Which features go in the MVP?",
                 &[opt("Auth", ""), opt("Billing", "stripe"), opt("Search", "")],
@@ -582,6 +583,79 @@ fn question_form_renders_tabs_checkboxes_other_and_note_rows() {
     assert!(!app.awaiting_question());
     let sb = flush_text(&mut app);
     assert!(sb.contains("Auth, Search — note: later"), "{sb}");
+}
+
+#[test]
+fn a_secret_question_masks_the_field_and_the_scrollback_record() {
+    let mut app = App::default();
+    app.open_form(vec![forge_types::Question {
+        header: "Token".into(),
+        secret: true,
+        allow_note: false,
+        requires_human: false,
+        ..forge_types::Question::single("API token for the deploy server", &[], true)
+    }]);
+    for c in "hunter2".chars() {
+        app.form_key(KeyKind::Char(c));
+    }
+    let typing = screen_wh(&app, 90, LIVE_H);
+    println!("{typing}");
+    assert!(
+        !typing.contains("hunter2"),
+        "secret leaked while typing: {typing}"
+    );
+    assert!(
+        typing.contains("\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}"),
+        "{typing}"
+    );
+    match app.form_key(KeyKind::Enter) {
+        Some(crate::FormOutcome::Submit(a)) => assert_eq!(a[0].other.as_deref(), Some("hunter2")),
+        other => panic!("{other:?}"),
+    }
+    let record = flush_text(&mut app);
+    assert!(
+        !record.contains("hunter2"),
+        "secret reached scrollback: {record}"
+    );
+    assert!(record.contains("hidden"), "{record}");
+}
+
+#[test]
+fn an_answered_question_leaves_a_faint_two_row_record() {
+    let mut app = App::default();
+    let opt = |l: &str, d: &str| QChoice {
+        label: l.into(),
+        description: d.into(),
+    };
+    app.open_form(vec![forge_types::Question {
+        header: "Database".into(),
+        ..forge_types::Question::single(
+            "Which database should sessions use?",
+            &[opt("Postgres", "recommended"), opt("SQLite", "single file")],
+            true,
+        )
+    }]);
+    app.form_key(KeyKind::Char('1'));
+    app.form_key(KeyKind::Enter);
+    let rows: Vec<String> = app
+        .drain_flush()
+        .iter()
+        .map(|l| {
+            l.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        })
+        .collect();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        rows[0].contains("Database") && rows[0].contains("Which database should sessions use?"),
+        "{rows:?}"
+    );
+    assert!(
+        rows[1].contains("Postgres") && rows[1].contains("recommended"),
+        "the chosen label and its description sit on the second row: {rows:?}"
+    );
 }
 
 #[test]
@@ -868,6 +942,30 @@ mod blocks {
     }
 
     #[test]
+    fn an_offered_rule_is_the_fifth_choice_with_its_exact_text_and_key() {
+        let mut app = App::default();
+        app.open_permission("shell", "Shell");
+        let plain = screen_rows(&app, 120, 28).join("\n");
+        assert!(!plain.contains("Always allow in this project"), "{plain}");
+        app.set_permission_suggestion(Some(crate::RuleSuggestion {
+            rule: "cargo test *".into(),
+            allows: 3,
+        }));
+        for (w, h) in [(120u16, 28u16), (60, 24)] {
+            let text = screen_rows(&app, w, h).join("\n");
+            assert!(text.contains("5  "), "{w}x{h}: {text}");
+            assert!(text.contains("`cargo test *`"), "{w}x{h}: {text}");
+            assert!(text.contains("3 "), "{w}x{h}: {text}");
+        }
+        let wide = screen_rows(&app, 120, 28).join("\n");
+        assert!(
+            wide.contains("You've allowed `cargo test *` 3× here. Always allow in this project?"),
+            "{wide}"
+        );
+        assert!(wide.contains("r always allow this rule"), "{wide}");
+    }
+
+    #[test]
     fn this_session_is_the_fourth_choice_and_tab_opens_a_note_row() {
         let mut app = App::default();
         app.open_permission("write_file", "Write");
@@ -1139,6 +1237,32 @@ mod blocks {
         app.accept_at_path();
         assert_eq!(app.input, "look at @src/lib.rs ");
         assert!(!app.at_picker.open);
+    }
+
+    #[test]
+    fn a_session_mention_with_a_spaced_name_is_braced_and_the_fixed_ones_are_plain() {
+        let mut app = App::default();
+        app.input = "see @ses".into();
+        app.input_cursor = app.input.len();
+        app.at_picker.open_with(
+            "ses",
+            ["terminal", "session:auth fix"].map(String::from).to_vec(),
+        );
+        app.at_picker.selected = 0;
+        assert_eq!(
+            app.at_picker.selected_path().as_deref(),
+            Some("session:auth fix")
+        );
+        app.accept_at_path();
+        assert_eq!(app.input, "see @session:{auth fix} ");
+
+        let mut app = App::default();
+        app.input = "and @term".into();
+        app.input_cursor = app.input.len();
+        app.at_picker
+            .open_with("term", vec!["terminal".to_string()]);
+        app.accept_at_path();
+        assert_eq!(app.input, "and @terminal ");
     }
 
     #[test]

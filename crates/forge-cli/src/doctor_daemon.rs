@@ -38,11 +38,32 @@ impl DaemonVersion {
     }
 }
 
+/// The `--port` the unit's `ExecStart` passes, if any.
+pub(crate) fn unit_port(unit: &str) -> Option<u16> {
+    let cmd = unit
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("ExecStart="))?;
+    let mut words = cmd.split_whitespace();
+    while let Some(word) = words.next() {
+        if word == "--port" {
+            return words.next()?.trim_matches('"').parse().ok();
+        }
+        if let Some(port) = word.strip_prefix("--port=") {
+            return port.trim_matches('"').parse().ok();
+        }
+    }
+    None
+}
+
 /// The absolute path `ExecStart` launches, if the unit names one.
 fn unit_exec_start(unit: &str) -> &str {
     unit.lines()
         .find_map(|l| l.trim().strip_prefix("ExecStart="))
-        .and_then(|cmd| cmd.split_whitespace().next())
+        .and_then(|cmd| match cmd.strip_prefix('"') {
+            // Units written since the path is quoted (it may contain spaces).
+            Some(quoted) => quoted.split('"').next(),
+            None => cmd.split_whitespace().next(),
+        })
         .unwrap_or_default()
 }
 
@@ -172,6 +193,15 @@ pub(crate) fn unit_drift_checks_at(
         ));
     }
 
+    if unit.contains("Restart=on-failure") {
+        out.push(check(
+            Status::Warn,
+            "daemon unit",
+            "restarts only on failure — a SIGTERM or OOM-adjacent clean exit leaves the daemon down",
+            Some("`forge service install` to re-render the unit with Restart=always"),
+        ));
+    }
+
     // ExecStart pins an absolute path. Install Forge somewhere else afterwards (brew, cargo) and
     // systemd keeps launching the OLD binary, so `forge --version` in a terminal can disagree with
     // what the daemon is actually running, with nothing anywhere saying so.
@@ -238,6 +268,43 @@ mod tests {
     }
 
     #[test]
+    fn a_restart_on_failure_unit_is_flagged() {
+        let unit = "[Service]\nExecStart=/usr/bin/forge serve --port 7420\n\
+            RestartPreventExitStatus=78\nRestart=on-failure\n";
+        let out = at(unit, "/usr/bin/forge");
+        let c = out
+            .iter()
+            .find(|c| c.detail.contains("restarts only on failure"))
+            .expect("on-failure must be reported");
+        assert_eq!(c.status, Status::Warn);
+        assert!(c.fix.as_ref().unwrap().contains("forge service install"));
+    }
+
+    #[test]
+    fn the_unit_port_is_read_from_exec_start() {
+        let unit = "[Service]\nExecStart=\"/home/me/My Tools/forge\" serve --lan --port 9000\n";
+        assert_eq!(super::unit_port(unit), Some(9000));
+        assert_eq!(
+            super::unit_port("[Service]\nExecStart=/usr/bin/forge serve --port=7500\n"),
+            Some(7500)
+        );
+        assert_eq!(
+            super::unit_port("[Service]\nExecStart=/usr/bin/forge serve\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_quoted_exec_start_path_is_read_whole() {
+        let unit = "[Service]\nExecStart=\"/home/me/My Tools/forge\" serve --port 7420\n";
+        assert_eq!(super::unit_exec_start(unit), "/home/me/My Tools/forge");
+        assert_eq!(
+            super::unit_exec_start("[Service]\nExecStart=/usr/bin/forge serve\n"),
+            "/usr/bin/forge"
+        );
+    }
+
+    #[test]
     fn a_unit_pointing_at_another_binary_is_flagged() {
         let unit = "[Service]\nExecStart=/usr/bin/forge serve --port 7420\n\
             RestartPreventExitStatus=78\nRestart=on-failure\n";
@@ -254,7 +321,7 @@ mod tests {
     #[test]
     fn a_current_unit_reports_ok_and_nothing_else() {
         let unit = "[Service]\nExecStart=/usr/bin/forge serve --port 7420\n\
-            RestartPreventExitStatus=78\nRestart=on-failure\n";
+            RestartPreventExitStatus=78\nRestart=always\n";
         let out = at(unit, "/usr/bin/forge");
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].status, Status::Ok);

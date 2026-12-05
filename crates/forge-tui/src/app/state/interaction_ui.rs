@@ -39,6 +39,10 @@ pub(crate) struct PendingPermission {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct InteractionUi {
     pub permission: Option<PendingPermission>,
+    /// A standing rule the open prompt offers because this command shape was allowed several times
+    /// here: `r` (or `5`) accepts it. Kept apart from `permission` because the daemon's headless
+    /// loop arms a prompt without one.
+    pub suggestion: Option<crate::RuleSuggestion>,
     /// Most recently run commands, newest first.
     pub recent_commands: Vec<String>,
     /// The newest call of each tool, so a permission prompt can show what it is about even where
@@ -99,6 +103,11 @@ impl App {
         let outcome = match key {
             KeyKind::Char('a') | KeyKind::Char('A') | KeyKind::Char('2') => {
                 ConfirmOutcome::AlwaysAllow
+            }
+            KeyKind::Char('r') | KeyKind::Char('R') | KeyKind::Char('5')
+                if self.interaction_ui.suggestion.is_some() =>
+            {
+                return Some(ConfirmReply::accepting_rule());
             }
             KeyKind::Char('y') | KeyKind::Char('Y') | KeyKind::Char('1') => ConfirmOutcome::Allow,
             KeyKind::Char('s') | KeyKind::Char('S') | KeyKind::Char('4') => {
@@ -185,6 +194,9 @@ impl App {
     /// a note goes to the model. `mcp`: the tool's standing allows are in-memory only.
     pub fn note_permission_answer(&mut self, tool: &str, answer: &ConfirmReply, mcp: bool) {
         match answer.outcome {
+            ConfirmOutcome::AlwaysAllow | ConfirmOutcome::AllowSession if tool == "python" => {
+                self.note("✓ python allowed once — python cells always ask; add a config rule for a standing grant");
+            }
             ConfirmOutcome::AlwaysAllow => {
                 let scope = if mcp {
                     "for this session"
@@ -197,6 +209,17 @@ impl App {
                 self.note(&format!("✓ {tool} allowed for this session — not saved"));
             }
             ConfirmOutcome::Allow | ConfirmOutcome::Deny => {}
+        }
+        if answer.accept_rule {
+            let rule = self
+                .interaction_ui
+                .suggestion
+                .as_ref()
+                .map(|s| s.rule.clone())
+                .unwrap_or_default();
+            self.note(&format!(
+                "✓ `{rule}` always allowed in this project — saved to .forge/config.toml"
+            ));
         }
         if answer.note.is_some() {
             self.note("✎ your note goes to the model with the tool result");
@@ -215,9 +238,33 @@ impl App {
         });
     }
 
+    /// Offer a standing rule at the open prompt. `None` clears it.
+    pub fn set_permission_suggestion(&mut self, suggestion: Option<crate::RuleSuggestion>) {
+        self.interaction_ui.suggestion = suggestion;
+    }
+
     /// The raw JSON arguments of the call the open permission prompt is about.
     pub fn pending_call_args(&self, tool: &str) -> String {
         crate::app::render::permission::pending_args(self, tool)
+    }
+
+    /// The permission line a headless session puts on the wire (the remote snapshot, a push
+    /// body): `allow <tool> (<SideEffect>): <what> [y/n]`, where `<what>` is the call's subject on
+    /// one line (the command, the file). Without it a phone was asked "Allow shell?" with no way
+    /// to see the command. The call's `ToolStart` precedes its prompt, so its card holds the
+    /// arguments; a call with nothing to name keeps the bare line.
+    pub fn wire_permission_prompt(&self, tool: &str, side_effect: &str) -> String {
+        const MAX_CHARS: usize = 200;
+        let what = crate::app::tool_cards::headline(tool, &self.pending_call_args(tool));
+        let what = what.split_whitespace().collect::<Vec<_>>().join(" ");
+        if what.is_empty() {
+            return format!("allow {tool} ({side_effect}) [y/n]");
+        }
+        let what = match what.char_indices().nth(MAX_CHARS) {
+            Some((at, _)) => format!("{}…", &what[..at]),
+            None => what,
+        };
+        format!("allow {tool} ({side_effect}): {what} [y/n]")
     }
 
     /// Tell the open prompt that trusting the project would let this call run unasked: `what` is
@@ -238,6 +285,8 @@ impl App {
         let is_dir = path.ends_with('/');
         let text = if is_dir {
             format!("@{path}")
+        } else if let Some(name) = path.strip_prefix("session:").filter(|n| n.contains(' ')) {
+            format!("@session:{{{name}}} ")
         } else {
             format!("@{path} ")
         };
@@ -294,6 +343,69 @@ mod tests {
 
     fn outcome(app: &mut App, key: KeyKind) -> Option<ConfirmOutcome> {
         app.permission_key(key).map(|reply| reply.outcome)
+    }
+
+    #[test]
+    fn r_accepts_the_offered_rule_only_while_one_is_offered() {
+        let mut app = app_with_prompt();
+        assert_eq!(app.permission_key(KeyKind::Char('r')), None);
+        app.set_permission_suggestion(Some(crate::RuleSuggestion {
+            rule: "cargo test *".into(),
+            allows: 3,
+        }));
+        for key in [KeyKind::Char('r'), KeyKind::Char('5')] {
+            let reply = app.permission_key(key).expect("accepts");
+            assert!(reply.accept_rule && reply.outcome == ConfirmOutcome::Allow);
+        }
+        assert_eq!(
+            outcome(&mut app, KeyKind::Char('y')),
+            Some(ConfirmOutcome::Allow)
+        );
+    }
+
+    #[test]
+    fn the_remote_snapshot_offers_the_rule_with_the_prompt_and_not_without_one() {
+        let mut app = App::default();
+        let offer = crate::RuleSuggestion {
+            rule: "cargo test *".into(),
+            allows: 4,
+        };
+        app.set_permission_suggestion(Some(offer.clone()));
+        assert_eq!(
+            app.remote_snapshot().permission_suggestion,
+            None,
+            "no prompt open"
+        );
+        app.prompt = Some("allow shell (Shell) [y/n]".into());
+        assert_eq!(app.remote_snapshot().permission_suggestion, Some(offer));
+    }
+
+    #[test]
+    fn the_wire_prompt_names_what_the_call_does() {
+        let mut app = App::default();
+        app.apply(crate::PresenterEvent::ToolStart {
+            name: "shell".into(),
+            args: r#"{"command":"python3 -m pytest   -q"}"#.into(),
+        });
+        assert_eq!(
+            app.wire_permission_prompt("shell", "Shell"),
+            "allow shell (Shell): python3 -m pytest -q [y/n]"
+        );
+        assert_eq!(
+            App::default().wire_permission_prompt("shell", "Shell"),
+            "allow shell (Shell) [y/n]"
+        );
+        let long = "x".repeat(300);
+        app.apply(crate::PresenterEvent::ToolStart {
+            name: "shell".into(),
+            args: format!(r#"{{"command":"{long}"}}"#),
+        });
+        let line = app.wire_permission_prompt("shell", "Shell");
+        assert!(line.ends_with("… [y/n]"), "{line}");
+        assert_eq!(
+            line.chars().count(),
+            "allow shell (Shell): ".len() + 200 + "… [y/n]".chars().count()
+        );
     }
 
     #[test]

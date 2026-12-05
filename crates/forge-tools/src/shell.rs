@@ -34,14 +34,25 @@ use async_trait::async_trait;
 use forge_types::SideEffect;
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 
 use crate::sandbox::{self, SandboxPolicy};
 use crate::{Tool, ToolError};
+mod autobackground;
 mod background;
+mod group;
+mod inline;
+mod job_view;
+mod job_wait;
+mod live;
+pub use job_view::{job_tail, job_views, stop_job, JobView};
+pub use live::{scope_live_tail, LiveTail, LIVE_TAIL_LINES};
 mod poll;
+mod proc_util;
+mod wait;
 pub use background::{scope_job_exit_sink, JobExit, JobExitSink};
 use poll::{run_poll, watched_jobs, PollJobs};
+use wait::refuse_fixed_wait;
 mod preview;
 pub use preview::{
     reap_orphan_tunnels, set_preview_settings, PreviewSettings, ReapReason, ReapReport,
@@ -55,8 +66,10 @@ pub use background::{ShellJobTool, JOB_HINT};
 pub use rtk::RtkRewriter;
 mod batch;
 mod capture;
-mod output;
-use capture::read_capped;
+pub(crate) mod output;
+use capture::{read_capped, SharedCapture};
+pub(crate) use group::{kill_process_group, put_in_own_process_group};
+use group::{terminate, GroupKillOnDrop};
 use output::{render_streams, stream_text, truncate_for_model};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
@@ -140,10 +153,12 @@ impl Tool for ShellTool {
          write_file over sed/awk/perl -i/heredoc redirects: they are cheaper, exact, and keep the \
          change reviewable. Args: command (or commands), cwd \
          (default \".\"), timeout_secs (default 120, max 600), pty (default false). To WAIT for a \
-         long external job (CI run / release build that takes minutes), set \
+         long external job (CI run / release build / remote job that takes minutes), set \
          poll_until_exit_zero:true — the call re-runs `command` every poll_interval_secs until it \
          exits 0, yielding a resumable 'call again' result if still not ready; call it repeatedly \
-         until ready instead of one long blocking watch (which gets killed at the timeout). \
+         until ready instead of one long blocking watch (which gets killed at the timeout). NEVER \
+         wait with a fixed `sleep N` (30s or more is refused): poll for the condition so you \
+         return the moment it holds. \
          To start something that must KEEP RUNNING after the call returns (emulator, dev server, \
          tunnel, daemon), set background:true — a normal call SIGKILLs everything it started when \
          it returns, and `nohup`/`&` do NOT survive that. A background job returns a job id \
@@ -218,6 +233,15 @@ impl Tool for ShellTool {
             return Err(ToolError::BadArgs(message.to_string()));
         }
         if let Some(list) = batch::batch_arg(args) {
+            if let Some(refusal) = list
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .find_map(refuse_fixed_wait)
+            {
+                return Err(ToolError::Failed(refusal));
+            }
             let single_only = ["background", "pty", "poll_until_exit_zero"]
                 .into_iter()
                 .find(|key| args.get(*key).and_then(Value::as_bool).unwrap_or(false));
@@ -274,6 +298,11 @@ impl Tool for ShellTool {
             .get("poll_until_exit_zero")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        if !poll {
+            if let Some(refusal) = refuse_fixed_wait(command) {
+                return Err(ToolError::Failed(refusal));
+            }
+        }
         if poll {
             if use_pty {
                 return Ok(crate::ToolRun::from(
@@ -307,6 +336,12 @@ impl Tool for ShellTool {
         if use_pty {
             let (model, full) = pty::run_command_pty(command, &cwd, timeout_secs).await;
             return Ok(crate::ToolRun { model, full });
+        }
+        if let Some(out) = self
+            .autobackground(command, &cwd, workspace.as_deref(), timeout_secs)
+            .await
+        {
+            return Ok(out);
         }
         // RTK only on the plain path: a PTY run wants the real program's terminal behaviour, and
         // background/poll runs report through their own channels.
@@ -366,9 +401,9 @@ async fn run_command_inner(
     timeout_secs: u64,
     policy: &SandboxPolicy,
 ) -> (String, Option<i32>, Option<String>) {
-    let (shell, flag) = shell_invocation();
+    let (shell, leading_args) = shell_invocation();
     let mut cmd = Command::new(shell);
-    cmd.arg(flag)
+    cmd.args(leading_args)
         .arg(command)
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -431,6 +466,7 @@ async fn run_command_inner(
             )
         }
     };
+    crate::job_object::contain(&child);
     let pgid = child.id().map(|id| id as i32);
     let mut abort_guard = GroupKillOnDrop(pgid);
     let Some(stdout) = child.stdout.take() else {
@@ -447,8 +483,11 @@ async fn run_command_inner(
             None,
         );
     };
-    let out_task = tokio::spawn(read_capped(stdout));
-    let err_task = tokio::spawn(read_capped(stderr));
+    let out_capture = SharedCapture::default();
+    let err_capture = SharedCapture::default();
+    let live = live::current();
+    let out_task = tokio::spawn(read_capped(stdout, out_capture.clone(), live.clone()));
+    let err_task = tokio::spawn(read_capped(stderr, err_capture.clone(), live));
 
     let (status_line, exit_code, timed_out) =
         match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await {
@@ -499,8 +538,10 @@ async fn run_command_inner(
     // Bound the reader joins: even after the group kill, a process that escaped the group could
     // still hold a pipe open. A short timeout guarantees a leaked pipe can never stall the turn;
     // we take whatever was captured so far. Mirrors the PTY path's reader-drain guard.
-    let (out_bytes, out_capped, out_error) = drain_reader(out_task).await;
-    let (err_bytes, err_capped, err_error) = drain_reader(err_task).await;
+    let ((out_bytes, out_capped, out_error), (err_bytes, err_capped, err_error)) = tokio::join!(
+        drain_reader(out_task, &out_capture),
+        drain_reader(err_task, &err_capture)
+    );
     let duration_ms = start.elapsed().as_millis();
 
     let rendered = render_streams(&out_bytes, &err_bytes);
@@ -541,14 +582,23 @@ const PIPE_HELD_HINT: &str =
      this command started has detached and inherited it (a browser, server, or daemon). Redirect \
      it away from the pipe, e.g. `cmd >/dev/null 2>&1 &`, or run it under `setsid`";
 
+/// Wait a bounded time for a reader to hit EOF, then return what it captured. A reader still
+/// blocked on a pipe something detached is holding is stopped; its output so far is kept.
 async fn drain_reader(
-    task: tokio::task::JoinHandle<(Vec<u8>, bool)>,
+    task: tokio::task::JoinHandle<()>,
+    captured: &SharedCapture,
 ) -> (Vec<u8>, bool, Option<String>) {
-    match tokio::time::timeout(READER_DRAIN_TIMEOUT, task).await {
-        Ok(Ok((bytes, capped))) => (bytes, capped, None),
-        Ok(Err(error)) => (Vec::new(), false, Some(error.to_string())),
-        Err(_) => (Vec::new(), false, Some(PIPE_HELD_HINT.to_string())),
-    }
+    let abort = task.abort_handle();
+    let error = match tokio::time::timeout(READER_DRAIN_TIMEOUT, task).await {
+        Ok(Ok(())) => None,
+        Ok(Err(error)) => Some(error.to_string()),
+        Err(_) => {
+            abort.abort();
+            Some(PIPE_HELD_HINT.to_string())
+        }
+    };
+    let (bytes, capped) = capture::lock(captured).snapshot();
+    (bytes, capped, error)
 }
 
 /// Kill a child process by PID after a PTY timeout.
@@ -713,128 +763,29 @@ fn maybe_install_sandbox(
     }
 }
 
-/// The OS shell + its "run this command string" flag: `sh -c` on Unix, `cmd /C` on Windows
-/// (Windows has no `sh` by default). Keeps the tool runnable on all three platforms
-/// (cross-platform mandate; known-issues.md).
-fn shell_invocation() -> (&'static str, &'static str) {
+/// The shell + the arguments that precede the command string: `[terminal] agent_shell` when set,
+/// else `sh -c` on Unix and `cmd /C` on Windows (Windows has no `sh` by default). Keeps the tool
+/// runnable on all three platforms (cross-platform mandate; known-issues.md). The config is read
+/// once per process: changing the shell takes a restart.
+fn shell_invocation() -> (&'static str, &'static [&'static str]) {
+    static CONFIGURED: std::sync::OnceLock<Option<(&'static str, &'static [&'static str])>> =
+        std::sync::OnceLock::new();
+    let configured = CONFIGURED.get_or_init(|| {
+        forge_config::load()
+            .ok()
+            .and_then(|config| config.terminal.agent_shell.invocation())
+    });
+    if let Some(invocation) = configured {
+        return *invocation;
+    }
     #[cfg(windows)]
     {
-        ("cmd", "/C")
+        ("cmd", &["/C"])
     }
     #[cfg(not(windows))]
     {
-        ("sh", "-c")
+        ("sh", &["-c"])
     }
-}
-
-/// Put the child in its own process group so a timeout kill takes down the whole tree.
-fn put_in_own_process_group(cmd: &mut Command) {
-    #[cfg(unix)]
-    {
-        cmd.process_group(0);
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = cmd;
-    }
-}
-
-/// Best-effort SIGKILL of the child's process group, used on the *normal-exit* cleanup path to
-/// reap any backgrounded grandchild that outlived the shell and is still holding the output pipes
-/// open. Unlike [`terminate`] there is no SIGTERM/grace step (the main child has already exited and
-/// been reaped) and no `child.wait()` — this just nukes leaked descendants. A no-such-group error
-/// (the common case: nothing leaked) is harmless and swallowed. No-op on non-Unix.
-/// Aborting a turn drops the run future; `kill_on_drop` then kills only the direct `sh`, orphaning
-/// its children. This kills the whole group on that path; cleared once the wait completes.
-struct GroupKillOnDrop(Option<i32>);
-
-impl Drop for GroupKillOnDrop {
-    fn drop(&mut self) {
-        kill_process_group(self.0);
-    }
-}
-
-fn kill_process_group(pgid: Option<i32>) {
-    #[cfg(unix)]
-    if let Some(pg) = pgid {
-        unsafe { libc::kill(-pg, libc::SIGKILL) };
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pgid;
-    }
-}
-
-/// Kill the child's whole process tree on timeout: SIGTERM→grace→SIGKILL on the process group
-/// (Unix); `taskkill /F /T` on Windows. The tree matters because `cmd /C`/`sh -c` spawn the real
-/// command as a child — killing only the shell would leave it running and hold the output pipes
-/// open, hanging the read until it exits on its own.
-async fn terminate(child: &mut Child, pgid: Option<i32>) -> Vec<String> {
-    let mut errors = Vec::new();
-    #[cfg(unix)]
-    {
-        if let Some(pg) = pgid {
-            if let Err(error) = signal_process_group(pg, libc::SIGTERM) {
-                errors.push(format!("SIGTERM: {error}"));
-            }
-            // Wait out the grace only while something in the group is still alive: a command
-            // that dies on SIGTERM must not cost the full grace period.
-            let deadline = tokio::time::Instant::now() + KILL_GRACE;
-            loop {
-                let _ = child.try_wait(); // reap, so a zombie leader doesn't count as alive
-                let gone = unsafe { libc::kill(-pg, 0) } == -1
-                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-                if gone || tokio::time::Instant::now() >= deadline {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-            if let Err(error) = signal_process_group(pg, libc::SIGKILL) {
-                errors.push(format!("SIGKILL: {error}"));
-            }
-        }
-        if let Err(error) = child.wait().await {
-            errors.push(format!("wait: {error}"));
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pgid;
-        if let Some(pid) = child.id() {
-            // `/T` kills the tree (the command `cmd /C` spawned), `/F` forces it.
-            match Command::new("taskkill")
-                .args(["/F", "/T", "/PID", &pid.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await
-            {
-                Ok(status) if status.success() => {}
-                Ok(status) => errors.push(format!("taskkill exited with {status}")),
-                Err(error) => errors.push(format!("taskkill: {error}")),
-            }
-        }
-        if let Err(error) = child.start_kill() {
-            errors.push(format!("terminate: {error}"));
-        }
-        if let Err(error) = child.wait().await {
-            errors.push(format!("wait: {error}"));
-        }
-    }
-    errors
-}
-
-#[cfg(unix)]
-fn signal_process_group(pgid: i32, signal: libc::c_int) -> Result<(), std::io::Error> {
-    // ESRCH means the group already exited, which is a successful cleanup outcome.
-    if unsafe { libc::kill(-pgid, signal) } == -1 {
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::ESRCH) {
-            return Err(error);
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -861,6 +812,23 @@ mod tests {
                 .map(|s| s.contains(") Z"))
                 .unwrap_or(true);
         assert!(!alive, "grandchild {pid} survived the drop");
+    }
+
+    #[tokio::test]
+    async fn a_fixed_long_sleep_is_refused_before_anything_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let tool = ShellTool::in_workspace(dir.path());
+        let command = format!("sleep 540; touch {}", marker.display());
+        for args in [
+            serde_json::json!({ "command": command }),
+            serde_json::json!({ "commands": ["true", command] }),
+        ] {
+            let err = tool.run(&args).await.unwrap_err().to_string();
+            assert!(err.contains("refused: a fixed 'sleep 540'"), "{err}");
+            assert!(err.contains("poll_until_exit_zero"), "{err}");
+        }
+        assert!(!marker.exists());
     }
 
     #[cfg(unix)]
@@ -1004,6 +972,20 @@ mod tests {
             assert!(watched_jobs("test -f done", Some(dir.path()), &cwd).is_empty());
         }
 
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn output_survives_a_detached_process_holding_the_pipe() {
+            let out = run_command(
+                "echo 'tests: 3 passed'; setsid sleep 8 & echo done",
+                ".",
+                30,
+                &no_sandbox(),
+            )
+            .await;
+            assert!(out.contains("tests: 3 passed"), "{out}");
+            assert!(out.contains("output pipe still open"), "{out}");
+        }
+
         #[tokio::test]
         async fn runs_and_captures_stdout_and_exit() {
             let out = run_command("echo hello", ".", 30, &no_sandbox()).await;
@@ -1120,13 +1102,16 @@ mod tests {
         /// feature, which is not worth adding to the workspace for one assertion about wording.
         #[tokio::test]
         async fn a_stuck_reader_is_explained_not_just_timed_out() {
-            let never = tokio::spawn(async {
-                std::future::pending::<()>().await;
-                unreachable!()
-            });
-            let (bytes, capped, error) = drain_reader(never).await;
+            let captured = SharedCapture::default();
+            capture::lock(&captured).push(b"3 passed, 1 failed\n");
+            let never = tokio::spawn(std::future::pending::<()>());
+            let (bytes, capped, error) = drain_reader(never, &captured).await;
 
-            assert!(bytes.is_empty() && !capped);
+            assert_eq!(
+                bytes, b"3 passed, 1 failed\n",
+                "output read before the stall is kept"
+            );
+            assert!(!capped);
             let error = error.expect("a stuck reader must report something");
             assert!(
                 error.contains("output pipe still open"),
@@ -1473,5 +1458,112 @@ mod tests {
             !after.contains("running"),
             "stop must be visible in status: {after}"
         );
+    }
+
+    async fn start_job(dir: &std::path::Path, command: &str) -> u32 {
+        let shell = ShellTool::with_policy_in_workspace(SandboxPolicy::default(), dir);
+        let started = shell
+            .run(&json!({ "command": command, "background": true }))
+            .await
+            .unwrap();
+        started
+            .split("job ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|id| id.parse().ok())
+            .unwrap_or_else(|| panic!("no job id in: {started}"))
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn wait_returns_the_exit_code_and_log_tail_when_the_job_ends_in_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = start_job(dir.path(), "echo building; sleep 1; echo built; exit 3").await;
+        let jobs = ShellJobTool::in_workspace(dir.path());
+        let started = std::time::Instant::now();
+        let out = jobs
+            .run(&json!({ "action": "wait", "id": pid, "timeout_secs": 20 }))
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(15),
+            "{out}"
+        );
+        assert!(out.contains("exited 3"), "{out}");
+        assert!(out.contains("built"), "{out}");
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn wait_gives_up_at_the_timeout_and_leaves_the_job_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = start_job(dir.path(), "echo up; sleep 30").await;
+        let jobs = ShellJobTool::in_workspace(dir.path());
+        let out = jobs
+            .run(&json!({ "action": "wait", "id": pid, "timeout_secs": 1 }))
+            .await
+            .unwrap();
+        assert!(
+            out.lines()
+                .next()
+                .is_some_and(|l| l.starts_with("job ") && l.contains(" is running")),
+            "the progress ledger reads this head as waiting: {out}"
+        );
+        assert!(out.contains("up"), "{out}");
+        let status = jobs
+            .run(&json!({ "action": "status", "id": pid }))
+            .await
+            .unwrap();
+        assert!(status.contains("running"), "{status}");
+        jobs.run(&json!({ "action": "stop", "id": pid }))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_on_an_unknown_job_is_an_error_and_an_already_ended_job_answers_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = ShellJobTool::in_workspace(dir.path());
+        assert!(jobs
+            .run(&json!({ "action": "wait", "id": 4_000_000 }))
+            .await
+            .is_err());
+        #[cfg(unix)]
+        {
+            let pid = start_job(dir.path(), "echo quick").await;
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            let started = std::time::Instant::now();
+            let out = jobs
+                .run(&json!({ "action": "wait", "id": pid }))
+                .await
+                .unwrap();
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(3),
+                "{out}"
+            );
+            assert!(out.contains("exited 0") && out.contains("quick"), "{out}");
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn an_interrupted_wait_still_announces_the_jobs_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = start_job(dir.path(), "sleep 30").await;
+        let jobs = ShellJobTool::in_workspace(dir.path());
+        let args = json!({ "action": "wait", "id": pid, "timeout_secs": 30 });
+        let waiting = jobs.run(&args);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(400), waiting)
+                .await
+                .is_err()
+        );
+        assert!(
+            !background::take_stopping_for_test(pid),
+            "the dropped wait left the pid marked as stopping"
+        );
+        jobs.run(&json!({ "action": "stop", "id": pid }))
+            .await
+            .unwrap();
     }
 }

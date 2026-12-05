@@ -157,7 +157,7 @@ impl Session {
         store: Arc<Store>,
         provider: Arc<dyn Provider>,
         router: Arc<dyn Router>,
-        tools: ToolRegistry,
+        mut tools: ToolRegistry,
         mut presenter: Box<dyn Presenter>,
         config: Config,
         workspace: WorkspaceContext,
@@ -165,6 +165,7 @@ impl Session {
         seq: i64,
     ) -> Self {
         let mode = config.permission_mode;
+        let harness_flags = config.harness.flags_for("");
         let provider = crate::zero_retention::guard(provider, &config);
         // Opt-in allowlist (`tools.extra_roots`) of extra roots the structured file tools may
         // read and write, in addition to the workspace. Relative entries are ignored. Empty by
@@ -177,6 +178,7 @@ impl Session {
             .map(normalize_workspace_target)
             .collect();
         let _ = tools.bind_extra_roots(extra_tool_roots.clone());
+        tools.set_edit_mode(config.harness.edit_mode);
         // Layer fetched per-model prices (OpenRouter etc., persisted at discovery) under the config
         // overrides, so gateway/credit spend is priced instead of silently $0 (the budget cap and
         // the /usage breakdown both read these computed costs).
@@ -220,11 +222,17 @@ impl Session {
             checkpoint_root,
             checkpoint_root_custom: false,
             current_turn_seq: -1,
+            turn_row: Default::default(),
             catalog: None,
             catalog_feed: None,
             catalog_feed_seen: None,
+            catalog_announced: Vec::new(),
+            catalog_unannounced: false,
             tasks,
             pending_plan: None,
+            pending_contract_goal: None,
+            pending_mission: false,
+            contract_outcome: None,
             task_scope: None,
             mcp: None,
             lattice: None,
@@ -236,10 +244,13 @@ impl Session {
             lsp_baselines: Default::default(),
             skills: None,
             fleet: None,
+            control: None,
             dispatch: None,
             pinned_model: None,
             pinned_effort: None,
             exact_effort: None,
+            delegation_off: false,
+            active_crew: None,
             turn_grant: Default::default(),
             adaptive_effort: Default::default(),
             window_lookup: None,
@@ -281,6 +292,7 @@ impl Session {
             pending_images: Vec::new(),
             vision: Default::default(),
             edits_this_turn: 0,
+            asked_user_this_turn: false,
             mutations_this_turn: 0,
             turn_start_baseline: Default::default(),
             turn_input_tokens: 0,
@@ -294,23 +306,30 @@ impl Session {
             fallback_models: Vec::new(),
             turn_forced_stop: None,
             harness_profile: forge_config::HarnessProfile::default(),
+            harness_flags,
+            harness_model: String::new(),
             empty_reply_nudged: false,
+            empty_reply_retries: 0,
             trim_watch: Default::default(),
             gauge_model: None,
             spend: Default::default(),
             turn_unfinished_tasks: Vec::new(),
+            advisor_reviewed: false,
+            expert: Default::default(),
             turn_budget_refused: false,
             expect_code_change: false,
             cli_bridge_notice_shown: false,
             tools_unavailable_run: false,
             turn_deadline: None,
             deadline_reconciled: false,
+            outage: None,
             env_fight: EnvFightTracker::default(),
             cached_git_branch,
             attribution: Default::default(),
             // Set below, through `set_instructions`.
             instructions: Default::default(),
             compact_guard: Default::default(),
+            checkpoint: Default::default(),
             pinned: Default::default(),
             recent_files: Default::default(),
             project,

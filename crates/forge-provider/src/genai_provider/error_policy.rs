@@ -234,22 +234,7 @@ pub(super) fn is_auth_config_failure(text: &str) -> bool {
         || l.contains("requires api key")
 }
 
-/// A failure to reach the endpoint at all (refused, unresolved, reset before a response), as
-/// opposed to an answer from it.
-pub(super) fn is_transport_failure(text: &str) -> bool {
-    let l = text.to_lowercase();
-    [
-        "error sending request",
-        "connection refused",
-        "tcp connect error",
-        "error trying to connect",
-        "dns error",
-        "failed to lookup address",
-        "could not connect",
-    ]
-    .iter()
-    .any(|marker| l.contains(marker))
-}
+pub(super) use crate::error::is_transport_failure;
 
 /// An id with no `provider::` prefix that matches none of genai's name patterns (`gpt-*`,
 /// `claude-*`, `gemini-*`, …). genai sends such an id to its Ollama fallback, which Forge points at
@@ -472,6 +457,8 @@ pub(super) fn is_model_access_failure(text: &str) -> bool {
         "not found, try pulling it first",
         "unable to access model",
         "model_not_available",
+        // SubQ: 403 `model_not_allowed` — this key may not call this model.
+        "model_not_allowed",
         "does not exist or your team",
         "deploymentnotfound",
     ];
@@ -481,6 +468,18 @@ pub(super) fn is_model_access_failure(text: &str) -> bool {
     // Anthropic's typed 404 (`"type": "not_found_error"`) carries no prose marker of its own, so it
     // only counts when the body actually names a model.
     l.contains("not_found_error") && l.contains("model")
+}
+
+/// SubQ answers an exhausted balance with 402 `insufficient_credits`. The fix is a top-up on the
+/// account, not a different model, and it clears the moment credit lands — so it is read like a bad
+/// key (provider-wide exclusion with a periodic re-probe), not as the model being incapable.
+pub(super) fn is_account_out_of_credit(text: &str) -> bool {
+    text.to_lowercase().contains("insufficient_credits")
+}
+
+/// SubQ's 429 `model_rejected_request`: the model is busy, not refusing us. Wait and retry.
+pub(super) fn is_model_busy(text: &str) -> bool {
+    text.to_lowercase().contains("model_rejected_request")
 }
 
 /// Classify from an HTTP status code. `body` is the raw provider response (inspected for
@@ -519,6 +518,26 @@ pub(super) fn classify_status(
     if let Some(kind) = typed_error {
         return bedrock_error::classify(&kind, message, retry_after.filter(|_| !exhausted));
     }
+    if !(401..=403).contains(&code) && is_gateway_route_failure(body, &message) {
+        return gateway_route_error(
+            code,
+            body,
+            &message,
+            provider_message.as_deref(),
+            retry_after,
+        );
+    }
+    if is_account_out_of_credit(body) || is_account_out_of_credit(&message) {
+        return ProviderError::Auth(format!("account is out of credits: {message}"));
+    }
+    if is_model_busy(body) || is_model_busy(&message) {
+        return ProviderError::Overloaded {
+            status: code,
+            reason: "model_rejected_request".to_string(),
+            message,
+            retry_after,
+        };
+    }
     // A permanent incapability (no tool support / unaffordable) regardless of status code: 402
     // is always "can't afford", and 400/404 bodies often carry "tool calling not supported".
     if code == 402
@@ -546,7 +565,15 @@ pub(super) fn classify_status(
             retry_after: retry_after.filter(|_| !exhausted),
         },
         401 | 403 => ProviderError::Auth(message),
-        500..=599 => ProviderError::Unavailable(message),
+        500..=599 => match overload_reason(code, body, &message, retry_after) {
+            Some(reason) => ProviderError::Overloaded {
+                status: code,
+                reason,
+                message: overload_message(provider_message.as_deref().unwrap_or(&message)),
+                retry_after,
+            },
+            None => ProviderError::Unavailable(message),
+        },
         _ => ProviderError::Request(message),
     }
 }
@@ -585,6 +612,20 @@ pub(super) fn classify_text(text: &str, message: String) -> ProviderError {
     let message = short(&message);
     if bedrock_profile_blip(text) {
         return ProviderError::Unavailable(message);
+    }
+    if is_gateway_route_failure(text, "") {
+        return gateway_route_error(503, text, &message, None, retry_after);
+    }
+    if is_account_out_of_credit(text) {
+        return ProviderError::Auth(format!("account is out of credits: {message}"));
+    }
+    if is_model_busy(text) {
+        return ProviderError::Overloaded {
+            status: 429,
+            reason: "model_rejected_request".to_string(),
+            message,
+            retry_after,
+        };
     }
     // Permanent incapability first — a streamed "tool calling is not supported" / "402 requires
     // more credits" must NOT be mistaken for a transient dropped stream (the misclassification

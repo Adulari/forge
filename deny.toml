@@ -25,20 +25,20 @@ ignore = [
   # `bincode` 1.3.3 — upstream permanently ceased development (deemed complete). Pulled by
   # syntect 5.3 (dump load/store). No CVE; no safe upgrade. Revisit on the next syntect bump.
   "RUSTSEC-2025-0141",
-  # Every `zip` 8.x release is yanked and `self_update` 1.3 (Windows .zip self-update) still
-  # requires `zip = "^8"`. Not a vulnerability. Added 2026-10-16; drop when self_update moves to zip 9.
-  # zip extract() advisories (symlink escape, SUID/SGID, fixed only in zip >=9.0.0): same self_update zip 8
-  # pin; the updater extracts only Forge's own release archive. Added 2026-10-17; drop with the zip 9 move.
-  "RUSTSEC-2026-0367",
-  "RUSTSEC-2026-0368",
-  "RUSTSEC-2026-0369",
-  { crate = "zip@8.6.0", reason = "all zip 8.x yanked; self_update has no zip 9 release yet" },
   # zvariant, zbus_names, zvariant_derive: unmaintained only because they were folded into zbus 6.
   # Pulled by keyring 3.6.3 -> zbus 4.4.0 (Linux secret-service). No CVE; no upgrade within keyring 3.
   # Added 2026-10-18; drop when keyring moves to zbus >= 6.
   "RUSTSEC-2026-0370",
   "RUSTSEC-2026-0371",
   "RUSTSEC-2026-0372",
+  # `pin-utils` is unmaintained (repository archived 2026-10-01). Pulled by aws-smithy-http /
+  # aws-smithy-runtime / aws-smithy-types via the vendored genai's Bedrock client. No CVE; no safe
+  # upgrade. Added 2026-11-05; drop when the AWS SDK moves to core::pin::pin! / pin-project-lite.
+  "RUSTSEC-2026-0441",
+  # `chrono` is unmaintained (announced 2026-11; chronotope/chrono#1768). No CVE. The workspace
+  # itself moved to jiff; chrono now stays in Cargo.lock only through rmcp (and schemars under it)
+  # and, in the vendored genai lockfile, through gcp_auth and trash. Drop when those drop it.
+  "RUSTSEC-2026-0543",
 ]
 
 [licenses]

@@ -4,6 +4,11 @@ A fixed checklist for cutting a release. Follow it top to bottom — most releas
 a *skipped step* (a stale Homebrew version that shipped the previous binary, an empty changelog on
 a minor bump), not a hard problem. Do not improvise the order.
 
+> **Quick path (preferred):** `scripts/release.sh vX.Y.Z`. The version, Cargo.lock, tauri.conf.json
+> and the CHANGELOG roll are stamped from the tag inside the release workflow, so steps 1-3 and 5
+> below are not needed. See [`docs/ci/releasing.md`](docs/ci/releasing.md). The manual steps remain
+> valid and the workflow accepts a hand-prepared release unchanged.
+
 Replace `X.Y.Z` with the version below. Pick the bump per SemVer: **patch** for fixes only,
 **minor** for new features or behaviour changes, **major** for breaking changes. A version with no
 user-facing change should not be released at all.
@@ -31,6 +36,16 @@ Verify the workspace version is consistent:
 grep -n "X.Y.Z" Cargo.toml
 grep -n "<old version>" Cargo.toml # empty
 ```
+
+Refresh the benchmark snapshot that ships inside the binary (it ranks models for a user who is
+offline on first run) from the published mirror, and commit the result with the bump:
+
+```bash
+scripts/refresh-benchmarks-snapshot.sh   # rewrites crates/forge-cli/data/benchmarks-snapshot.json
+```
+
+If the mirror has never been published (the `ARTIFICIALANALYSIS_API_KEY` secret is unset), skip this
+step; the checked-in snapshot is still valid.
 
 ## 3. Changelog
 
@@ -165,6 +180,10 @@ If manifest automation needs manual recovery, run
 If the desktop matrix needs repair after a tag was created, merge the workflow fix and run
 `gh workflow run app-desktop.yml --ref main -f release_tag=vX.Y.Z`; this checks out and rebuilds the
 exact existing tag, then transactionally republishes the complete platform set.
+
+Desktop UI changes also ship over the air between releases (`desktop-ota.yml`, rolling `desktop-ota`
+prerelease; see `docs/features/desktop-ota.md`). A release never needs to wait for them and never
+touches that prerelease, and `releases/latest` must keep pointing at the newest full release.
 
 ## 7. Verify
 

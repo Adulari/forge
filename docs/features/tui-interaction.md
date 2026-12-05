@@ -47,7 +47,7 @@ typing its letter (Ctrl+X, Ctrl+B and Ctrl+Q used to insert `x`, `b`, `q`).
 | `Ctrl+A` · `Ctrl+E` | Start / end of the line |
 | `Ctrl+W` · `Ctrl+U` · `Ctrl+K` | Cut the word before the cursor / to the start / to the end of the line (`Alt+K` for the end of the line in the default keymap, where `Ctrl+K` is the command center) |
 | `Ctrl+Y` · `Alt+Y` | Paste the last cut; right after it, `Alt+Y` swaps in the next older cut (a ring of 16) |
-| `Ctrl+_` | Undo the last edit (a run of typing is one step; a cut, a `Ctrl+Y` and `Ctrl+G` are one step each) |
+| `Ctrl+_` · `Alt+_` | Undo the last edit (a run of typing is one step; a cut, a `Ctrl+Y` and `Ctrl+G` are one step each) / redo it. Any new edit forgets what was undone. Redo is `Alt+_` because `Ctrl+Shift+_` is the same key as undo on a terminal that sends the raw `0x1F` byte |
 | `Ctrl+P` · `Ctrl+N` | Previous / next prompt in history |
 | `Ctrl+D` | Delete the character under the cursor; on an empty prompt press twice to quit |
 | `Ctrl+G` | Edit the draft in `$VISUAL`, then `$EDITOR`, then `vi`; the saved text replaces the draft |
@@ -165,6 +165,14 @@ the bottom. Both take a click. The top pill quotes the start of the message it g
 prompt; the quote takes at most 36 cells and never more than half the row, and the pill falls back
 to "Previous message" when the row is too narrow for a useful quote or the message has no text.
 Below about 34 columns both pills shorten to the arrow and the chord.
+
+`Ctrl+F` finds text in the full-screen transcript. A bar on the last row takes the query as you type
+it (smart case, like `less`: an upper-case letter makes it case-sensitive); `Enter` and `↓` go to
+the next row that holds it, `↑` to the previous, and the view scrolls so the hit sits a third of the
+way down. Every occurrence on screen is bold and underlined and the current hit's row is filled.
+`PgUp`/`PgDn` still page while the bar is open, and `Esc` closes it where you are. Inline, the
+scrollback belongs to the terminal, so `Ctrl+F` says to use the terminal's own search. `/` is not a
+find key: it starts a slash command.
 
 The newest folded group ends its summary with a faint `click or Alt+O to expand`, so the fold is
 discoverable without the help screen. On macOS the Alt chords need the terminal's "Option as Meta"

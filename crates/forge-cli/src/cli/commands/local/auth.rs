@@ -30,6 +30,9 @@ fn clear_auth_exclusion(provider: &str) {
 /// would resurrect a model that is genuinely still 429ing.
 pub(crate) fn clear_auth_exclusion_in(store: &Store, provider: &str) {
     let _ = store.clear_provider_health(provider);
+    // A replaced key invalidates the verdict about the old one; the next discovery re-sets it if
+    // the new key is refused too.
+    let _ = store.clear_provider_verdict(provider);
     let prefix = format!("{provider}::");
     for (model, _, reason) in store.current_benched_report().unwrap_or_default() {
         if model.starts_with(&prefix) && reason.contains("auth failed") {
@@ -43,11 +46,14 @@ pub(crate) fn auth(provider: &str, remove: bool, list: bool, replace: bool) -> R
     let known_search = forge_config::known_search_providers().any(|p| p == provider);
     // `artificialanalysis` is the benchmark Data API key (ADR-0011), not a model/search provider,
     // but it stores/resolves via the same keyring entry name.
-    let known_data = provider == "artificialanalysis";
+    // `claude_oauth_token` is the claude bridge's `claude setup-token` credential, same slot shape.
+    let known_data =
+        provider == "artificialanalysis" || provider == forge_config::CLAUDE_OAUTH_TOKEN_SLOT;
     if !known_provider && !known_search && !known_data {
         let mut known: Vec<_> = forge_config::known_key_providers().collect();
         known.extend(forge_config::known_search_providers());
         known.push("artificialanalysis");
+        known.push(forge_config::CLAUDE_OAUTH_TOKEN_SLOT);
         known.push("xai-oauth");
         known.push("codex-oauth");
         anyhow::bail!(

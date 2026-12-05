@@ -1,153 +1,5 @@
+pub(crate) use super::dispatch_types::*;
 use super::*;
-
-pub(crate) fn project_setup_turn() -> (String, Vec<String>, Option<forge_types::TaskTier>) {
-    (
-        "Set up Forge for this repository completely and safely. First inspect the real repository (README, manifests, CI, source layout, and existing conventions) with non-mutating inspection tools; do not guess. Then create ONLY missing Forge setup files, never overwrite any existing file: (1) a concise, tailored root `AGENTS.md` covering overview, verified build/test/lint commands, architecture, and conventions; (2) one or more useful tailored custom agent definitions under `.forge/agents/`; and (3) a minimal `.forge/config.toml` only when it adds a verified project-specific setting. Create directories as needed. Do not modify product source, tests, dependencies, or existing guidance. Finish by reporting exactly what you created."
-            .to_string(),
-        Vec::new(),
-        Some(forge_types::TaskTier::Complex),
-    )
-}
-
-#[cfg(test)]
-mod project_setup_tests {
-    use super::project_setup_turn;
-    use forge_core::{turn_contract::TurnContract, TaskIntent};
-    use forge_types::PermissionMode;
-
-    #[test]
-    fn project_setup_turn_is_mutating() {
-        let (prompt, _, _) = project_setup_turn();
-        let contract = TurnContract::derive(&prompt, PermissionMode::AcceptEdits, false);
-
-        assert_eq!(contract.intent(), TaskIntent::Mutating);
-    }
-}
-
-/// The agentic project setup turn used by `/init`, the session banner, and the opt-in automatic
-/// setup. It only creates missing Forge files after inspecting the actual repository.
-pub(crate) fn project_setup_outcome() -> DispatchOutcome {
-    let (prompt, guidance, tier) = project_setup_turn();
-    DispatchOutcome::RunTurn {
-        prompt,
-        guidance,
-        tier,
-    }
-}
-
-/// What a line typed at the chat prompt means.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ChatAction {
-    Quit,
-    Skip,
-    Run(String),
-}
-
-pub(crate) fn chat_action(line: &str) -> ChatAction {
-    let t = line.trim();
-    match t {
-        "" => ChatAction::Skip,
-        "/quit" | "/exit" | "/q" => ChatAction::Quit,
-        // `//foo` escapes to a literal `/foo` prompt — mirrors the TUI behaviour.
-        _ if t.starts_with("//") => ChatAction::Run(format!("/{}", &t[2..])),
-        // Slash commands are TUI-only in plain mode; print a hint and skip.
-        _ if t.starts_with('/') => {
-            let cmd = t.split_whitespace().next().unwrap_or(t);
-            eprintln!("⚒ '{cmd}' is a TUI-only command — run `forge chat` (without --plain) for the interactive TUI.");
-            ChatAction::Skip
-        }
-        task => ChatAction::Run(task.to_string()),
-    }
-}
-
-/// What the render loop must do after [`dispatch_command`].
-pub(crate) enum DispatchOutcome {
-    /// Command fully handled in-loop (palette, picker, note, …) — keep going.
-    Handled,
-    /// `/quit` — exit the TUI.
-    Quit,
-    /// A file command/skill expanded into a model turn the caller should spawn.
-    RunTurn {
-        prompt: String,
-        guidance: Vec<String>,
-        tier: Option<forge_types::TaskTier>,
-    },
-    /// `/compact` — summarize older messages in a background task (it makes a model call).
-    RunCompact,
-    /// `/refine [--global] [instructions]` — propose + apply one harness refinement batch in a
-    /// background task (it makes a model call), exactly like `/compact`.
-    RunRefine {
-        instructions: Option<String>,
-        global: bool,
-    },
-    /// `/btw <question>` — answer a side question in a background task (it makes a model call,
-    /// but the answer never joins the transcript — side-questions.md).
-    RunBtw { question: String },
-    /// `/workflow run <name> [args]` — run a saved workflow script directly in a background task
-    /// (docs/rfcs/forge-workflow.md), skipping the authoring turn entirely.
-    RunSavedWorkflow {
-        name: String,
-        args: serde_json::Value,
-    },
-    /// `/loop <task>` — run the task, then re-run each turn until the model signals completion.
-    /// `gates`/`max_tokens`/`max_minutes` are the autonomous quality-gate/budget options
-    /// (docs/features/autonomous-gates.md) — empty/`None` for the bare form.
-    StartLoop {
-        prompt: String,
-        gates: Vec<String>,
-        max_tokens: Option<u64>,
-        max_minutes: Option<u64>,
-    },
-    /// `/goal <objective>` — decompose into a tracked task plan, then keep re-running turns
-    /// autonomously until every task is done and the model signals completion. Same gate/budget
-    /// fields as [`DispatchOutcome::StartLoop`].
-    StartGoal {
-        prompt: String,
-        goal: String,
-        gates: Vec<String>,
-        max_tokens: Option<u64>,
-        max_minutes: Option<u64>,
-    },
-    /// `/duel <task>` — race 2-3 mesh models on the same task, each in its own worktree
-    /// (docs/features/duel.md), in a background task like a turn.
-    RunDuel { task: String },
-    /// `/mesh` — overlay opened immediately; receiver delivers the computed `MeshOverlay` (None =
-    /// no catalog).
-    PendingMesh(tokio::sync::oneshot::Receiver<Option<forge_tui::MeshOverlay>>),
-    /// `/usage` — overlay opened immediately; receiver delivers `BridgeStats` when ready.
-    PendingUsage(tokio::sync::oneshot::Receiver<bridge_stats::BridgeStats>),
-    /// `/remote [--lan|--local|--anywhere]` — toggle remote control on (start the server) or off
-    /// (stop it). The [`remote::Exposure`] selects bind address / public-tunnel mode.
-    ToggleRemote { exposure: remote::Exposure },
-    /// `/copy [N]` — write the resolved assistant response text to the clipboard. The driver loop
-    /// owns the `arboard::Clipboard`, so dispatch resolves the text and hands it back to copy.
-    CopyToClipboard(String),
-    /// `/voice` — the render loop's `App::voice` is already set (rendering-only state); this
-    /// carries the real system resources (recorder thread / download channels), which must live
-    /// loop-local, not on `App` (which stays `Clone + Default`). See `apply_voice_start`.
-    PendingVoice(VoiceStart),
-}
-
-/// What `/voice` produced, handed from [`dispatch_command`] back to the render loop.
-pub(crate) enum VoiceStart {
-    /// The whisper model was already on disk — recording started immediately.
-    Recording {
-        handle: forge_voice::RecordingHandle,
-        model_path: std::path::PathBuf,
-    },
-    /// First use: the model isn't on disk yet. A background task is downloading it (progress on
-    /// `progress_rx`) and will start recording once it lands (result on `done_rx`).
-    Downloading {
-        model_path: std::path::PathBuf,
-        progress_rx: tokio::sync::watch::Receiver<(u64, Option<u64>)>,
-        done_rx: tokio::sync::oneshot::Receiver<
-            std::result::Result<forge_voice::RecordingHandle, String>,
-        >,
-    },
-    /// Failed synchronously (e.g. no microphone device) — `App::voice` is already the error card
-    /// (the message lives there, not duplicated here).
-    Error,
-}
 
 /// [`dispatch_command`] for the interactive chat loop. A command that fails says so in the
 /// transcript and the chat carries on: the loop used to propagate the error with `?`, which ended
@@ -207,6 +59,12 @@ pub(crate) async fn dispatch_command(
     assay_scope: &mut forge_types::AssayScope,
 ) -> Result<DispatchOutcome> {
     use forge_tui::CommandAction;
+    // The last line of defence: whichever path a host-only command took here (typed as remote
+    // keys, a palette pick), a remote origin never opens its menu or confirms its action.
+    if let Some(refusal) = super::support::origin_refusal(line) {
+        app.note(refusal);
+        return Ok(DispatchOutcome::Handled);
+    }
     app.note_command_used(line);
     let action = forge_tui::parse_command(line);
     // Commands that need the session lock (held by the running turn) are queued by the input
@@ -231,6 +89,20 @@ pub(crate) async fn dispatch_command(
             None => app.note("⌨ /help is host-only (a fullscreen reference viewer)"),
         },
         CommandAction::Status => super::status_cmd::run(app),
+        CommandAction::Fork(message) => {
+            return super::fork_cmd::fork(session, tui, app, message).await
+        }
+        CommandAction::Stash(op) => app.stash_command(op),
+        CommandAction::Delete if tui.is_none() => app
+            .note("⚠ /delete runs in a terminal chat; in the app use Delete from the session menu"),
+        CommandAction::Delete => {
+            let found = super::slash_commands::session_store(session, &app.session_id);
+            match found {
+                Some((store, id)) => super::delete_flow::open(app, &store, &id, true).await,
+                None => app.note("not ready yet; try /delete again in a moment"),
+            }
+        }
+        CommandAction::Skills => super::fork_cmd::skills(catalog, app),
         CommandAction::Quit => return Ok(DispatchOutcome::Quit),
         CommandAction::Claude => {
             // The switch itself runs after the TUI has restored the terminal (see `chat`).
@@ -369,6 +241,11 @@ pub(crate) async fn dispatch_command(
         CommandAction::Subagents(explicit) => {
             super::subagents::set_subagent_pin_release(session, app, explicit).await;
         }
+        CommandAction::Crew(choice) => super::subagents::run_crew(session, app, choice).await,
+        CommandAction::Delegation(explicit) => {
+            super::subagents::set_delegation(session, app, explicit).await;
+        }
+        CommandAction::Theme(name) => super::theme_cmd::run_theme(app, name),
         CommandAction::Agents => super::agents_cmd::list_agents(session, app).await,
         // `/models` opens the interactive model browser: a provider list (with global counts in
         // the heading) that drills into each provider's models on Enter; Esc steps back.
@@ -644,9 +521,23 @@ and keep going."
             gates,
             max_tokens,
             max_minutes,
+            budget,
+            contract,
         } => {
-            return gates::goal_outcome(session, app, objective, gates, max_tokens, max_minutes)
-                .await;
+            return gates::goal_outcome(
+                session,
+                app,
+                objective,
+                gates,
+                max_tokens,
+                max_minutes,
+                budget,
+                contract,
+            )
+            .await;
+        }
+        CommandAction::GoalControl(control) => {
+            return goal_control_outcome(session, app, control).await;
         }
         // `/pr [title]` — a one-liner over the deterministic `open_pr` tool, which pushes and
         // opens the PR with generated evidence + provenance (docs/features/open-pr.md).
@@ -693,12 +584,13 @@ and keep going."
         // `/duel <task>` — model arena: race 2-3 mesh models on the same task, each in its own
         // isolated worktree, then pick a winner from a comparable picker.
         CommandAction::Duel(text) => {
-            let text = text.trim().to_string();
-            if text.is_empty() {
-                app.note("usage: /duel <task> — races 2-3 mesh models on the same task");
-                return Ok(DispatchOutcome::Handled);
-            }
-            return Ok(DispatchOutcome::RunDuel { task: text });
+            return Ok(match forge_core::duel_judge::DuelSpec::parse(&text) {
+                Ok(spec) => DispatchOutcome::RunDuel { spec },
+                Err(e) => {
+                    app.note(&e);
+                    DispatchOutcome::Handled
+                }
+            });
         }
         // `/voice` (also Ctrl+V) — open the recording overlay. If the configured whisper model
         // isn't on disk yet, kick off the download in the background (progress feeds the overlay)
@@ -818,6 +710,15 @@ and keep going."
         }
         // `/export [path]` — render THIS session's transcript to one self-contained HTML file.
         CommandAction::Export(path_arg) => return export_cmd(session, path_arg, app).await,
+        CommandAction::Stats(days) => {
+            let text = match crate::open_store().and_then(|store| {
+                super::super::stats_poster::run(&store, days.unwrap_or(365), None)
+            }) {
+                Ok(text) => text,
+                Err(error) => format!("stats unavailable: {error}"),
+            };
+            emit_text(tui, app, &text);
+        }
         CommandAction::Usage => {
             // Open immediately with fast session data; bridge stats load in background.
             let (
@@ -926,19 +827,65 @@ and keep going."
             };
             return Ok(DispatchOutcome::ToggleRemote { exposure });
         }
-        CommandAction::Anywhere => {
-            match crate::anywhere::tui_status_summary() {
-                Ok(summary) => app.note(&summary),
-                Err(error) => app.note(&format!("⚠ Forge Anywhere status unavailable: {error}")),
-            }
-            let url = "https://app.forge.adulari.dev/anywhere";
-            match crate::cli::commands::mcp::open_browser(url) {
-                Ok(()) => {
-                    app.note("Opening Forge Anywhere setup, Recovery Center, and Approval inbox…")
-                }
-                Err(error) => app.note(&format!("⚠ could not open the system browser: {error}")),
+        CommandAction::Notes if tui.is_some() => {
+            let project = session
+                .lock()
+                .await
+                .workspace_root()
+                .to_string_lossy()
+                .into_owned();
+            app.notes_overlay.open();
+            app.notes_overlay.data.project = forge_store::project_key(&project);
+        }
+        CommandAction::Notes => {
+            app.note("/notes opens in the interactive TUI. From a shell, use: forge notes")
+        }
+        CommandAction::Run if tui.is_some() => app.run_menu.open(),
+        CommandAction::Run => {
+            app.note("/run needs the interactive TUI; define actions under [[actions]] in .forge/config.toml");
+        }
+        CommandAction::Control => super::control_menu::open(app, None),
+        CommandAction::Turns => {
+            match super::slash_commands::session_store(session, &app.session_id) {
+                Some((store, id)) => super::turns_menu::open(app, &store, &id),
+                None => app.note("/turns is not ready for this turn yet; try again in a moment"),
             }
         }
+        CommandAction::Contract => super::contract_menu::open(app),
+        CommandAction::AgentClis => agents_menu::open_or_explain(app, tui.is_some()),
+        CommandAction::Anywhere if tui.is_some() => app.anywhere_menu.open(),
+        CommandAction::Import if tui.is_some() => app.import_menu.open(super::import_menu::fallback_dir()),
+        CommandAction::Issues if tui.is_some() => app.issues_menu.open(),
+        CommandAction::Issues => app.note("/issues opens in a terminal chat; run `forge issues` instead"),
+        CommandAction::Queue if tui.is_some() => app.queue_menu.open(),
+        CommandAction::Queue => app.note("/queue opens in a terminal chat; run `forge prs queue` instead"),
+        CommandAction::Ci => app.ci_menu.open(),
+        CommandAction::Ship if tui.is_some() => app.ship_menu.open(),
+        CommandAction::Ship => app.note("/ship opens in a terminal chat; run `forge ship <session>` instead"),
+        CommandAction::ContinueClaude(q) if tui.is_some() => super::import_menu::cont_claude(app, q),
+        CommandAction::ContinueClaude(_) => app.note("/continue-claude needs a terminal chat; run `forge switch --to forge` instead"),
+        CommandAction::Import => app.note("/import opens in a terminal chat; run `forge import scan` and `forge import sessions` instead"),
+        CommandAction::Worktree(arg) => {
+            super::workspace_menu::worktree_command(&arg, session, app, tui.is_some())
+        }
+        CommandAction::Project if tui.is_some() => {
+            super::workspace_menu::open(app, forge_tui::workspace_menu::Kind::Projects)
+        }
+        CommandAction::Project => app.note("/project opens an overlay in the chat TUI"),
+        CommandAction::Clone(url) => super::workspace_menu::clone_command(&url, app, tui.is_some()),
+        CommandAction::Home => super::workspace_menu::home_command(session, app).await,
+        CommandAction::Strip(arg) => super::panes::toggle(app, "strip", &arg),
+        CommandAction::Sidebar(arg) => super::panes::toggle(app, "sidebar", &arg),
+        CommandAction::Ide if tui.is_some() => app.ide_requested = true,
+        CommandAction::Ide => app.note("/ide needs the interactive chat; run `forge ide`"),
+        CommandAction::Jobs if tui.is_some() => app.jobs_overlay.open(),
+        CommandAction::Jobs => app.note("/jobs needs the interactive chat"),
+        CommandAction::History(query) if tui.is_some() => app.history_overlay.open(&query),
+        CommandAction::History(_) => app.note("/history needs the interactive chat"),
+        CommandAction::Diff(path) if tui.is_some() && app.fullscreen && path.trim().is_empty() => {
+            app.open_diff_overlay()
+        }
+        CommandAction::Anywhere => super::anywhere_menu::status_and_open_page(app),
         // `/remember <text>` — save a durable memory for this project.
         CommandAction::Remember(text) => {
             let text = text.trim().to_string();
@@ -968,6 +915,8 @@ and keep going."
             let cwd = session.lock().await.workspace_root().to_path_buf();
             app.note(&crate::cli::commands::dispatch::chat_dispatch_note(&prompt, &cwd).await);
         }
+        // `/host` — machines added with `forge host add`.
+        CommandAction::Host(arg) => super::host_menu::show(app, &arg),
         // `/memories` — list this project's memories.
         CommandAction::Memories => {
             let scope = session.lock().await.workspace_scope();
@@ -998,6 +947,7 @@ and keep going."
                     if enable {
                         let exe = forge_types::self_exe::forge_executable();
                         let server = forge_config::McpServerConfig {
+                            disabled_tools: Vec::new(),
                             name: "forge".to_string(),
                             transport: forge_config::McpTransport::Stdio {
                                 command: exe.to_string_lossy().into_owned(),
@@ -1047,6 +997,7 @@ and keep going."
                     forge_config::StatuslineWidget::QuotaOpencodeGo => "quota_opencode_go".into(),
                     forge_config::StatuslineWidget::QuotaPace => "quota_pace".into(),
                     forge_config::StatuslineWidget::McpStatus => "mcp_status".into(),
+                    forge_config::StatuslineWidget::AnywhereSync => "anywhere_sync".into(),
                     forge_config::StatuslineWidget::Custom {
                         text,
                         shell: Some(cmd),
@@ -1095,12 +1046,13 @@ and keep going."
                         }
                         "quota_pace" | "pace" => forge_config::StatuslineWidget::QuotaPace,
                         "mcp_status" | "mcp" => forge_config::StatuslineWidget::McpStatus,
+                        "anywhere_sync" | "sync" => forge_config::StatuslineWidget::AnywhereSync,
                         other => {
                             app.note(&format!(
                                 "⚠ unknown widget '{other}' — use: model, tier, session_cost, \
                                  effort, mode, turn_elapsed, tokens_in, tokens_out, \
                                  session_tokens, git_branch, repo_name, quota_claude, \
-                                 quota_codex, quota_opencode_go, quota_pace, mcp_status \
+                                 quota_codex, quota_opencode_go, quota_pace, mcp_status, anywhere_sync \
                                  (custom/shell widgets are \
                                  edited directly in the config file — see `/statusline edit`)"
                             ));
@@ -1108,22 +1060,37 @@ and keep going."
                         }
                     };
                     let cfg = &mut app.statusline_config;
-                    let pos_right = cfg.right.iter().position(|w| w == &widget);
-                    let pos_left = cfg.left.iter().position(|w| w == &widget);
-                    if let Some(i) = pos_right {
-                        cfg.right.remove(i);
+                    if widget == forge_config::StatuslineWidget::AnywhereSync && !cfg.lists(&widget)
+                    {
+                        cfg.hide_sync_badge = !cfg.hide_sync_badge;
+                        let hidden = cfg.hide_sync_badge;
                         app.note(&format!(
-                            "statusline: removed '{widget_name_str}' from right"
+                            "statusline: sync badge {}",
+                            if hidden {
+                                "hidden"
+                            } else {
+                                "shown while sync is on"
+                            }
                         ));
-                    } else if let Some(i) = pos_left {
-                        cfg.left.remove(i);
-                        app.note(&format!(
-                            "statusline: removed '{widget_name_str}' from left"
-                        ));
-                    } else {
-                        cfg.right.push(widget);
-                        app.note(&format!("statusline: added '{widget_name_str}' to right"));
+                        match forge_config::write_statusline_config(&app.statusline_config.clone())
+                        {
+                            Ok(path) => app.note(&format!("  saved → {}", path.display())),
+                            Err(e) => app.note(&format!("  ⚠ could not save config: {e}")),
+                        }
+                        return Ok(DispatchOutcome::Handled);
                     }
+                    let note = match cfg.toggle_widget(widget) {
+                        forge_config::WidgetToggle::RemovedRight => {
+                            format!("statusline: removed '{widget_name_str}' from right")
+                        }
+                        forge_config::WidgetToggle::RemovedLeft => {
+                            format!("statusline: removed '{widget_name_str}' from left")
+                        }
+                        forge_config::WidgetToggle::AddedRight => {
+                            format!("statusline: added '{widget_name_str}' to right")
+                        }
+                    };
+                    app.note(&note);
                     match forge_config::write_statusline_config(&app.statusline_config.clone()) {
                         Ok(path) => app.note(&format!("  saved → {}", path.display())),
                         Err(e) => app.note(&format!("  ⚠ could not save config: {e}")),
@@ -1233,7 +1200,11 @@ script with `return <final result>` so the run yields a relayable answer.\n\nGoa
         | CommandAction::McpReconnect(_)
         | CommandAction::AddDir(_)
         | CommandAction::Doctor
-        | CommandAction::Rename(_) => super::slash_commands::dispatch(action, session, app).await,
+        | CommandAction::Bug(_)
+        | CommandAction::Rename(_)
+        | CommandAction::Star
+        | CommandAction::Done
+        | CommandAction::Archived(_) => super::slash_commands::dispatch(action, session, app).await,
         // Not a builtin → try the file-based command/skill catalog.
         CommandAction::Unknown(_) => {
             return dispatch_catalog(line, catalog, session, app, armed, trust_project, busy).await

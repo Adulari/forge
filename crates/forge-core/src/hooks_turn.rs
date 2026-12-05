@@ -28,22 +28,49 @@ impl Session {
         guidance: &[String],
         tier_override: Option<TaskTier>,
     ) -> Result<LoopOutcome, CoreError> {
+        let guidance = self.guidance_with_crews(prompt, guidance);
+        let guidance = guidance.as_slice();
         // Boxed: the turn body is the largest future in the crate, and every caller (bench, serve,
         // the TUI) would otherwise inline its layout and overflow rustc's query depth.
         if IN_TURN.try_with(|_| ()).is_ok() {
             return Box::pin(self.run_turn_body(prompt, guidance, tier_override)).await;
         }
+        self.announce_catalog_changes();
         for text in crate::hooks_async::take(&self.id) {
             self.inject_hook_context(&text);
         }
+        if self.goal_contract_requested() {
+            self.resolve_goal_contract().await;
+            if !matches!(
+                self.contract_outcome,
+                Some(crate::goal_contract::ContractOutcome::Approved(_))
+            ) {
+                return Ok(LoopOutcome::final_answer(
+                    "The goal contract was not approved, so the goal did not start.".to_string(),
+                ));
+            }
+        }
+        forge_reporting::event("turn_start", None);
+        let started = std::time::Instant::now();
+        let _turn_guard = self.turn_end_guard();
         let result = IN_TURN
             .scope(
                 (),
                 Box::pin(self.run_turn_body(prompt, guidance, tier_override)),
             )
             .await;
+        forge_reporting::event(
+            if result.is_ok() {
+                "turn_end"
+            } else {
+                "turn_error"
+            },
+            Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
+        );
         self.close_shell_diagnoses();
+        self.finish_turn_row(&result);
         if let Err(error) = &result {
+            crate::error_report::report_turn_error(error);
             self.fire_stop_failure(error).await;
         }
         result
@@ -143,6 +170,7 @@ pub(crate) fn stop_failure_kind(error: &CoreError) -> Option<&'static str> {
             "unavailable" => overloaded_or_server(last_error),
             "auth failed" => "authentication_failed",
             "request error" => "invalid_request",
+            "provider busy" => "overloaded",
             "not available on this account" => "model_not_found",
             r if r.starts_with("unsupported") => billing_or_invalid(last_error),
             _ => "unknown",
@@ -155,6 +183,7 @@ fn provider_failure_kind(e: &ProviderError) -> &'static str {
     match e {
         ProviderError::RateLimited { .. } => "rate_limit",
         ProviderError::Unavailable(message) => overloaded_or_server(message),
+        ProviderError::Overloaded { .. } => "overloaded",
         ProviderError::Auth(_) => "authentication_failed",
         ProviderError::Capability(message) => billing_or_invalid(message),
         ProviderError::NoModelAccess(_) => "model_not_found",

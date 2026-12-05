@@ -11,7 +11,6 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use chrono::{Datelike, Local};
 use serde_json::Value;
 
 #[derive(Debug, Default, Clone)]
@@ -136,7 +135,11 @@ pub fn probe_claude_limits() -> Vec<(String, f64, Option<i64>)> {
         let mut cmd = probe_command();
         // The bridge's hook-free claude config dir (and its other bridge settings), so the
         // user's SessionStart/UserPromptSubmit hooks do not run for a quota read.
-        for (key, value) in forge_provider::claude_bridge_env() {
+        let Ok(env) = forge_provider::claude_bridge_env() else {
+            let _ = tx.send(Err(std::io::Error::other("claude bridge not configured")));
+            return;
+        };
+        for (key, value) in env {
             cmd.env(key, value);
         }
         // `--debug` makes the real `claude` CLI write verbose diagnostic output straight to the
@@ -181,6 +184,12 @@ pub fn probe_claude_limits() -> Vec<(String, f64, Option<i64>)> {
             "anthropic-ratelimit-unified-7d-utilization",
             "anthropic-ratelimit-unified-7d-reset",
             "weekly",
+        ),
+        // The per-model (Fable) weekly meter; only accounts that have it get these headers.
+        (
+            "anthropic-ratelimit-unified-7d_oi-utilization",
+            "anthropic-ratelimit-unified-7d_oi-reset",
+            forge_types::subscription_pacing::FABLE_WEEKLY_WINDOW,
         ),
     ] {
         if let Some(frac) = first_float_after(&text, utilization_header) {
@@ -230,11 +239,7 @@ fn first_reset_after(text: &str, key: &str) -> Option<i64> {
                 .parse::<i64>()
                 .ok()
                 .filter(|value| *value > 1_000_000_000)
-                .or_else(|| {
-                    chrono::DateTime::parse_from_rfc3339(token)
-                        .ok()
-                        .map(|timestamp| timestamp.timestamp())
-                })
+                .or_else(|| crate::timefmt::parse_rfc3339(token))
         })
 }
 
@@ -329,10 +334,12 @@ fn codex_line_observed_at(v: &Value, path: &Path) -> Option<i64> {
 
 /// All Codex session `.jsonl` files from the last `look_back` days, sorted newest-first.
 fn jsonl_files_in_recent_days(root: &Path, look_back: u32) -> Vec<PathBuf> {
-    let now = Local::now();
+    let now = jiff::Zoned::now();
     let mut all: Vec<PathBuf> = Vec::new();
     for delta in 0..=look_back {
-        let day = now.date_naive() - chrono::Duration::days(delta as i64);
+        let day = now
+            .date()
+            .saturating_sub(jiff::Span::new().days(i64::from(delta)));
         let dir = root
             .join(day.year().to_string())
             .join(format!("{:02}", day.month()))
@@ -595,9 +602,7 @@ fn now_epoch() -> i64 {
 }
 
 fn parse_ts(s: &str) -> i64 {
-    s.parse::<chrono::DateTime<chrono::Utc>>()
-        .map(|d| d.timestamp())
-        .unwrap_or(0)
+    crate::timefmt::parse_rfc3339(s).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -606,7 +611,7 @@ mod tests {
 
     /// Write a rollout file under `<home>/.codex/sessions/<today>/` and return its path.
     fn write_named_rollout(home: &Path, name: &str, lines: &str) -> PathBuf {
-        let now = Local::now();
+        let now = jiff::Zoned::now();
         let dir = home
             .join(".codex/sessions")
             .join(now.year().to_string())
@@ -644,9 +649,9 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let now = now_epoch();
         // A line whose event timestamp is 2 hours old — observed_at must reflect THAT, not now.
-        let two_hours_ago = chrono::DateTime::from_timestamp(now - 7200, 0)
+        let two_hours_ago = jiff::Timestamp::from_second(now - 7200)
             .unwrap()
-            .to_rfc3339();
+            .to_string();
         write_rollout(
             home.path(),
             &token_count_line(Some(&two_hours_ago), now + 3600, now + 86400),
@@ -746,7 +751,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let now = now_epoch();
         let line = serde_json::json!({
-            "timestamp": chrono::DateTime::from_timestamp(now - 30, 0).unwrap().to_rfc3339(),
+            "timestamp": jiff::Timestamp::from_second(now - 30).unwrap().to_string(),
             "type": "event_msg",
             "payload": {
                 "type": "token_count",
@@ -883,9 +888,9 @@ mod tests {
     }
 
     fn claude_line(secs_ago: i64, inp: u64, out: u64) -> String {
-        let ts = chrono::DateTime::from_timestamp(now_epoch() - secs_ago, 0)
+        let ts = jiff::Timestamp::from_second(now_epoch() - secs_ago)
             .unwrap()
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            .to_string();
         format!(
             r#"{{"type":"assistant","timestamp":"{ts}","message":{{"usage":{{"input_tokens":{inp},"output_tokens":{out}}}}}}}"#
         ) + "\n"
@@ -955,5 +960,23 @@ mod tests {
         let mut stats = BridgeStats::default();
         fetch_claude(&mut stats, home.path());
         assert_eq!((stats.claude_weekly_in, stats.claude_weekly_out), (7, 3));
+    }
+}
+
+#[cfg(test)]
+mod time_pins {
+    use super::*;
+
+    #[test]
+    fn rollout_timestamps_parse_to_epoch_seconds_and_garbage_is_zero() {
+        assert_eq!(parse_ts("2023-11-14T22:13:20Z"), 1_700_000_000);
+        assert_eq!(parse_ts("2023-11-14T22:13:20.999Z"), 1_700_000_000);
+        assert_eq!(parse_ts("2023-11-14T23:13:20+01:00"), 1_700_000_000);
+        assert_eq!(
+            parse_ts("2023-11-14T22:13:20.123456789+00:00"),
+            1_700_000_000
+        );
+        assert_eq!(parse_ts("not a time"), 0);
+        assert_eq!(parse_ts(""), 0);
     }
 }

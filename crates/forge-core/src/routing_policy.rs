@@ -78,6 +78,11 @@ impl Session {
                 format!("llm ({m}) — actual tier may differ from this heuristic preview")
             }
         };
+        exp.rationale = with_family_note(
+            std::mem::take(&mut exp.rationale),
+            &exp.pick,
+            self.config.harness.family_profiles,
+        );
         Some(exp)
     }
 
@@ -98,6 +103,7 @@ impl Session {
             tier_override: self.pinned_tier,
             effort: self.pinned_effort(),
             project: self.project.clone(),
+            family_profiles: self.config.harness.family_profiles,
             routing_context: RoutingContext::from_messages(&self.transcript)
                 .with_session_affinity(
                     self.route_affinity.clone(),
@@ -253,7 +259,17 @@ impl Session {
         let os = std::env::consts::OS;
         let env = format!("<env>\nworking_directory: {cwd}\nplatform: {os}\n</env>");
         let base = crate::commit_policy::apply(FORGE_SYSTEM, self.commit_policy());
-        let mut msgs = vec![Message::system(base.as_ref()), Message::system(env)];
+        let mut base = base.into_owned();
+        if !self.task_tool_on() {
+            base = crate::strip_task_bullet(&base);
+        }
+        if self.harness_flags.completion_contract {
+            base.push_str(crate::stop_guards::COMPLETION_CONTRACT);
+        }
+        if let Some(delta) = self.config.harness.family_prompt_delta(&self.harness_model) {
+            base.push_str(delta);
+        }
+        let mut msgs = vec![Message::system(base), Message::system(env)];
         // Headless code-change turns (bench swe) get the minimal-diff bias — per-request system
         // context, so it reaches direct AND bridge providers without touching the bridge preamble.
         if self.expect_code_change {
@@ -284,6 +300,22 @@ impl Session {
         // message). The live env block and any minimal-diff bias are kept.
         if let Some(override_prompt) = self.system_prompt_override(model) {
             preamble[0].content.clone_from(override_prompt);
+            if self.harness_flags.completion_contract {
+                preamble[0]
+                    .content
+                    .push_str(crate::stop_guards::COMPLETION_CONTRACT);
+            }
+            if let Some(delta) = self.config.harness.family_prompt_delta(&self.harness_model) {
+                preamble[0].content.push_str(delta);
+            }
+        }
+        // A bridged model's tools come from `forge mcp-serve`, which stays in replace mode, so it
+        // must not be told to edit by line anchor.
+        if !forge_provider::is_cli_bridge(model) {
+            preamble[0].content.push_str(self.edit_mode_note());
+            if specs.iter().any(|s| s.name == crate::recall::RECALL_TOOL) {
+                preamble[0].content.push_str(crate::recall::SYSTEM_LINE);
+            }
         }
         // Codemode guidance rides with the tool itself: present exactly when `run_code` is
         // advertised, static text so the cached prefix stays stable. A bridge is handed the
@@ -292,6 +324,11 @@ impl Session {
         // call a tool neither can see.
         if crate::codemode::guidance_advertised(specs) && !forge_provider::is_cli_bridge(model) {
             preamble.insert(1, Message::system(crate::codemode::GUIDANCE));
+        }
+        if specs.iter().any(|s| s.name == forge_tools::PYTHON_TOOL)
+            && !forge_provider::is_cli_bridge(model)
+        {
+            preamble.insert(1, Message::system(crate::eval_kernel::GUIDANCE));
         }
         // The pinned session context follows the stable prefix, so the provider can cache that
         // prefix on its own and only the block behind it moves when its content does.
@@ -465,6 +502,7 @@ Rules:\n\
             "auto-classify" => Some(64),
             "memory" | "shell-diagnose" => Some(256),
             "btw" | crate::goal_evaluator::GOAL_EVALUATOR_PURPOSE => Some(2_048),
+            crate::goal_contract::GOAL_CONTRACT_PURPOSE => Some(4_096),
             "vision-describe" => Some(1_500),
             _ => None,
         };
@@ -538,6 +576,7 @@ Rules:\n\
             response_chain_prefix_tokens: 0,
             response_format: None,
             require_tool_call: false,
+            echo_reasoning: false,
             deny_data_collection: false,
         };
 
@@ -626,4 +665,13 @@ Rules:\n\
 
         Ok(Some(resp.content))
     }
+}
+
+/// `rationale` with the harness family profile of the picked model appended, so `/mesh` and
+/// `forge mesh` show which tuning is active.
+pub(crate) fn with_family_note(rationale: String, pick: &str, family_profiles: bool) -> String {
+    format!(
+        "{rationale} — harness: {}",
+        forge_config::model_family::describe(pick, family_profiles)
+    )
 }

@@ -75,7 +75,6 @@ impl Session {
         // status-bar ModelSearch event until the halfway point.
         let mut pinned_outage_attempts = 0u32;
         let mut pinned_outage_waited = std::time::Duration::ZERO;
-        let mut pinned_outage_warned_halfway = false;
         // The previous outage attempt's error text when it came back fast — the
         // "identical fast rejection twice" detector in `request_model_response`.
         let mut pinned_outage_last_error: Option<String> = None;
@@ -125,6 +124,7 @@ impl Session {
         }
         // Mid-intent nudges sent in the current stretch of idleness; see `followup_intent_nudge`.
         let mut followup_intent_nudges = 0usize;
+        let mut thinking_loop = crate::stop_guards::ThinkingLoop::default();
         let mut silence = crate::silence_guard::SilenceTracker::new(std::time::Instant::now());
         let mut codemode_steer = crate::codemode::Steer::default();
         // `toolcall_repair_nudges`: bounded retries when a direct model writes a tool call as TEXT
@@ -270,11 +270,13 @@ impl Session {
                 &mut pinned_rl_waited,
                 &mut pinned_outage_attempts,
                 &mut pinned_outage_waited,
-                &mut pinned_outage_warned_halfway,
                 &mut pinned_outage_last_error,
                 step,
             )
             .await?;
+            // The retry allowance is per request: a long pass that rode out two blips early must
+            // still get its retries when a third one lands hundreds of steps later.
+            transient_retries = 0;
             // A bridge's `worktree` call moved the session inside `mcp-serve`; a direct one moved
             // it in-process. Either way the next request (and bridge spawn) runs at the new root.
             if let Some(before) = bridge_cwd {
@@ -307,10 +309,18 @@ impl Session {
 
             if resp.wants_tools() || bridge_tool_progress {
                 followup_intent_nudges = 0;
+                thinking_loop.reset();
                 self.rearm_empty_reply_nudge();
             }
 
             if let Some(text) = self.hard_guard_after_call(resp.usage.cost_usd) {
+                if resp.wants_tools() {
+                    self.close_unrun_tool_calls(&resp.tool_calls, &text)?;
+                } else {
+                    // The reply streamed to the person but is stored provider-only until a turn
+                    // accepts it; this turn ends here, so publish it before the reason below.
+                    self.publish_terminal_answer(&resp.content)?;
+                }
                 final_text = text;
                 hit_step_cap = false;
                 halted_by_loop_guard = true;
@@ -408,7 +418,9 @@ impl Session {
                         hit_step_cap = false;
                         break;
                     }
-                } else if self.inject_steers(&resp.content) {
+                } else if self.inject_steers(&resp.content)
+                    || self.thinking_loop_nudge(&resp.content, &mut thinking_loop, &active_model)
+                {
                     // The user queued a prompt while this response was being produced. Rather than
                     // ending the turn and starting a new one, continue with it now — the model
                     // keeps its working context and the queued instruction lands as soon as it
@@ -611,36 +623,8 @@ impl Session {
                         // else: accepted (clean / no-artifacts / unverified) — fall through to terminal.
                     }
                 } else {
-                    // Honest-failure guard: a direct model wrote a tool call as TEXT (e.g.
-                    // `<invoke>`/`default_api:` markup) instead of invoking it, and neither the
-                    // provider nor the text-recovery pass turned it into a real call — so NOTHING
-                    // ran. Accepting this as the final answer is how a turn "succeeds" while having
-                    // merged no PR and pushed no tag. Detect it and nudge the model to actually
-                    // call the tool (bounded); never silently accept narrated tool calls.
-                    if forge_provider::looks_like_unexecuted_tool_call(&resp.content) {
-                        const MAX_TOOLCALL_REPAIR_NUDGES: usize = 2;
-                        if toolcall_repair_nudges < MAX_TOOLCALL_REPAIR_NUDGES {
-                            toolcall_repair_nudges += 1;
-                            self.tools_advertised_once = true;
-                            self.presenter.emit(PresenterEvent::Warning(format!(
-                                "model wrote a tool call as text instead of invoking it — nothing ran; asking it to retry ({toolcall_repair_nudges}/{MAX_TOOLCALL_REPAIR_NUDGES})"
-                            )));
-                            let nudge = "Your last message contained a tool call written as TEXT \
-                                         (`<invoke …>`, a DeepSeek DSML block or `default_api:` \
-                                         syntax), or a block that was cut off or malformed. That \
-                                         tool DID NOT run — text is not a tool call. Make the call \
-                                         through the function-calling interface instead. Do not paste \
-                                         tool-call markup into your message.";
-                            let _ = self.push_note(forge_types::MessageKind::Continue, nudge);
-                            continue;
-                        }
-                        // Retries exhausted: do NOT pretend it worked. Surface it loudly so the user
-                        // knows the turn's actions never executed, then end (can't loop forever).
-                        self.presenter.emit(PresenterEvent::Warning(
-                            "model kept emitting tool calls as text that never executed — the turn did NOT complete its actions"
-                                .to_string(),
-                        ));
-                        resp.content = forge_provider::strip_tool_call_markup(&resp.content);
+                    if self.repair_text_tool_call(&mut resp, &mut toolcall_repair_nudges) {
+                        continue;
                     }
                     // Direct model, non-empty text, no tool call — usually the real final answer.
                     // But a weaker model often narrates its NEXT action ("now I'll edit X") without
@@ -649,7 +633,7 @@ impl Session {
                     // (bounded) so the work completes instead of ending the turn mid-task.
                     let open_titles = nudge_policy::open_titles(&self.tasks);
                     let unfinished = open_titles.len();
-                    if unfinished > 0 && self.advisory_nudges_on() {
+                    if unfinished > 0 && self.task_nudges_on() {
                         // Work is still open — any earlier "all done" verification is stale.
                         verify_attempts = 0;
                         let progress_now = (
@@ -679,16 +663,7 @@ impl Session {
                                 ));
                                 let nudge =
                                     nudge_policy::continue_nudge(&open_titles, continue_nudges);
-                                let nseq = self.next_seq();
-                                let _ = self.store.add_message(
-                                    &self.id,
-                                    nseq,
-                                    Role::System,
-                                    &nudge,
-                                    None,
-                                );
-                                self.transcript.push(Message::system(&nudge));
-                                self.ledger.note_gate();
+                                let _ = self.push_note(forge_types::MessageKind::Continue, nudge);
                                 continue;
                             }
                             ContinueNudge::BlockedStop => {
@@ -762,6 +737,26 @@ impl Session {
                         }
                     }
                 }
+                // The answer is being accepted: whatever is still open at this point is what the
+                // turn leaves behind, so it is reported as unfinished under every profile and
+                // whether or not the nudges were on.
+                if !self.tasks.is_empty() {
+                    self.turn_unfinished_tasks = nudge_policy::open_titles(&self.tasks);
+                }
+                let unresolved = verification_ledger.lock().unwrap().unresolved_summary();
+                let pass_mutations = mutations_ran.load(std::sync::atomic::Ordering::Relaxed);
+                if self
+                    .advisor_review_done(
+                        &resp.content,
+                        &active_model,
+                        pass_mutations,
+                        unresolved,
+                        &mut pre_review,
+                    )
+                    .await
+                {
+                    continue;
+                }
                 final_text = self.settle_answer(
                     resp.content,
                     pre_review.take(),
@@ -796,12 +791,16 @@ impl Session {
                 break;
             }
             let unresolved = verification_ledger.lock().unwrap().unresolved_summary();
-            if let Some(stop) = self.supervise_step(
-                &resp.content,
-                &step_observations,
-                self.done_task_count() > done_before,
-                unresolved.as_deref(),
-            ) {
+            if let Some(stop) = self
+                .supervise_step(
+                    &resp.content,
+                    &step_observations,
+                    self.done_task_count() > done_before,
+                    unresolved.as_deref(),
+                    &active_model,
+                )
+                .await
+            {
                 final_text = stop.final_text;
                 hard_guard_abort = stop.hard;
                 halted_by_loop_guard = true;
@@ -821,25 +820,15 @@ impl Session {
         // any single loop's count.
         self.mutations_this_turn += mutations_ran.load(std::sync::atomic::Ordering::Relaxed);
 
-        if let (true, true, Some(limit)) = (hit_step_cap, unattended, step_limit) {
-            final_text = self.abort_for_step_ceiling(limit);
-            halted_by_loop_guard = true;
-            hard_guard_abort = true;
-        }
-
-        // A loop guard (or an unrecoverable empty reply) can end a turn that did real work with
-        // nothing to say; never hand that back as the result.
-        if final_text.trim().is_empty()
-            && !hard_guard_abort
-            && !hit_step_cap
-            && !self.past_turn_deadline()
-            && tools_ran.load(std::sync::atomic::Ordering::Relaxed) > 0
-        {
-            final_text = self
-                .answer_for_halted_turn(&active_model, halted_by_loop_guard)
-                .await;
-            self.publish_terminal_answer(&final_text.clone())?;
-        }
+        let (final_text, halted_by_loop_guard, hard_guard_abort) = self
+            .close_out_turn_text(
+                final_text,
+                &active_model,
+                (hit_step_cap, unattended, step_limit),
+                (halted_by_loop_guard, hard_guard_abort),
+                tools_ran.load(std::sync::atomic::Ordering::Relaxed),
+            )
+            .await?;
 
         Ok(ModelLoopOutcome {
             final_text,

@@ -11,6 +11,21 @@ pub(crate) async fn mcp_cmd(cmd: Option<McpCmd>) -> Result<()> {
         Some(McpCmd::Agent { session, cwd }) => {
             return crate::mcp_agent::run(session, cwd).await;
         }
+        Some(McpCmd::Control { action }) => {
+            return match action {
+                None => crate::mcp_control::serve().await,
+                Some(ControlCmd::List) => {
+                    crate::mcp_control::list();
+                    Ok(())
+                }
+                Some(ControlCmd::Enable { tool }) => crate::mcp_control::set(&tool, true),
+                Some(ControlCmd::Disable { tool }) => crate::mcp_control::set(&tool, false),
+                Some(ControlCmd::Log { limit }) => {
+                    crate::mcp_control::log(limit);
+                    Ok(())
+                }
+            };
+        }
         Some(McpCmd::Import { path }) => return mcp_import(path),
         Some(McpCmd::Login {
             server,
@@ -44,6 +59,7 @@ pub(crate) async fn mcp_cmd(cmd: Option<McpCmd>) -> Result<()> {
         }
         Some(McpCmd::Remove { name, scope }) => return mcp_remove(name, scope),
         Some(McpCmd::Get { name }) => return mcp_get(name),
+        Some(McpCmd::Sync { to, dry_run }) => return sync::mcp_sync(&to, dry_run),
         Some(McpCmd::Tools { server }) => Some(server),
         Some(McpCmd::List) | None => None,
     };
@@ -309,6 +325,7 @@ mod login;
 pub(crate) use login::mcp_login;
 
 mod add;
+mod sync;
 
 pub(crate) async fn read_callback_params(
     stream: &mut tokio::net::TcpStream,

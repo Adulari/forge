@@ -234,6 +234,14 @@ pub const CUSTOM_OPENAI_PROVIDERS: &[CustomProvider] = &[
         seed_models: &[],
     },
     CustomProvider {
+        namespace: "subq",
+        endpoint: "https://api.subq.ai/v1/",
+        env_var: "SUBQ_API_KEY",
+        free: false,
+        label: "SubQ — pay per token (Savant, 4M-token context)",
+        seed_models: &["subq-savant-1.4"],
+    },
+    CustomProvider {
         namespace: "cerebras",
         endpoint: "https://api.cerebras.ai/v1/",
         env_var: "CEREBRAS_API_KEY",
@@ -469,6 +477,16 @@ pub fn custom_provider(namespace: &str) -> Option<&'static CustomProvider> {
     custom_provider_registry()
         .iter()
         .find(|p| p.namespace == namespace)
+}
+
+/// Whether `namespace` is a user-declared `[[providers.custom]]` gateway, as opposed to a native
+/// adapter or one of the built-in OpenAI-compatible hosts (groq, nvidia, together, ...).
+pub fn is_runtime_custom_provider(namespace: &str) -> bool {
+    !CUSTOM_OPENAI_PROVIDERS
+        .iter()
+        .any(|p| p.namespace == namespace)
+        && !PROVIDER_ENV_VARS.iter().any(|(n, _)| *n == namespace)
+        && custom_provider(namespace).is_some()
 }
 
 /// All custom OpenAI-compatible providers (built-in + runtime-registered).

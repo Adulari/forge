@@ -188,6 +188,18 @@ disconnects a non-event:
   exactly the row set above, so every existing client is unaffected. `elapsed_ms` is measured
   against `Store::history_epoch_with` for the SAME flag, so the scrubber's zero point is always
   the first row of the set the request actually returned.
+  The `forge serve` daemon's route takes four more opt-in parameters, all ignored by an older
+  daemon (so a client re-checks what it gets back): **`q=<text>`** keeps only rows whose text
+  contains it (case-insensitive for ASCII; tool rows are never searched), **`role=user|assistant`**
+  keeps one role (the app's prompt rail asks for `user`), **`around=<seq>`** returns the page that
+  ends 12 sequence numbers past `seq` so a jump to an unloaded row costs one request and `before`
+  continues from it, and **`integrity=1`** answers `{"history_gap": {count, reason} | null}`
+  instead of a page: `count` is how many rows of the session's message log are missing (sequence
+  numbers are dense from 0 and nothing deletes a row, so a hole means a damaged or repaired store).
+  The snapshot gains two additive fields: **`thread_error {category, summary, details}`**, set from
+  the end of a failed turn until the next turn starts, and **`history_gap {count, reason}`**, which
+  rides only on the one resync frame a reconnecting client gets when the event log could no longer
+  replay what it missed (`reason: "replay_window_exceeded"`).
 - **Rich transcript.** History messages and the live streaming edge render through a minimal
   markdown renderer written into the page (headings, lists, paragraphs, inline `code` /
   **bold** / *italic*, links as plain text — never live anchors) plus a self-contained
@@ -553,6 +565,16 @@ false`; the WS route still refuses those server-side (`reject_ws_if_local_read_o
 is cleared on clean exit *and* on start (a killed predecessor's port is very likely someone else's
 by now), and ignored once the presence heartbeat goes stale.
 
+**Presentation metadata (`provider` / `parent_id` / `diff_added` / `diff_removed` / `branch`).**
+`GET /api/sessions` rows also say which provider answers (the model id's namespace, e.g.
+`claude-cli`, `null` when the id has none), which session this one was forked from or spawned by,
+and how much its working tree has changed against HEAD (lines added and removed) on which branch.
+All five are additive. The git figures come from `serve/serve_session_meta.rs`, which refreshes them
+in the background every ten seconds per working directory: a request never waits on `git`, so a
+row's first listing carries `null`s and the next one the numbers. Clients nest a fork under its
+`parent_id` only when the parent is in the same list, and show a checkout's change count on a row
+only when no other listed session shares that directory.
+
 **Turn outcome (`last_turn_outcome` / `last_stop_reason`).** `busy: false` says a turn ended,
 never how. A session that did the work and one that burned a whole turn producing no assistant
 text and making no successful change were the same signal from the fleet API, the phone, and any
@@ -679,6 +701,42 @@ an explicit terminal close or session shutdown sends a bounded kill command, mar
 exited, and removes it from the registry. Reconnects reuse the same handle and replay its bounded
 history; a close never leaves an orphaned child behind.
 
+Each PTY's reader, writer and exit watcher run on their own threads, not the async runtime's
+blocking pool. Shutting a runtime down waits for blocking-pool tasks, and these block for as long
+as any process holds the PTY open, so a shell that ignores EOF (or a process its rc file started)
+would otherwise hold up daemon or test shutdown indefinitely.
+
+A shell that exits on its own is marked exited but keeps its history, so a tab can still be read.
+The `status` frame and `GET /api/terminals` then carry its `exit_code` (absent for a shell that was
+killed), after the daemon has drained the shell's last output. The socket stays open for up to 30
+seconds so the client can send a `close` frame to discard the terminal (what the apps do on exit
+code 0) or reattach with `restart=true` (the Restart button after any other code). The list also
+carries a per-terminal output counter, `sequence`, that moves on every output chunk or clear; the
+apps compare it with the value they last saw to mark a background tab as having new output.
+
+A project action (`[[actions]]` in `.forge/config.toml`) runs as a terminal keyed `act-<id>`, and
+its list entry carries an `action` field. Stop (`POST /api/terminals/actions/stop`) signals the
+whole process group and works even after the session was idle-unloaded; the idle sweep also keeps
+a session loaded while one of its actions runs. An `act-` terminal is never created as an
+interactive shell: `restart=true` on one re-runs the action from the project's config, and
+attaching to one that is gone returns 404. See `docs/features/project-actions.md`.
+
+`POST /api/sessions` starts the session's first terminal (`term-1`) right away so the dock opens
+onto a running shell. `[terminal] prewarm = false` turns that off, and a host with
+`[host] max_terminals` set never starts one early. `[terminal] shell` and `shell_args` choose what a
+new terminal runs (default `$SHELL`, `%COMSPEC%` on Windows).
+
+Two host-level rules also apply to terminals (see `docs/features/host-durability.md`). With
+`[host] max_terminals` set, a terminal that would exceed the host-wide ceiling is refused: the
+WebSocket upgrades and is closed at once with application code `4429` whose reason is the
+sentence the apps toast; terminals whose shell has exited do not count. And when the daemon shuts
+down, every attached terminal socket (like the session and fleet sockets) is closed with code
+`1001` and the reason `host restarting`, after running turns have finished.
+
+A terminal socket belongs to the paired client that opened it. Revoking that client (or rotating
+its token) closes its open terminal sockets at once instead of letting them run until the client
+disconnects; the shell itself keeps running for the remaining clients and the owner.
+
 ## 2g'. The model catalog is the daemon's, not the last terminal's
 
 `GET /api/models` used to project one thing: the on-disk discovery cache
@@ -792,3 +850,52 @@ schema is newer than the installed binary against the real store (see `AGENTS.md
 
 The stdin-prompt fix (`ef8a365`, feed CLI-bridge prompts via stdin to avoid `ARG_MAX`) is
 included on this branch — it's the prior commit this feature builds on.
+
+## Pairing and LAN trust
+
+`forge serve --lan` serves HTTPS with a self-signed certificate that is now **saved** under the
+config dir (`serve-tls-cert.pem` / `serve-tls-key.pem`, key 0600) and reused while the advertised
+host is unchanged. Its SHA-256 leaf fingerprint travels in the pairing link:
+
+    https://192.168.1.20:7420/#token=<hex>&fp=sha256:<hex>
+
+The old `https://host:7420/<token>` form still parses (it carries no pin). The desktop app dials
+the daemon through a loopback proxy that accepts only that leaf (`mobile/src-tauri/src/pinned.rs`)
+and answers "certificate changed, re-pair" on a mismatch. iOS and Android need a native pinning
+module and are not covered yet.
+
+- **Discovery.** The daemon advertises `_forge._tcp` over mDNS with TXT `id` and `fp`; the token is
+  never advertised. The desktop Connect screen lists these as unverified Nearby hosts. mDNS is
+  unauthenticated, so Nearby suggests an address only and never a pin: take the pin from the
+  pairing link or QR, or type the fingerprint `forge serve pair` prints into the sheet's
+  fingerprint field.
+- **Local-only endpoints.** Onboarding and daemon updates require a loopback TCP peer as well as a
+  loopback `Host`, so traffic relayed by the desktop's pinned proxy from a remote machine is refused.
+- **Tailscale.** `forge serve --tailscale` runs `tailscale serve --bg --https=443` against the
+  daemon and prints a QR for the MagicDNS address, whose certificate every device already trusts
+  (so the link carries no pin). Remote Access reports the state: not installed, logged out,
+  stopped, HTTPS certificates off, or ready.
+- **Reverse proxy.** `[remote] public_url = "https://forge.example.com"` makes links and QR codes
+  point at an origin you manage.
+
+## IDE mode routes
+
+Read and write routes behind the desktop IDE mode. All are token-scoped like the rest of `/api`; reads need `view`, the hunk write needs `workspace-write`. Over Forge Anywhere the read routes and `git_hunk` are typed `RouteId`s (`blame`, `session_jobs`, `session_job_tail`, `project_changes`, `git_hunk`); `git_hunk` is the only git write the bridge carries, because it can do no more than the already-bridged `write_workspace_file`. The mobile review dock still hides hunk actions over Anywhere, matching its read-only policy.
+
+| Route | Request | Response |
+|---|---|---|
+| `POST /api/git/hunk` | `{session, path, hunk_header, patch, action: "stage"\|"unstage"\|"revert"}`; `patch` is a single-file, single-hunk unified diff naming exactly `path` | `{ok, action}`. 400 for a patch that is not one hunk of `path` or a path outside the repository; 409 `stale_patch` when it no longer applies (refetch the diff); 409 `session_busy` for a revert while the session is mid-turn |
+| `GET /api/blame?session=&path=` | repo-relative path | `{path, line_count, lines: [{line, session_id, turn, model, tool_call_id, prompt_summary, created_at}]}`; only lines a recorded `write_file`/`edit_file` wrote are listed. Same attribution as `forge blame` (`crates/forge-cli/src/blame.rs`) |
+| `GET /api/sessions/{id}/jobs` | | `{jobs: [{id, command, running, status, started_at}]}` |
+| `GET /api/sessions/{id}/jobs/{job}/tail?lines=` | `lines` default 200, max 2000 | `{id, running, status, text}`; 404 for an unknown job |
+| `GET /api/projects/changes?cwd=` | any directory inside the project | `{cwd, sessions: [{session_id, title, branch, worktree, waiting, busy, files: [{path, kind, adds, dels, content_hash}], truncated}]}` |
+
+Hunk actions: `stage` applies the hunk to the index (`git apply --cached`, patch taken from the working-tree-vs-index diff), `unstage` undoes a staged hunk (`git apply -R --cached`, patch from the staged diff), `revert` undoes it in the working tree only (`git apply -R`). Reverting a hunk that is also staged means unstaging it first. Limitation: the diff route drops `\ No newline at end of file` markers, so a hunk that touches an unterminated last line cannot be applied and answers 409.
+
+Project changes: a worktree session lists its worktree against the fork point (the `GET /api/sessions/{id}/diff` machinery). Sessions sharing one checkout split that checkout's `git status`, attributed by the store's `write_file`/`edit_file` records made since the last commit; a file several sessions edited lists under each, and dirty files no record explains go under a synthetic session `unattributed`. Changes made by shell commands are not tool-call edits and are never attributed. `.forge/` is ignored. `content_hash` is a stable digest of the file's current bytes (`deleted` when absent).
+
+TUI: `/diff` opens the diff overlay; `x` then `y` reverts the hunk under the view in the working-tree source (`crates/forge-cli/src/cli/commands/run/hunk_revert.rs`). Mobile: the working-tree review cards show Stage/Unstage/Revert per hunk, and Session actions > Background jobs lists jobs with their log tail.
+
+## Terminal working directory
+
+The terminal WebSocket route (`serve_terminal.rs`) now starts the shell in the session's worktree when it has one, and otherwise in the session's current working directory (`session.cwd()`), so a session moved to another project opens its terminal in the right place, matching the git, changes and ports routes.

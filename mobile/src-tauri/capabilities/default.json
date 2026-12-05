@@ -5,6 +5,12 @@
   "webviews": ["main"],
   "permissions": [
     "core:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-minimize",
+    "core:window:allow-maximize",
+    "core:window:allow-unmaximize",
+    "core:window:allow-close",
+    "core:window:allow-set-title",
     "opener:default",
     "notification:default",
     "notification:allow-is-permission-granted",
@@ -16,7 +22,12 @@
     "dialog:allow-open",
     {
       "identifier": "http:default",
-      "allow": [{ "url": "http://*/*" }, { "url": "https://*/*" }]
+      "allow": [
+        { "url": "http://*/*" },
+        { "url": "https://*/*" },
+        { "url": "http://*:*/*" },
+        { "url": "https://*:*/*" }
+      ]
     }
   ]
 }

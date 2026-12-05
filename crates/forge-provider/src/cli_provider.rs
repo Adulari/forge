@@ -228,6 +228,16 @@ impl CliKind {
         }
     }
 
+    /// The executable's bare name (`claude`, `codex`, `agy`).
+    pub fn binary_name(self) -> &'static str {
+        self.default_binary()
+    }
+
+    /// Where the CLI resolves on this machine, or `None` when it is not installed.
+    pub fn binary_path(self) -> Option<std::path::PathBuf> {
+        resolve_on_path(self.default_binary())
+    }
+
     /// All bridge kinds.
     pub fn all() -> [CliKind; 3] {
         [CliKind::ClaudeCode, CliKind::Codex, CliKind::Antigravity]
@@ -566,7 +576,9 @@ async fn probe_claude_initialization_response(binary: &str) -> Option<ClaudeInit
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    apply_claude_bridge_home(CliKind::ClaudeCode, &mut cmd);
+    if apply_claude_bridge_home(CliKind::ClaudeCode, &mut cmd).is_err() {
+        return None;
+    }
     model_probe::quiet_probe(&mut cmd);
     let mut child = cmd.spawn().ok()?;
     let pid = child.id();
@@ -1886,6 +1898,20 @@ impl CliProvider {
         effort: Option<EffortLevel>,
         on_event: &mut EventSink<'_>,
     ) -> Result<ModelResponse, ProviderError> {
+        self.complete_routed_inner(model, messages, tools, checkpoint, effort, on_event)
+            .await
+            .map_err(|e| with_login_hint(self.kind, e))
+    }
+
+    async fn complete_routed_inner(
+        &self,
+        model: &str,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        checkpoint: Option<&CheckpointContext>,
+        effort: Option<EffortLevel>,
+        on_event: &mut EventSink<'_>,
+    ) -> Result<ModelResponse, ProviderError> {
         // P1 persistent transport (claude only, opt-out): drive the turn on a long-lived
         // `--input-format stream-json` process. `Fallback` means the live session couldn't be
         // established BEFORE any turn output ran, so retrying as one-shot can't double-execute a
@@ -2081,7 +2107,8 @@ impl CliProvider {
             "MCP_TOOL_TIMEOUT",
             (BRIDGE_TOOL_TIMEOUT_SECS * 1000).to_string(),
         );
-        apply_claude_bridge_home(self.kind, &mut cmd);
+        apply_claude_bridge_home(self.kind, &mut cmd)
+            .map_err(|hint| ProviderError::Auth(hint.to_string()))?;
         put_in_own_process_group(&mut cmd);
 
         let mut child = cmd.spawn().map_err(|e| {
@@ -2183,6 +2210,7 @@ impl CliProvider {
         let idle = self.timeout;
         let mut stalled = false;
         let mut interactive_auth = false;
+        let mut login_failed = false;
         let read = async {
             let mut lines = BufReader::new(stdout).lines();
             loop {
@@ -2274,8 +2302,14 @@ impl CliProvider {
                                 }
                                 Parsed::Thread(id) => codex_thread = Some(id),
                                 Parsed::Final(f) => final_text = Some(f),
-                                Parsed::Error(e) => in_band_error = Some(e),
+                                Parsed::Error(e) => {
+                                    login_failed |= is_login_failure(&self.binary, &e);
+                                    in_band_error = Some(e);
+                                }
                             }
+                        }
+                        if login_failed {
+                            break;
                         }
                     }
                 }
@@ -2307,6 +2341,21 @@ impl CliProvider {
             self.reset_session();
         }
 
+        if login_failed {
+            terminate(&mut child, pgid).await;
+            let stderr_text = err_task.await.unwrap_or_default();
+            let evidence = in_band_error.unwrap_or_default();
+            // Deliberately no `note_unauthenticated` here: a mid-turn 401/403 can be transient, and
+            // the process-lifetime verdict would outlive the user running the hinted login command.
+            tracing::debug!(
+                "{} turn hit a login failure: {evidence}",
+                self.kind.prefix()
+            );
+            return Err(ProviderError::Auth(format!(
+                "{evidence}{}",
+                stderr_suffix_for(&self.binary, &stderr_text)
+            )));
+        }
         if interactive_auth {
             terminate(&mut child, pgid).await;
             let stderr_text = err_task.await.unwrap_or_default();
@@ -2580,6 +2629,34 @@ fn is_cli_auth_instruction(text: &str) -> bool {
     lower.contains("not logged in") && (lower.contains("/login") || lower.contains("log in"))
 }
 
+/// Turn any bridge `Auth` failure into the one message that tells the user what to do and where:
+/// the CLI's own wording stays as evidence after it.
+fn with_login_hint(kind: CliKind, error: ProviderError) -> ProviderError {
+    match error {
+        ProviderError::Auth(evidence) if !evidence.contains("Log in on") => {
+            let evidence = evidence.trim();
+            let evidence: String = evidence.chars().take(200).collect();
+            let message = sign_in::logged_out_message(kind);
+            ProviderError::Auth(if evidence.is_empty() {
+                message
+            } else {
+                format!("{message} ({evidence})")
+            })
+        }
+        other => other,
+    }
+}
+
+/// An in-band error that means the login is dead. Waiting on the CLI after one only burns its
+/// own retry schedule (claude: ten attempts with backoff; codex: five reconnects): the owner's
+/// logged-out bridges took 863 s on average to say so.
+fn is_login_failure(binary: &str, error: &str) -> bool {
+    matches!(
+        classify_in_band_error(binary, error),
+        ProviderError::Auth(_)
+    )
+}
+
 fn classify_in_band_error(binary: &str, e: &str) -> ProviderError {
     let msg = format!("{binary} error: {e}");
     classify_in_band_error_with_message(binary, e, msg)
@@ -2678,6 +2755,8 @@ enum TurnError {
         /// otherwise replaying could repeat an irreversible side effect.
         tool_ran: bool,
     },
+    /// The CLI reported a dead login mid-turn; its own retries would only delay the verdict.
+    LoggedOut(String),
     /// stdout read errored.
     Read(std::io::Error),
     /// The process closed stdout before emitting the turn's `result`.
@@ -2696,6 +2775,7 @@ fn turn_error_to_provider(binary: &str, idle: Duration, e: TurnError) -> Provide
             "`{binary}` produced no output for {}s — killed (stalled, persistent)",
             idle.as_secs()
         )),
+        TurnError::LoggedOut(evidence) => ProviderError::Auth(evidence),
         TurnError::Read(io) => {
             ProviderError::Request(format!("reading `{binary}` output failed: {io}"))
         }
@@ -2817,7 +2897,7 @@ impl CliProvider {
             "MCP_TOOL_TIMEOUT",
             (BRIDGE_TOOL_TIMEOUT_SECS * 1000).to_string(),
         );
-        apply_claude_bridge_home(self.kind, &mut cmd);
+        apply_claude_bridge_home(self.kind, &mut cmd).map_err(std::io::Error::other)?;
         put_in_own_process_group(&mut cmd);
 
         tracing::debug!(target: "forge::turn", "bridge: spawn claude");
@@ -3226,59 +3306,18 @@ fn put_in_own_process_group(cmd: &mut Command) {
     }
 }
 
-/// Point a claude bridge subprocess at an isolated `CLAUDE_CONFIG_DIR` that mirrors the user's real
-/// claude config but with hooks stripped from its settings (see `claude_bridge_home` module docs).
-/// No-op for `Codex`/`Antigravity` — codex already isolates via `--ignore-user-config`, and
-/// antigravity has no hook concept here. Fails open on any error: a turn that runs with the user's
-/// real hooks is worse than desired but strictly better than a turn that fails to run at all.
-fn apply_claude_bridge_home(kind: CliKind, cmd: &mut Command) {
+/// Give a claude bridge subprocess its isolated config dir and explicit token (see
+/// `claude_bridge_auth`). No-op for `Codex`/`Antigravity`. `Err` is the setup hint for a claude
+/// bridge that has no token: the caller must not spawn it.
+fn apply_claude_bridge_home(kind: CliKind, cmd: &mut Command) -> Result<(), &'static str> {
     if kind != CliKind::ClaudeCode {
-        return;
+        return Ok(());
     }
-    for (key, value) in claude_bridge_env() {
+    for (key, value) in crate::claude_bridge_auth::claude_bridge_env()? {
         cmd.env(key, value);
     }
+    Ok(())
 }
-
-/// The environment of every `claude` process Forge drives: bridge turns, model probes and the quota
-/// probe.
-///
-/// - `CLAUDE_CONFIG_DIR`: the hook-free mirror of the user's claude config dir.
-/// - `ANTHROPIC_BASE_URL`: the Headroom proxy when one is configured (docs/features/
-///   token-savings.md); the claude CLI honours it, so the bridge's own API traffic goes through
-///   the same proxy the direct path uses.
-/// - `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, unless the user set it: Forge owns session memory
-///   (`remember`, pinned memories). claude's auto memory added ~2.3k characters of instructions to
-///   every request for a memory directory its disabled Write tool cannot reach, plus the project's
-///   `MEMORY.md` index (up to 25 KB).
-pub fn claude_bridge_env() -> Vec<(&'static str, std::ffi::OsString)> {
-    let mut env = Vec::new();
-    if let Some(proxy) = forge_config::headroom_route() {
-        env.push(("ANTHROPIC_BASE_URL", proxy.into()));
-    }
-    if std::env::var_os(CLAUDE_AUTO_MEMORY_ENV).is_none() {
-        env.push((CLAUDE_AUTO_MEMORY_ENV, "1".into()));
-    }
-    let Some(real_home) = crate::claude_bridge_home::real_claude_config_dir() else {
-        return env;
-    };
-    let Some(base) = forge_config::config_dir() else {
-        return env;
-    };
-    let isolated_dir = base.join(crate::claude_bridge_home::BRIDGE_HOME_DIR_NAME);
-    match crate::claude_bridge_home::prepare_claude_bridge_home(&real_home, &isolated_dir) {
-        Ok(()) => env.push(("CLAUDE_CONFIG_DIR", isolated_dir.into_os_string())),
-        Err(e) => {
-            tracing::warn!(
-                "failed to prepare isolated claude bridge home ({e}); running with the user's own \
-claude config (hooks may fire)"
-            );
-        }
-    }
-    env
-}
-
-const CLAUDE_AUTO_MEMORY_ENV: &str = "CLAUDE_CODE_DISABLE_AUTO_MEMORY";
 
 async fn terminate(child: &mut Child, pgid: Option<i32>) {
     #[cfg(unix)]
@@ -5455,9 +5494,39 @@ mod tests {
                     Some(1788595200),
                     QuotaStatus::Ok
                 ),
+                (
+                    "weekly_fable".into(),
+                    Some(0.39),
+                    Some(1788595200),
+                    QuotaStatus::Ok
+                ),
             ],
-            "both real windows, and the overage-included meter never overwrites weekly"
+            "every real window, the overage-included (Fable) meter in its own window"
         );
+    }
+
+    #[test]
+    fn claude_per_model_weekly_meters_never_collapse_into_the_all_models_weekly() {
+        for (raw, expected) in [
+            ("seven_day", "weekly"),
+            ("seven_day_overage_included", "weekly_fable"),
+            ("7d_oi", "weekly_fable"),
+            ("seven_day_opus", "weekly_opus"),
+            ("seven_day_sonnet", "weekly_sonnet"),
+            ("five_hour", "five_hour"),
+        ] {
+            assert_eq!(super::quota::normalize_window(raw), expected, "{raw}");
+        }
+        // A window's own status wins over the top-level one, which describes the window that fired.
+        let line = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"five_hour","unifiedWindows":{"five_hour":{"utilization":0.1,"resetsAt":1788360600},"seven_day_overage_included":{"utilization":1.0,"resetsAt":1788595200,"status":"rejected"}}}}"#;
+        let fable = parse_claude_line(line)
+            .into_iter()
+            .find_map(|p| match p {
+                Parsed::Quota { window, status, .. } if window == "weekly_fable" => Some(status),
+                _ => None,
+            })
+            .expect("fable window parsed");
+        assert_eq!(fable, forge_types::QuotaStatus::Exhausted);
     }
 
     #[test]
@@ -7722,6 +7791,151 @@ fi
             matches!(err, ProviderError::Auth(ref msg) if msg.contains("authentication required")),
             "CLI login failures must exclude the whole provider; got {err:?}"
         );
+    }
+
+    /// How long a logged-out bridge keeps its turn open: the fake CLI below retries for `RETRY_SECS`
+    /// with a line every half second (claude's `api_retry`, codex's reconnects, agy's prompt),
+    /// each of which used to count as liveness. The assertion is the time to the verdict.
+    #[cfg(unix)]
+    async fn logged_out_verdict(
+        kind: CliKind,
+        model: &str,
+        script: &str,
+    ) -> (ProviderError, Duration) {
+        let fake = install_fake_cli("forge-fake-logged-out", script);
+        let provider = CliProvider::new(kind).with_binary(&fake);
+        let mut on_event = |_: StreamEvent| {};
+        let started = std::time::Instant::now();
+        let err = provider
+            .complete(model, &[Message::user("hi")], &[], &mut on_event)
+            .await
+            .expect_err("a logged-out bridge must fail the call");
+        (err, started.elapsed())
+    }
+
+    #[cfg(unix)]
+    const RETRY_LOOP: &str =
+        "i=0; while [ $i -lt 16 ]; do echo '%LINE%'; sleep 0.5; i=$((i+1)); done\n";
+
+    #[cfg(unix)]
+    fn retry_script(line: &str) -> String {
+        format!("#!/bin/sh\n{}", RETRY_LOOP.replace("%LINE%", line))
+    }
+
+    #[cfg(unix)]
+    fn assert_login_hint(err: &ProviderError, command: &str) {
+        let ProviderError::Auth(msg) = err else {
+            panic!("expected a permanent auth failure, got {err:?}");
+        };
+        assert!(err.is_permanent());
+        assert!(msg.contains("Log in on "), "{msg}");
+        assert!(msg.contains(&format!("run `{command}`")), "{msg}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_retrying_a_rejected_login_fails_in_seconds_with_the_login_hint() {
+        let line = r#"{"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"retry_delay_ms":500,"error_status":401,"error":"authentication_failed"}"#;
+        let (err, took) =
+            logged_out_verdict(CliKind::ClaudeCode, "claude-cli::opus", &retry_script(line)).await;
+        assert_login_hint(&err, "claude setup-token");
+        assert!(
+            took < Duration::from_secs(3),
+            "took {took:?}; the fake retries for 8s"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_reconnecting_on_a_401_fails_in_seconds_with_the_login_hint() {
+        let line = r#"{"type":"error","message":"Reconnecting... 2/5 (unexpected status 401 Unauthorized: Missing bearer or basic authentication)"}"#;
+        let (err, took) =
+            logged_out_verdict(CliKind::Codex, "codex-cli::gpt-5.5", &retry_script(line)).await;
+        assert_login_hint(&err, "codex login");
+        assert!(
+            took < Duration::from_secs(3),
+            "took {took:?}; the fake retries for 8s"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_asking_to_sign_in_fails_in_seconds_with_the_login_hint() {
+        let line =
+            "Please sign in to view available models. Launch the CLI without arguments to sign in.";
+        let (err, took) = logged_out_verdict(
+            CliKind::Antigravity,
+            "agy-cli::gemini-3.1-pro",
+            &retry_script(line),
+        )
+        .await;
+        assert_login_hint(&err, "agy login");
+        assert!(
+            took < Duration::from_secs(3),
+            "took {took:?}; the fake retries for 8s"
+        );
+    }
+
+    /// The fast fail names the login command; running it must work without a daemon restart, so
+    /// the turn path may not leave a process-lifetime "logged out" verdict behind.
+    #[cfg(unix)]
+    #[test]
+    fn a_mid_turn_login_failure_does_not_unroute_the_bridge() {
+        let _guard = credentials::test_guard();
+        credentials::reset_live_verdicts();
+        let kind = CliKind::Antigravity;
+        let line =
+            "Please sign in to view available models. Launch the CLI without arguments to sign in.";
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (err, _) = rt.block_on(logged_out_verdict(
+            kind,
+            "agy-cli::gemini-3.1-pro",
+            &retry_script(line),
+        ));
+        assert_login_hint(&err, "agy login");
+        assert_ne!(
+            credentials::credentials(kind),
+            credentials::CliCredentials::Absent,
+            "the next call after the user logs in must reach the CLI again"
+        );
+        credentials::reset_live_verdicts();
+    }
+
+    /// The same shape for an OVERLOAD must stay a patient retry: only a rejected credential is a
+    /// verdict.
+    #[test]
+    fn an_overload_retry_is_not_a_login_failure() {
+        let overloaded = r#"{"type":"system","subtype":"api_retry","attempt":1,"error_status":529,"error":"server_error"}"#;
+        assert_eq!(parse_claude_line(overloaded), vec![Parsed::Activity]);
+        assert!(!is_login_failure("claude", "overloaded (529)"));
+        assert!(is_login_failure(
+            "claude",
+            "authentication_failed: 401 Not logged in"
+        ));
+    }
+
+    #[test]
+    fn the_login_hint_is_added_once_and_keeps_the_evidence() {
+        let first = with_login_hint(
+            CliKind::Codex,
+            ProviderError::Auth("401 Unauthorized".into()),
+        );
+        let ProviderError::Auth(msg) = &first else {
+            panic!("{first:?}")
+        };
+        assert!(
+            msg.contains("run `codex login`") && msg.contains("401 Unauthorized"),
+            "{msg}"
+        );
+        let twice = with_login_hint(CliKind::Codex, ProviderError::Auth(msg.clone()));
+        assert_eq!(format!("{twice:?}"), format!("{first:?}"));
+        assert!(matches!(
+            with_login_hint(CliKind::Codex, ProviderError::Unavailable("503".into())),
+            ProviderError::Unavailable(_)
+        ));
     }
 
     #[cfg(unix)]

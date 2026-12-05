@@ -21,11 +21,20 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+# runtime_version.rs is shared with tools/runtime-version, so build.rs hashes with the same code CI does.
+sha2 = "0.10"
+serde_json = "1"
+
+[features]
+# Test harnesses only (never enabled in a release build): lets FORGE_TEST_SELF_INSTALL=1 stand in
+# for "running from a mounted AppImage" and FORGE_TEST_UPDATE_ENDPOINT/_PUBKEY aim the updater at
+# a fake feed. Without this feature none of those variables is read.
+test-self-install = []
 
 [dependencies]
 # `tray-icon` is what makes the menu-bar extra (src/tray.rs) compile; on Linux it additionally
 # needs libayatana-appindicator3 (or libappindicator3) present at build time.
-tauri = { version = "2", features = ["tray-icon", "unstable"] }
+tauri = { version = "2", features = ["tray-icon", "unstable", "image-png"] }
 tauri-plugin-notification = "2"
 tauri-plugin-opener = "2"
 # The JS transport seam (mobile/src/lib/transport/index.ts) calls
@@ -34,13 +43,31 @@ tauri-plugin-opener = "2"
 tauri-plugin-http = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-websocket = "2"
-tauri-plugin-updater = "2"
+tauri-plugin-updater = "2.14"
 tauri-plugin-process = "2"
+# desktop_shell.rs: system-wide Quick Composer chord, one window per user, launch at login.
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-autostart = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Desktop auto-detect (detect_forge_serve): resolves the same OS config dir `forge serve`
 # writes serve-state.json into. Pinned to the same major version forge-config uses.
 directories = "6"
+# ota.rs: verify (minisign, the updater's own key), hash and unpack signed UI bundles.
+minisign-verify = "0.2"
+sha2 = "0.10"
+base64 = "0.22"
+semver = "1"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+tokio = { version = "1", features = ["time", "net", "io-util", "rt"] }
+# pinned.rs: dial a `--lan` daemon and accept exactly the leaf certificate the pairing link names.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+# nearby.rs: browse `_forge._tcp` on the local network.
+mdns-sd = { version = "0.21", default-features = false }
+# onboarding.rs: unpack the release archive the installer downloads (same layout install.sh reads).
+flate2 = "1"
+tar = "0.4"
 
 [target.'cfg(unix)'.dependencies]
 # detect_forge_serve's pid-liveness check (`kill(pid, 0)`).
@@ -50,6 +77,17 @@ libc = "0.2"
 # Tauri exposes its WebKitGTK handle so the shell can grant Forge's audio-only getUserMedia
 # request. Without an embedder permission handler WebKitGTK denies microphone capture outright.
 webkit2gtk = { version = "2.0", features = ["v2_8"] }
+
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }
+# ota tests sign manifests with a throwaway keypair.
+minisign = "0.7"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
+# security_config.rs parses the HTTP scope exactly as tauri-plugin-http 2.5 does.
+regex = "1"
+url = "2"
+urlpattern = "0.3"
 
 [profile.release]
 panic = "abort"

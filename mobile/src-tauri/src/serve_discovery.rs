@@ -16,17 +16,30 @@ pub struct ServeState {
     pid: u32,
     port: u16,
     /// `"local"` | `"lan"` | `"anywhere"`. The desktop webview rejects the `--lan` self-signed
-    /// certificate, so the frontend must not auto-connect to a `"lan"` state — it only surfaces
-    /// a hint. That policy lives in TS (connect.tsx), not here: this command reports the raw
-    /// state and lets the caller decide.
+    /// certificate, so a `"lan"` state is only reachable through the pinned proxy, using
+    /// `fingerprint`. That policy lives in TS (desktopServe.ts), not here.
     exposure: String,
     base_url: String,
     token: String,
     started_at: u64,
+    /// `sha256:<hex>` of the daemon's local self-signed certificate, read from this machine's
+    /// config dir; only set for `"lan"`. Not part of the file `forge serve` writes.
+    #[serde(default)]
+    fingerprint: Option<String>,
+}
+
+fn local_cert_fingerprint(dir: &std::path::Path) -> Option<String> {
+    let pem = std::fs::read_to_string(dir.join("serve-tls-cert.pem")).ok()?;
+    let body: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+    use base64::Engine as _;
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .ok()?;
+    Some(crate::pinned::leaf_fingerprint(&der))
 }
 
 /// Per-OS config dir, resolved the same way `forge_config::config_dir()` does.
-fn config_dir() -> Option<std::path::PathBuf> {
+pub(crate) fn config_dir() -> Option<std::path::PathBuf> {
     directories::ProjectDirs::from("dev", "forge", "forge").map(|d| d.config_dir().to_path_buf())
 }
 
@@ -58,15 +71,18 @@ fn probe_port(port: u16) -> bool {
 /// Reads and validates `serve-state.json`, returning `None` for anything short of "a live
 /// daemon is definitely listening on this port": missing file, unparseable JSON, dead pid, or a
 /// silent port. Advisory data only — never trust it without this validation.
-fn read_and_validate(dir: &std::path::Path) -> Option<ServeState> {
+pub(crate) fn read_and_validate(dir: &std::path::Path) -> Option<ServeState> {
     let raw = std::fs::read_to_string(dir.join("serve-state.json")).ok()?;
-    let state: ServeState = serde_json::from_str(&raw).ok()?;
+    let mut state: ServeState = serde_json::from_str(&raw).ok()?;
     if !pid_alive(state.pid) {
         return None;
     }
     if !probe_port(state.port) {
         return None;
     }
+    state.fingerprint = (state.exposure == "lan")
+        .then(|| local_cert_fingerprint(dir))
+        .flatten();
     Some(state)
 }
 
@@ -81,7 +97,7 @@ pub fn detect_forge_serve() -> Option<ServeState> {
 }
 
 /// Bare executable name to look for on `PATH` — `forge.exe` on Windows, `forge` elsewhere.
-fn forge_exe_name() -> &'static str {
+pub(crate) fn forge_exe_name() -> &'static str {
     if cfg!(windows) {
         "forge.exe"
     } else {
@@ -137,7 +153,13 @@ fn common_forge_binary_candidates(home: Option<&std::path::Path>) -> Vec<std::pa
 
 /// GUI apps inherit a minimal `PATH` on macOS and Linux, so search both that path and the
 /// standard Cargo, user-local, and Homebrew install locations.
-fn find_forge_binary() -> Option<std::path::PathBuf> {
+pub(crate) fn find_forge_binary() -> Option<std::path::PathBuf> {
+    if let Some(dir) = crate::onboarding::install_dir() {
+        let candidate = dir.join(forge_exe_name());
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
     if let Some(path_var) = std::env::var_os("PATH") {
         if let Some(binary) = find_forge_binary_in(&path_var) {
             return Some(binary);
@@ -262,6 +284,87 @@ pub fn forge_anywhere_host_enrolled() -> bool {
         .is_some_and(|token| !token.is_empty())
 }
 
+/// Public details of the local CLI's Forge Anywhere sign-in. No keys or tokens leave this file.
+#[derive(serde::Serialize, Debug, PartialEq)]
+pub struct CliAnywhereAccount {
+    account_id: String,
+    github_login: Option<String>,
+}
+
+fn cli_anywhere_account_from(contents: &str) -> Option<CliAnywhereAccount> {
+    let state = serde_json::from_str::<serde_json::Value>(contents).ok()?;
+    let signed_in = state
+        .get("refresh_token")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|token| !token.is_empty());
+    let account_id = state.get("account_id")?.as_str()?;
+    if !signed_in || account_id.len() != 32 || !account_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(CliAnywhereAccount {
+        account_id: account_id.to_ascii_lowercase(),
+        github_login: state
+            .get("github_login")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+    })
+}
+
+#[tauri::command]
+pub fn forge_anywhere_cli_account() -> Option<CliAnywhereAccount> {
+    let contents = std::fs::read_to_string(anywhere_state_path()?).ok()?;
+    cli_anywhere_account_from(&contents)
+}
+
+/// Lets the signed-in CLI on this computer approve the desktop app as a new device of the same
+/// account. The app generated `signing_public_key`, so the CLI approves without a prompt only
+/// when the relay hands back that exact key.
+#[tauri::command(async)]
+pub fn approve_anywhere_pairing_with_cli(
+    challenge: String,
+    signing_public_key: String,
+) -> Result<(), String> {
+    let well_formed = |value: &str| {
+        !value.is_empty()
+            && value.len() <= 4096
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    if !well_formed(&challenge) || !well_formed(&signing_public_key) {
+        return Err("the device approval request is malformed".to_string());
+    }
+    let forge_binary =
+        find_forge_binary().ok_or_else(|| "Forge is not installed on this computer".to_string())?;
+    let mut cmd = std::process::Command::new(&forge_binary);
+    cmd.args([
+        "anywhere",
+        "approve",
+        &challenge,
+        "--expect-signing-key",
+        &signing_public_key,
+    ])
+    .stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = output_within(&mut cmd, CLI_DEADLINE)
+        .map_err(|error| format!("start Forge CLI approval: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let detail = String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| line.trim().chars().take(240).collect::<String>())
+        .unwrap_or_default();
+    Err(format!("the Forge CLI did not approve this app: {detail}"))
+}
+
 /// Install a distinct, encrypted-pairing-derived CLI identity and activate it as a host.
 /// Existing CLI enrollment is never overwritten.
 ///
@@ -323,10 +426,10 @@ pub fn activate_forge_anywhere_host(name: String) -> Result<(), String> {
     }
     let forge_binary =
         find_forge_binary().ok_or_else(|| "Forge is not installed on this computer".to_string())?;
-    let output = std::process::Command::new(&forge_binary)
-        .args(["anywhere", "enable", "--name", host_name])
-        .stdin(std::process::Stdio::null())
-        .output()
+    let mut cmd = std::process::Command::new(&forge_binary);
+    cmd.args(["anywhere", "enable", "--name", host_name])
+        .stdin(std::process::Stdio::null());
+    let output = output_within(&mut cmd, CLI_DEADLINE)
         .map_err(|error| format!("start Forge Anywhere host activation: {error}"))?;
     if output.status.success() {
         return Ok(());
@@ -335,6 +438,83 @@ pub fn activate_forge_anywhere_host(name: String) -> Result<(), String> {
         "Forge Anywhere could not activate this host. Check the Forge Anywhere screen and retry."
             .to_string(),
     )
+}
+
+/// How long a `forge anywhere` call may take. Both enroll with the relay over the network; a stalled
+/// relay must end in an error the pairing screen can show, not a spinner that never stops.
+const CLI_DEADLINE: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// `Command::output` with a deadline: the child is killed when it runs past `deadline`, and output
+/// is not waited on for more than a moment after it exits (a process it started in the background
+/// may keep the pipes open).
+fn output_within(
+    cmd: &mut std::process::Command,
+    deadline: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    use std::io::Read as _;
+    let mut child = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    type Capture = (
+        std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        std::sync::mpsc::Receiver<()>,
+    );
+    let reader = |pipe: Option<Box<dyn std::io::Read + Send>>| -> Capture {
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shared = buf.clone();
+        std::thread::spawn(move || {
+            if let Some(mut pipe) = pipe {
+                let mut chunk = [0u8; 8192];
+                while let Ok(n) = pipe.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    let mut out = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let room = (1usize << 20).saturating_sub(out.len()).min(n);
+                    out.extend_from_slice(&chunk[..room]);
+                }
+            }
+            let _ = tx.send(());
+        });
+        (buf, rx)
+    };
+    let collect = |(buf, done): Capture| {
+        let _ = done.recv_timeout(std::time::Duration::from_secs(2));
+        let out = buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        out
+    };
+    let stdout = reader(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+    );
+    let stderr = reader(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+    );
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+            break status;
+        }
+        if started.elapsed() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("timed out after {}s", deadline.as_secs()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: collect(stdout),
+        stderr: collect(stderr),
+    })
 }
 
 #[cfg(unix)]
@@ -413,6 +593,25 @@ pub fn start_forge_serve() -> Result<(), String> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn a_cli_call_past_its_deadline_is_killed() {
+        let started = std::time::Instant::now();
+        let mut slow = std::process::Command::new("sh");
+        slow.args(["-c", "sleep 30"]);
+        let err = output_within(&mut slow, std::time::Duration::from_millis(300)).unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+
+        let mut quick = std::process::Command::new("sh");
+        quick.args(["-c", "echo ok; echo warn >&2; (sleep 30 &)"]);
+        let out = output_within(&mut quick, std::time::Duration::from_secs(10)).unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
+        assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "warn");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
     #[test]
     fn serve_state_parses_the_shape_forge_serve_writes() {
         let json = r#"{
@@ -428,6 +627,21 @@ mod tests {
         assert_eq!(state.port, 7452);
         assert_eq!(state.exposure, "local");
         assert_eq!(state.base_url, "http://127.0.0.1:7452/deadbeefdeadbeef");
+    }
+
+    #[test]
+    fn local_cert_fingerprint_matches_the_leaf_the_pairing_link_pins() {
+        let dir = std::env::temp_dir().join(format!("forge-desktop-cert-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(local_cert_fingerprint(&dir), None);
+        let rcgen::CertifiedKey { cert, .. } =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        std::fs::write(dir.join("serve-tls-cert.pem"), cert.pem()).unwrap();
+        assert_eq!(
+            local_cert_fingerprint(&dir),
+            Some(crate::pinned::leaf_fingerprint(cert.der()))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -453,6 +667,25 @@ mod tests {
         .unwrap();
         assert!(read_and_validate(&dir).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_account_exposes_only_public_fields_of_a_signed_in_state() {
+        let state = r#"{"account_id":"0123456789ABCDEF0123456789abcdef","github_login":"floris","refresh_token":"r","access_token":"a","account_data_key":"k"}"#;
+        assert_eq!(
+            cli_anywhere_account_from(state),
+            Some(CliAnywhereAccount {
+                account_id: "0123456789abcdef0123456789abcdef".to_string(),
+                github_login: Some("floris".to_string()),
+            })
+        );
+        let signed_out = r#"{"account_id":"0123456789abcdef0123456789abcdef","refresh_token":""}"#;
+        assert_eq!(cli_anywhere_account_from(signed_out), None);
+        assert_eq!(
+            cli_anywhere_account_from(r#"{"account_id":"x","refresh_token":"r"}"#),
+            None
+        );
+        assert_eq!(cli_anywhere_account_from("not json"), None);
     }
 
     #[test]

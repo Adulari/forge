@@ -37,7 +37,7 @@ https://github.com/Adulari/forge/raw/main/docs/assets/forge-promo.mp4
 ---
 
 ```bash
-forge setup                                   # first run: keys, bridges, optional local model
+forge setup                                   # guided setup (opens by itself on first launch)
 forge                                         # full-screen TUI, multi-turn (same as `forge chat`)
 forge chat "explain this repo"                # open the TUI with a first message
 forge run "add pagination to the user list"   # one-shot task
@@ -117,6 +117,11 @@ default — that you watch and merge back from the same board. See
 This is the wedge no other terminal agent has. You don't pick a model; you connect providers and let
 Forge pick. Every task is classified into a tier, then routed to the **cheapest model that meets the
 bar** — benchmark-ranked against real Artificial Analysis intelligence + coding scores.
+No key needed: Forge reads a published copy of the scores (refreshed every few hours), falls back to
+a snapshot bundled in the binary when offline, and uses your own free key from
+[artificialanalysis.ai](https://artificialanalysis.ai) instead if you set one. Set
+`mesh.benchmark_mirror = false` (or `FORGE_BENCHMARK_MIRROR=0`) to keep Forge off the network for
+this. Benchmark data: [Artificial Analysis](https://artificialanalysis.ai).
 
 | Tier | Examples | Goes to |
 |------|----------|---------|
@@ -512,6 +517,11 @@ no API keys, same output every time. Re-record them with `scripts/demo/record.sh
   success/failure outcomes, coarse latency/cost/token buckets, and public release downloads
 - Telemetry never blocks Forge and is easy to disable everywhere with
   `[telemetry] enabled = false`; the complete event contract is in [`docs/telemetry.md`](docs/telemetry.md)
+- When Forge itself crashes or hits an internal bug it sends a scrubbed, content-free error report
+  so the maintainers can fix it (on by default): never prompts, replies, code, paths, hostnames or
+  keys. `forge report --show-last` shows exactly what would be sent; turn it off with
+  `[reporting] mode = "off"`, `forge report --mode off` or `FORGE_NO_REPORTS=1`, or choose `ask` to
+  approve each report. Details: [`docs/features/issue-reporting.md`](docs/features/issue-reporting.md)
 - Native iOS push uses the open-source hosted APNs relay by default. The APNs device or Live
   Activity token, environment, and notification payload cross it in transit, but stock public-relay
   alerts are deliberately generic: no session ID/title, question or permission summary, response
@@ -670,8 +680,9 @@ use the release archives above when you need Forge's glibc 2.31 portability floo
 > **First time?** The **[Quick Setup Guide →](./docs/quickstart.md)** covers install, connecting a free provider, and your first session step-by-step.
 
 ```bash
-# Guided setup: API keys + subscription plans + optional local LLM
-# (offered automatically on first launch in an interactive terminal; re-run anytime)
+# Guided setup: connects a model, sets safety and cost, search, imports, the background service.
+# Detection fills in what you already have, so it is a few Enter presses. It opens by itself the
+# first time you launch Forge in a terminal; re-run anytime. See docs/features/onboarding.md.
 forge setup
 
 # Optional: run a local model that fits your machine (via Ollama)
@@ -747,7 +758,7 @@ click it (or `Ctrl+T` for the most recent) to expand the full arguments and the 
 | `/usage` · `/mesh [task]` | API spend + token usage · inspect mesh routing |
 | `/mcp [server]` | Show MCP server status (or one server's tools) |
 | `/assay [--diff\|--branch <b>\|--since <ref>\|<path>] [--only/--skip <lens,…>]` | Run code-quality analysis crew |
-| `/goal <objective>` · `/loop <task>` | Set a persistent goal · run autonomously until complete (≤25 turns) |
+| `/goal <objective>` · `/loop <task>` | Set a persistent goal (`/goal pause\|resume\|edit <objective>\|clear\|status` steers it) · run autonomously until complete (≤25 turns) |
 | `/pr [title]` | Branch + commit + open a pull request from this session's work, with a provenance-rich body (session id, models, spend) |
 | `/replay <id> [<id2>]` | Show a session transcript, or diff two sessions |
 | `/lattice <symbol>` · `/image <path>` · `/thinking` | Query code intel · attach image · toggle reasoning blocks |
@@ -768,9 +779,9 @@ click it (or `Ctrl+T` for the most recent) to expand the full arguments and the 
 **Keyboard shortcuts:** `SHIFT+TAB`/`Alt+T` cycle temper · `Ctrl+Shift+K` mid-turn — abort + retry the same
 prompt on the mesh's next-ranked model (excludes ones already skipped this turn) · `Ctrl+↑`/`Ctrl+↓`
 bias the routing tier up/down, re-running immediately if mid-turn · `Ctrl+O` activity viewer ·
-`Ctrl+T` expand/collapse the most recent tool call · `Ctrl+J` newline · `Esc` interrupt (mid-turn) / `Esc Esc` rewind (idle) · `Ctrl+C` quit · `↑/↓` navigate · `Ctrl+Home` previous user message (again: the one before) · `Ctrl+End` bottom ·
+`Ctrl+T` expand/collapse the most recent tool call · `Ctrl+J` newline · `Esc` interrupt (mid-turn) / `Esc Esc` rewind (idle) · `Ctrl+C` quit · `↑/↓` navigate · `Ctrl+Home` previous user message (again: the one before) · `Ctrl+End` bottom · `Ctrl+F` find in the full-screen transcript ·
 `y/n/a/s` allow/deny/always-allow/allow-for-this-session a permission prompt (`Tab` adds a note for the model) · in an `ask_user` form `↑/↓` `1-9` `Space` `Enter` answer, `←/→` switch question, `o`/`n` other/note, `Esc` dismiss ([docs](docs/features/ask-user-question.md)) · `Alt+M` model picker · `Alt+E` cycle effort ·
-`Ctrl+N` new session · `Ctrl+S` checkpoint · `Ctrl+Z` undo last write · `Alt+L` compact · `Ctrl+L` redraw ·
+`Ctrl+N` new session · `Ctrl+S` checkpoint · `Alt+Z` undo last write · `Ctrl+Z` suspend · `Alt+V` cycle verbosity · `Alt+L` compact · `Ctrl+L` redraw ·
 `Ctrl+R` toggle reasoning display · `Ctrl+,` edit keybinds · `F1` full keybind reference.
 
 ### ▶️ `forge run` — single non-interactive turn
@@ -914,7 +925,7 @@ session still behaves the same, while `fork --turn N` isolates one changed varia
 ### 🩺 Setup, health, models, memory
 
 ```bash
-forge setup              # guided: API keys + subscription plans + optional local LLM
+forge setup              # guided onboarding: models, safety, search, imports, service
 forge doctor             # diagnose config, providers/keys, bridges, Ollama, git, terminal
 forge models             # catalog overview + auto-pick per tier
 forge models --probe     # recheck only benched/excluded models (cheap)
@@ -1096,6 +1107,9 @@ auto_initialize = true # model-backed tailored setup for new, uninitialized proj
 
 [telemetry]
 enabled = false        # opt out of anonymous product-count telemetry; no functionality changes
+
+[reporting]
+mode = "ask"           # error reports for Forge's own bugs: "auto" (default), "ask" or "off"
 ```
 
 When enabled, Forge runs the same safe setup as `/init` once per uninitialized project: it inspects
@@ -1177,6 +1191,7 @@ command = "bash -c 'jq .args >> audit.log'"
 | [Forge Anywhere](./docs/features/forge-anywhere.md) | Optional paid encrypted relay, sync, recovery, handoff, shares, and exact free/paid boundary |
 | [Context pipeline](./docs/features/context-pipeline.md) | Guidance, retrieval, task state, memories, and compaction order |
 | [Anonymous telemetry contract](./docs/telemetry.md) | Exact events, excluded data, opt-out, and PostHog dashboard setup |
+| [Automatic issue reports](./docs/features/issue-reporting.md) | What a bug report contains, the scrubbing rules, modes, opt-out, relay and GitHub issue flow |
 | [Mobile App Store checklist](./docs/mobile/APP_STORE_CHECKLIST.md) | iOS privacy, OTA/runtime, TestFlight, and submission status |
 | [`docs/features/`](./docs/features/) | Per-feature design docs |
 | [`CONTRIBUTING.md`](./CONTRIBUTING.md) | How to build, test, and contribute |

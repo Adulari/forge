@@ -1,8 +1,8 @@
-import { Keyboard, RotateCcw } from "lucide-react-native";
+import { RotateCcw } from "lucide-react-native";
 import React, { useEffect, useMemo, useState } from "react";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 
-import { BackLink } from "../components/ds/BackLink";
+import { PageHeader } from "../components/ds/PageHeader";
 import { Button } from "../components/ds/Button";
 import { IconButton } from "../components/ds/IconButton";
 import { Screen } from "../components/ds/Screen";
@@ -13,6 +13,7 @@ import { useToast } from "../components/ds/ToastHost";
 import { DesktopDrillDown } from "../components/fleet/DesktopDrillDown";
 import {
   APP_SHORTCUTS,
+  DOC_SHORTCUTS,
   type AppShortcutAction,
   type AppShortcutDescriptor,
   type ShortcutBinding,
@@ -26,12 +27,16 @@ import {
   shortcutBindingFromEvent,
   useShortcutPreferences,
 } from "../lib/shortcuts";
+import { describeWhen } from "../lib/shortcuts/when";
+import { useGlobalChordStatus } from "../lib/shortcuts/globalChord";
+import { describeChordStatus } from "../lib/shortcuts/globalChordCore";
+import { isTauri } from "../lib/platform";
 import { useTokens } from "../theme/ThemeProvider";
 import { radii, space } from "../theme/tokens";
 import { monoFamily, type } from "../theme/typography";
 import { SettingsShell } from "./(tabs)/settings";
 
-const GROUPS = ["Navigation", "Workbench", "Session"] as const;
+const GROUPS = ["Navigation", "Workbench", "Session", "Composer", "Sidebar"] as const;
 
 function ShortcutRow({
   descriptor,
@@ -49,6 +54,8 @@ function ShortcutRow({
   const tokens = useTokens();
   const conflicts = findShortcutConflicts(descriptor.action, binding);
   const isDefault = isDefaultShortcut(descriptor.action, binding);
+  const chord = useGlobalChordStatus();
+  const chordNote = isTauri && descriptor.action === "shell.quickComposer" ? describeChordStatus(chord) : null;
   return (
     <View style={[styles.row, { borderBottomColor: tokens.hairline }]}>
       <Pressable
@@ -66,9 +73,20 @@ function ShortcutRow({
             {isDefault ? <Text style={[type.meta, { color: tokens.ink4 }]}>default</Text> : null}
           </View>
           <Text style={[type.sub, { color: tokens.ink3 }]}>{descriptor.description}</Text>
+          {describeWhen(descriptor.when) ? (
+            <Text style={[type.meta, { color: tokens.ink4 }]}>{describeWhen(descriptor.when)}</Text>
+          ) : null}
           {conflicts.length > 0 ? (
             <Text style={[type.sub, { color: tokens.warn }]}>
               Also used by {conflicts.map(({ label }) => label).join(", ")}
+            </Text>
+          ) : null}
+          {chordNote ? (
+            <Text
+              accessibilityRole={chordNote.tone === "warn" ? "alert" : undefined}
+              style={[type.sub, { color: chordNote.tone === "warn" ? tokens.warn : tokens.ink3 }]}
+            >
+              {chordNote.text}
             </Text>
           ) : null}
         </View>
@@ -97,6 +115,7 @@ export default function KeybindingsScreen() {
   const activeDescriptor = APP_SHORTCUTS.find(({ action }) => action === capturing) ?? null;
   const conflicts = capturing && draft ? findShortcutConflicts(capturing, draft, overrides) : [];
 
+  const needle = search.trim().toLocaleLowerCase();
   const filtered = useMemo(() => {
     const needle = search.trim().toLocaleLowerCase();
     if (!needle) return APP_SHORTCUTS;
@@ -163,24 +182,16 @@ export default function KeybindingsScreen() {
     <DesktopDrillDown>
       <SettingsShell active="keybindings">
         <Screen scroll contentContainerStyle={styles.content}>
-          <View style={styles.header}>
-            <BackLink />
-            <View style={styles.titleRow}>
-              <Keyboard size={22} strokeWidth={1.75} color={tokens.accent} />
-              <Text accessibilityRole="header" style={[type.title, { color: tokens.ink }]}>Keyboard shortcuts</Text>
-            </View>
-            <Text style={[type.sub, { color: tokens.ink3 }]}>
-              These bindings control the Forge desktop and browser app. Host TUI keybindings remain in config.toml.
-            </Text>
-            <Text style={[type.sub, { color: tokens.ink3 }]}>
-              On macOS, Forge keeps editable native menu accelerators synchronized. Standard system shortcuts stay reserved and appear as conflicts.
-            </Text>
+          <PageHeader
+            title="Keyboard shortcuts"
+            subtitle="These bindings control the Forge desktop and browser app. The same file feeds the terminal UI when the host daemon is connected. On macOS, Forge keeps editable native menu accelerators synchronized; standard system shortcuts stay reserved and appear as conflicts."
+          >
             {Platform.OS !== "web" ? (
               <Text style={[type.sub, { color: tokens.warn }]}>
                 Shortcut capture is available on desktop and web; mobile keeps touch controls unchanged.
               </Text>
             ) : null}
-          </View>
+          </PageHeader>
 
           <View style={styles.tools}>
             <SearchField
@@ -201,7 +212,8 @@ export default function KeybindingsScreen() {
 
           {GROUPS.map((group) => {
             const rows = filtered.filter((descriptor) => descriptor.group === group);
-            if (rows.length === 0) return null;
+            const docs = needle ? [] : DOC_SHORTCUTS.filter((doc) => doc.group === group);
+            if (rows.length === 0 && docs.length === 0) return null;
             return (
               <View key={group}>
                 <SectionHeader>{group}</SectionHeader>
@@ -214,6 +226,14 @@ export default function KeybindingsScreen() {
                     onEdit={() => beginCapture(descriptor.action)}
                     onReset={() => resetOne(descriptor.action)}
                   />
+                ))}
+                {docs.map((doc) => (
+                  <View key={doc.label} style={[styles.row, styles.docRow, { borderBottomColor: tokens.hairline }]}>
+                    <Text style={[type.sub, { color: tokens.ink3, flex: 1 }]}>{doc.label}</Text>
+                    <View style={[styles.chord, { backgroundColor: tokens.bg2, borderColor: tokens.border }]}>
+                      <Text style={[type.monoMeta, styles.chordText, { color: tokens.ink3 }]}>{doc.keys}</Text>
+                    </View>
+                  </View>
                 ))}
               </View>
             );
@@ -286,6 +306,11 @@ const styles = StyleSheet.create({
   },
   resetAll: {
     flexShrink: 0,
+  },
+  docRow: {
+    minHeight: 44,
+    gap: space.space12,
+    paddingHorizontal: space.space12,
   },
   row: {
     minHeight: 62,

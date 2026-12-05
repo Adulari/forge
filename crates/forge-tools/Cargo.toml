@@ -17,6 +17,7 @@ forge-device.workspace = true
 forge-proxy.workspace = true
 forge-types.workspace = true
 forge-index.workspace = true
+forge-lsp.workspace = true
 async-trait.workspace = true
 htmd.workspace = true
 serde_json.workspace = true
@@ -30,17 +31,21 @@ regex.workspace = true
 tracing.workspace = true
 serde.workspace = true
 sha2.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 
 portable-pty = "0.9"
 base64 = "0.23"
 
 [dev-dependencies]
+forge-types = { workspace = true, features = ["test-support"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_IO"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4"

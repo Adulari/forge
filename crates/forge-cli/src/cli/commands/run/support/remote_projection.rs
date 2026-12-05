@@ -18,6 +18,10 @@ pub(crate) struct SnapshotIdentity<'a> {
     pub exposure: String,
     /// Whether the session's model is pinned (the Session knows; `App` does not).
     pub model_pinned: bool,
+    /// Progress of the worktree's background copy + `setup`, for a daemon-hosted session.
+    pub worktree_setup: Option<remote::SnapWorktreeSetup>,
+    /// What the session's worktree was branched from; see [`remote::Snapshot::worktree_base`].
+    pub worktree_base: Option<String>,
 }
 
 /// Build one wire [`remote::Snapshot`] frame from the App's remote projection. The ONE snapshot
@@ -79,6 +83,10 @@ pub(crate) fn build_snapshot_frame(
         context_tokens: view.context_tokens,
         context_limit: view.context_limit,
         streaming: view.streaming,
+        streaming_offset: view.streaming_offset,
+        activity: view.activity,
+        turn_started_at: view.turn_started_at,
+        expert: view.expert,
         transcript: view.transcript,
         transcript_rows: view
             .transcript_rows
@@ -123,10 +131,19 @@ pub(crate) fn build_snapshot_frame(
                 // so no child is ever parked on its own prompt — every prompt is session-level
                 // and rides in `permission_prompt` below.
                 permission_prompt: None,
+                session_id: None,
             })
             .collect(),
         queued: view.queued,
         permission_prompt: view.permission_prompt,
+        permission_suggestion: view.permission_suggestion,
+        project_suggestion: view
+            .project_suggestion
+            .map(|s| remote::SnapProjectSuggestion {
+                path: s.path.display().to_string(),
+                name: s.name,
+                calls: s.calls,
+            }),
         question: view.question,
         question_options: view
             .question_options
@@ -152,6 +169,7 @@ pub(crate) fn build_snapshot_frame(
             finished_ok: w.finished_ok,
             summary: w.summary,
         }),
+        goal: app.goal.as_ref().map(remote::SnapGoal::from),
         suggested_prompt: view.suggested_prompt,
         copy_text,
         prompt_seq,
@@ -159,6 +177,27 @@ pub(crate) fn build_snapshot_frame(
         revision,
         resync: false,
         closed: false,
+        parent: None,
+        thread_error: None,
+        last_turn_end: None,
+        history_gap: None,
+        worktree_setup: ident.worktree_setup,
+        worktree_base: ident.worktree_base,
+        outage: app.provider_outage.as_ref().map(|o| remote::SnapOutage {
+            provider: forge_config::provider_of(&o.model).to_string(),
+            model: o.model.clone(),
+            since_unix: o.since,
+            next_try_unix: o.next_try,
+            until_unix: o.until,
+            attempts: o.attempt,
+            reason: o.reason.clone(),
+        }),
+        live_tail: view.live_tail.map(|t| remote::SnapLiveTail {
+            tool: t.tool,
+            lines: t.lines,
+            elapsed_ms: t.elapsed_ms,
+        }),
+        ci: crate::ci_run::live::for_cwd(std::path::Path::new(ident.cwd)),
     }
 }
 
@@ -227,6 +266,7 @@ pub(crate) fn map_history_row(
         tool_phase: (kind == "tool")
             .then(|| row.tool_phase.map(|phase| phase.as_str().to_string()))
             .flatten(),
+        stats: row.stats,
     }
 }
 
@@ -317,6 +357,7 @@ mod job_notice_tests {
             tool_name: None,
             tool_phase: None,
             nudge: false,
+            stats: forge_store::RowStats::default(),
         }
     }
 
@@ -357,3 +398,6 @@ mod job_notice_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod ci_tests;

@@ -22,6 +22,7 @@ pub(crate) async fn dispatch(command: Command) -> Result<()> {
             output_format,
             publish_to_fleet,
             no_publish_to_fleet,
+            wait_for_outage,
             usage_json,
             claude,
             session,
@@ -87,6 +88,7 @@ pub(crate) async fn dispatch(command: Command) -> Result<()> {
                     || claude.needs_local_session()
                     || session.needs_local_session(),
                 usage_json,
+                wait_for_outage,
                 print: claude.print,
                 verbose: claude.verbose,
                 quiet: claude.quiet,
@@ -105,17 +107,31 @@ pub(crate) async fn dispatch(command: Command) -> Result<()> {
             lan: _,
             tunnel,
             anywhere,
+            tailscale,
             port,
             rotate_token,
             mock,
+            cmd,
         } => {
+            if let Some(cmd) = cmd {
+                return crate::serve_clients_cli::run(cmd);
+            }
             if anywhere {
                 eprintln!(
                     "warning: `forge serve --anywhere` is deprecated; use `forge serve --tunnel`"
                 );
             }
-            crate::serve::serve_cmd(local, tunnel || anywhere, port, rotate_token, mock).await
+            crate::serve::serve_cmd(
+                local,
+                tunnel || anywhere,
+                port,
+                rotate_token,
+                mock,
+                tailscale,
+            )
+            .await
         }
+        Command::Host { cmd } => crate::cli::commands::host::host_cmd(cmd),
         Command::Anywhere { cmd } => crate::anywhere::anywhere_cmd(cmd).await,
         Command::Attach {
             id,
@@ -129,9 +145,16 @@ pub(crate) async fn dispatch(command: Command) -> Result<()> {
             project,
             all,
         } => crate::board::board_cmd(url, token, project, all).await,
+        Command::Ide { cwd, url, token } => crate::ide_host::ide_cmd(cwd, url, token).await,
         Command::Dispatch { cmd, url, token } => {
             crate::cli::commands::dispatch::dispatch_cmd(cmd, url, token).await
         }
+        Command::Brief {
+            since,
+            json,
+            url,
+            token,
+        } => crate::cli::commands::brief::brief_cmd(since, json, url, token).await,
         Command::Send {
             target,
             message,
@@ -141,6 +164,51 @@ pub(crate) async fn dispatch(command: Command) -> Result<()> {
             url,
             token,
         } => crate::cli::commands::send::send_cmd(target, message, steer, url, token).await,
+        Command::Ship {
+            session,
+            title,
+            message,
+            base,
+            draft,
+            method,
+            url,
+            token,
+        } => {
+            crate::cli::commands::ship::ship_cmd(
+                session, title, message, base, draft, method, url, token,
+            )
+            .await
+        }
+        Command::Issues {
+            start,
+            no_worktree,
+            watch,
+            method,
+            state,
+            drain,
+            parallel,
+            budget,
+            drain_status,
+            cancel_drain,
+            url,
+            token,
+        } => {
+            crate::cli::commands::issues::issues_cmd(crate::cli::commands::issues::IssuesOpts {
+                start,
+                no_worktree,
+                watch,
+                method,
+                state,
+                drain,
+                parallel: parallel.map(usize::from),
+                budget,
+                drain_status,
+                cancel_drain,
+                url,
+                token,
+            })
+            .await
+        }
         Command::Api {
             host,
             port,
@@ -148,7 +216,8 @@ pub(crate) async fn dispatch(command: Command) -> Result<()> {
             mock,
         } => crate::api_serve::api_serve_cmd(host, port, api_key, mock).await,
         Command::Chat {
-            prompt,
+            mut prompt,
+            prompt_flag,
             mock,
             mode,
             r#continue,
@@ -163,6 +232,7 @@ pub(crate) async fn dispatch(command: Command) -> Result<()> {
             model,
         } => {
             crate::startup_trace::mark("dispatch chat");
+            prompt.extend(prompt_flag);
             crate::cli::commands::replay::share_store_handles();
             if !mock {
                 forge_config::warm_provider_secrets();
@@ -194,15 +264,24 @@ pub(crate) async fn dispatch(command: Command) -> Result<()> {
             archived,
             all,
             unarchive,
-        } => sessions(archived, all, unarchive.as_deref()),
+            delete,
+            yes,
+            compact_db,
+        } => match delete {
+            Some(id) => sessions_delete_cmd(&id, yes, compact_db).await,
+            None => sessions(archived, all, unarchive.as_deref()),
+        },
         Command::Replay {
             ids,
             json,
             html,
             rerun,
             no_redact,
+            search,
         } => {
-            if rerun {
+            if let Some(query) = search {
+                replay_search_cmd(&ids, &query, json, !no_redact)
+            } else if rerun {
                 replay_rerun_cmd(&ids).await
             } else {
                 replay_cmd(&ids, json, html.as_deref(), !no_redact)
@@ -331,24 +410,54 @@ pub(crate) async fn dispatch(command: Command) -> Result<()> {
             clear,
             disable,
             enable,
-        } => models(probe, all, clear, disable, enable).await,
+            report,
+            repo,
+            days,
+            json,
+        } => {
+            if report {
+                crate::cli::commands::models::model_report_cmd(repo, days, json)
+            } else {
+                models(probe, all, clear, disable, enable).await
+            }
+        }
         Command::Mesh {
             prompt,
             json,
             smoke,
         } => mesh_explain(prompt.join(" "), json, smoke).await,
-        Command::Benchmarks { refresh } => benchmarks_cmd(refresh).await,
+        Command::Benchmarks {
+            refresh,
+            export_mirror,
+            previous,
+        } => benchmarks_cmd(refresh, export_mirror, previous).await,
         Command::Local { sub } => local_cmd(sub).await,
-        Command::Doctor => {
-            let fails = doctor::run().await?;
+        Command::Doctor { fix } => {
+            let fails = doctor::run(fix).await?;
             if fails > 0 {
                 std::process::exit(1);
             }
             Ok(())
         }
-        Command::Update { check } => tokio::task::spawn_blocking(move || update::run(check))
-            .await
-            .context("update task")?,
+        Command::Report(args) => {
+            if let Some(kind) = args.selftest.clone() {
+                let text = args
+                    .message
+                    .clone()
+                    .unwrap_or_else(|| "selftest".to_string());
+                crate::reporting::selftest(&kind, &text)
+            } else {
+                tokio::task::spawn_blocking(move || crate::reporting::run(args))
+                    .await
+                    .context("report task")?
+            }
+        }
+        Command::Update { check, rollback } => {
+            tokio::task::spawn_blocking(move || update::run_with(check, rollback))
+                .await
+                .context("update task")?
+        }
+        Command::Backup(args) => crate::cli::commands::backup::backup_cmd(args),
         Command::Auth {
             provider,
             remove,
@@ -373,8 +482,8 @@ pub(crate) async fn dispatch(command: Command) -> Result<()> {
             }
         }
         Command::Provider { cmd } => provider_cmd(cmd),
-        Command::Setup => setup("forge setup"),
-        Command::Init => setup("forge init"),
+        Command::Setup => crate::onboarding::setup("forge setup"),
+        Command::Init => crate::onboarding::setup("forge init"),
         Command::Mcp { cmd } => mcp_cmd(cmd).await,
         Command::Memory { cmd, global } => memory_cmd(cmd, global),
         Command::McpServe { transport, bind } => {
@@ -382,6 +491,7 @@ pub(crate) async fn dispatch(command: Command) -> Result<()> {
             mcp_serve::run(http, bind).await
         }
         Command::Browser(op) => crate::cli::commands::browser::browser_cmd(op).await,
+        Command::Prs { op } => crate::cli::commands::prs::prs_cmd(op).await,
         Command::Worktree { op } => crate::cli::commands::worktree::worktree_cmd(op),
         Command::Lattice { op } => lattice_cmd(op).await,
         Command::Import { source } => import_cmd(source),
@@ -393,10 +503,32 @@ pub(crate) async fn dispatch(command: Command) -> Result<()> {
         Command::Plugin { cmd } => plugin_cmd(cmd).await,
         Command::SelfMcp { action } => self_mcp_cmd(action),
         Command::Schedule { cmd } => schedule_cmd(cmd),
+        Command::Ci(a) => crate::cli::commands::ci::ci_cmd(a.cmd),
+        Command::Notes { cmd } => crate::cli::commands::notes::notes_cmd(cmd),
         Command::Service { cmd } => service_cmd(cmd),
         Command::Queue { cmd } => queue_cmd(cmd),
+        Command::Goal { cmd } => match cmd {
+            GoalCmd::Show { session, json } => {
+                crate::cli::commands::run::goal_show::goal_show_cmd(session.as_deref(), json)
+            }
+        },
         Command::Scoreboard => scoreboard_cmd(),
         Command::Stats { cmd } => stats_cmd(cmd),
+        Command::Turns {
+            since,
+            session,
+            limit,
+            json,
+            backfill,
+            write,
+        } => turns_cmd(crate::cli::commands::turns::TurnsArgs {
+            since,
+            session,
+            limit,
+            json,
+            backfill,
+            write,
+        }),
         Command::Tour { demo } => tour_cmd(demo),
         Command::Trust { path, revoke, list } => {
             crate::cli::commands::trust::trust_cmd(path, revoke, list)

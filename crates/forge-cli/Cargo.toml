@@ -29,6 +29,7 @@ async-trait.workspace = true
 fs2 = "0.4"
 forge-types.workspace = true
 forge-config.workspace = true
+forge-reporting.workspace = true
 forge-core.workspace = true
 forge-index.workspace = true
 forge-lsp.workspace = true
@@ -42,6 +43,7 @@ forge-store.workspace = true
 forge-voice.workspace = true
 crossterm.workspace = true
 forge-tui.workspace = true
+forge-onboarding.workspace = true
 # `forge board` owns its own full-screen terminal (crates/forge-cli/src/board.rs) and hands the
 # frame to `forge_tui::board::BoardApp::draw`, so the binary names ratatui's Terminal/backend
 # directly rather than going through the chat TUI's `Tui` (which is bound to a chat session).
@@ -52,7 +54,7 @@ tokio = { workspace = true }
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 rmcp = { workspace = true, features = [
     "base64",
     "server",
@@ -74,15 +76,16 @@ base64 = "0.23"
 hex = "0.4"
 rpassword = "7"
 ed25519-dalek.workspace = true
-x25519-dalek.workspace = true
 arboard = "3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
 axum-server = { version = "0.8", features = ["tls-rustls"] }
 flate2 = "1.1.9"
 tar = "0.4.46"
 tempfile = "3"
-rcgen = "0.14"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 rand = "0.10"
+mdns-sd = { version = "0.21", default-features = false }
 # Actionable Web Push (docs/features/remote-control.md §2d): RFC 8291 aes128gcm payload
 # encryption + RFC 8292 VAPID JWTs, implemented on the audited RustCrypto stack (hkdf/hmac/
 # sha2/aes are already in the dependency tree via other crates; p256 + aes-gcm are the only
@@ -92,11 +95,14 @@ rand = "0.10"
 # a PKCS8 PEM-encoded EC private key.
 p256 = { version = "0.14", features = ["ecdh", "pem", "pkcs8"] }
 hkdf = "0.13"
+hmac = "0.13"
+chacha20poly1305.workspace = true
 sha2 = "0.11"
 aes-gcm = "0.11"
 sysinfo = { workspace = true }
 self_update = { version = "1.0.0-rc.6", default-features = false, features = ["archive-tar", "archive-zip", "checksums", "compression-tar-gz", "compression-zip-deflate", "github", "reqwest", "rustls"] }
 tower-http = { version = "0.7", features = ["cors"] }
+tower = { version = "0.5", features = ["util"] }
 # The daemon terminal dock (`WS /ws/terminal`, crates/forge-cli/src/serve_terminal.rs) spawns a
 # real interactive shell on a native PTY (Unix openpty / Windows ConPTY).
 portable-pty = "0.9"
@@ -108,7 +114,8 @@ ignore = "0.4"
 forge-voice = { workspace = true, features = ["microphone"] }
 
 [dev-dependencies]
-tower = { version = "0.5", features = ["util"] }
+forge-types = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["test-util"] }
 # Simulates a store migrated by a newer build, for the doctor schema-drift check.
 rusqlite = { workspace = true }
 # In-memory secret_store for tests (resolver=2: does not leak into production builds).

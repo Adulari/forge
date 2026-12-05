@@ -58,12 +58,16 @@ const GROUP_ORDER: [&str; 5] = [
 
 fn command_group(name: &str) -> &'static str {
     match name {
-        "help" | "keys" | "config" | "mode" | "thinking" | "effort" | "statusline" | "status"
-        | "heartbeat" | "context" | "permissions" | "doctor" => "Session",
+        "help" | "keys" | "config" | "theme" | "mode" | "thinking" | "effort" | "statusline"
+        | "status" | "heartbeat" | "context" | "permissions" | "doctor" | "bug" => "Session",
         "sessions" | "replay" | "resume" | "new" | "undo" | "checkpoint" | "checkpoints"
         | "compact" | "uncompact" | "reground" | "refine" | "rewind" | "clear" | "export"
-        | "btw" | "rename" | "cls" => "History",
-        "model" | "models" | "usage" | "mesh" | "duel" | "subagents" => "Models & routing",
+        | "btw" | "rename" | "star" | "done" | "delete" | "archived" | "import" | "cls" => {
+            "History"
+        }
+        "model" | "models" | "usage" | "mesh" | "duel" | "subagents" | "delegation" | "crew" => {
+            "Models & routing"
+        }
         "plan" | "execute" | "goal" | "pr" | "loop" | "workflow" | "assay" | "lattice"
         | "commit" | "dispatch" | "diff" => "Work",
         _ => "Project & tools",
@@ -78,7 +82,7 @@ const BRIDGE_NOTE: (&str, &str) = (
 );
 
 /// Keys that are not rebindable, in canonical spelling.
-const FIXED_KEYS: [(&str, &str); 20] = [
+const FIXED_KEYS: [(&str, &str); 21] = [
     ("Enter", "Send the message (queues it while a turn runs)"),
     (
         "↑",
@@ -113,7 +117,10 @@ const FIXED_KEYS: [(&str, &str); 20] = [
         "Ctrl+Y",
         "Paste the last cut (Alt+Y then cycles older cuts)",
     ),
-    ("Ctrl+_", "Undo the last edit to the prompt"),
+    (
+        "Ctrl+_",
+        "Undo the last edit to the prompt (Alt+_ redoes it)",
+    ),
     ("Ctrl+P", "Previous prompt in history (Ctrl+N next)"),
     ("Ctrl+G", "Edit the prompt in $VISUAL or $EDITOR"),
     (
@@ -125,6 +132,10 @@ const FIXED_KEYS: [(&str, &str); 20] = [
     (
         "Ctrl+Home",
         "Jump to the previous message (Ctrl+End the bottom)",
+    ),
+    (
+        "Ctrl+F",
+        "Find in the full-screen transcript (Enter next, ↑ previous, Esc close)",
     ),
 ];
 
@@ -276,6 +287,31 @@ impl HelpState {
         if !actions.is_empty() {
             items.push(Item::Header("Shortcuts you can change".to_string()));
             items.extend(actions.into_iter().map(Item::Row));
+        }
+        let sequences: Vec<Row> = self
+            .keybinds
+            .effective_sequences()
+            .into_iter()
+            .map(|seq| {
+                let label = seq
+                    .steps
+                    .iter()
+                    .map(combo_display)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                (label, seq.action.replace('_', " "))
+            })
+            .filter(|(label, desc)| matches_query(&self.query, &[label, desc]))
+            .map(|(label, desc)| Row {
+                label,
+                label_style: Some(styles::key_chip()),
+                desc,
+                ..Row::default()
+            })
+            .collect();
+        if !sequences.is_empty() {
+            items.push(Item::Header("Key sequences".to_string()));
+            items.extend(sequences.into_iter().map(Item::Row));
         }
         if !fixed.is_empty() {
             items.push(Item::Header("Fixed keys".to_string()));

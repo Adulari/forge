@@ -50,6 +50,7 @@ impl Session {
         );
         apply_skill_model(&mut agents, &fork);
         let ctx = subagent::AgentCtx {
+            outage_deadline: self.outage_deadline(),
             provider: Arc::clone(&self.provider),
             router: Arc::clone(&self.router),
             store: Arc::clone(&self.store),
@@ -64,10 +65,12 @@ impl Session {
             repo_root: self.workspace.root().to_path_buf(),
             effective_pin: self.effective_pin(),
             inherit_pin: !self.subagents_free(),
+            asker: None,
         };
         let request = subagent::AgentRequest {
             agent: fork.agent.clone(),
             task,
+            ..Default::default()
         };
         let budget = self.budget_snapshot();
         let parent_id = self.id.clone();

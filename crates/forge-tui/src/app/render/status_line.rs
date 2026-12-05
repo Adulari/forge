@@ -88,6 +88,10 @@ fn tokens_text(up: u64, down: u64) -> String {
 /// The marker `model_effort_marker` gives a model whose provider chose the rung: nothing to show.
 const AUTO_RUNG: &str = "⟨auto⟩";
 
+fn is_cli_bridge(provider: &str) -> bool {
+    matches!(provider, "claude-cli" | "codex-cli" | "agy-cli")
+}
+
 /// The tier chip text for the active routing, if any.
 fn tier_text(app: &App) -> Option<String> {
     app.routing
@@ -110,9 +114,15 @@ fn widget_items(widget: &forge_config::StatuslineWidget, app: &App, w: u16) -> V
                 )];
             };
             let mut head = Vec::new();
+            let (mark, slot) = glyphs.provider(&routing.model);
+            head.push(Span::styled(format!("{mark} "), styles::category(slot)));
             if w >= 100 {
-                if let Some((provider, _)) = routing.model.split_once("::") {
-                    head.push(Span::styled(format!("{provider}::"), styles::faint()));
+                // A CLI bridge's name is plumbing: `haiku` already says which model answers.
+                // A bare bridge id has no model to say, so its provider stays.
+                if let Some((provider, model)) = routing.model.split_once("::") {
+                    if model.is_empty() || !is_cli_bridge(provider) {
+                        head.push(Span::styled(format!("{provider}::"), styles::faint()));
+                    }
                 }
             }
             head.push(Span::styled(
@@ -144,7 +154,8 @@ fn widget_items(widget: &forge_config::StatuslineWidget, app: &App, w: u16) -> V
             }
             let model_id = app.routing.as_ref().map(|r| r.model.as_str()).unwrap_or("");
             let text = cost_cell(model_id, app.cost_usd);
-            if text == "untracked" {
+            // Billing vocabulary: `/status` and `/usage` still say how a model is paid for.
+            if text == "untracked" || text == "subscription" {
                 return Vec::new();
             }
             let (text, style) = if text.starts_with('$') {
@@ -194,6 +205,7 @@ fn widget_items(widget: &forge_config::StatuslineWidget, app: &App, w: u16) -> V
         W::Throughput => app
             .throughput
             .display(app.busy, std::time::Instant::now())
+            .filter(|_| app.polish.show_tps)
             .map(|shown| {
                 vec![Item::left(
                     Class::Throughput,
@@ -275,6 +287,22 @@ fn widget_items(widget: &forge_config::StatuslineWidget, app: &App, w: u16) -> V
             };
             vec![Item::left(Class::Extras, vec![Span::styled(text, style)])]
         }
+        W::AnywhereSync => {
+            let Some(badge) = app.anywhere_sync else {
+                return Vec::new();
+            };
+            let (text, style) = if badge.error || badge.conflicts > 0 {
+                ("sync !".to_string(), styles::warn())
+            } else if badge.pending > 0 {
+                (
+                    format!("sync {}{}", badge.pending, glyphs.up),
+                    styles::muted(),
+                )
+            } else {
+                (format!("sync {}", glyphs.ok), styles::muted())
+            };
+            vec![Item::left(Class::Extras, vec![Span::styled(text, style)])]
+        }
         W::McpStatus => {
             if app.mcp_count == 0 {
                 return Vec::new();
@@ -327,6 +355,27 @@ fn collect_items(app: &App, w: u16) -> Vec<Item> {
     for widget in &app.statusline_config.left {
         items.extend(widget_items(widget, app, w));
     }
+    if app.statusline_config.auto_sync_badge() {
+        items.extend(widget_items(
+            &forge_config::StatuslineWidget::AnywhereSync,
+            app,
+            w,
+        ));
+    }
+    let running = app.run_menu.running_count();
+    if running > 0 {
+        let label = match app.run_menu.sole_running_name() {
+            Some(name) => name.to_string(),
+            None => format!("{running} running"),
+        };
+        items.push(Item::left(
+            Class::Extras,
+            vec![
+                Span::styled(g().live_dot, styles::ok()),
+                Span::styled(format!(" {label}"), styles::muted()),
+            ],
+        ));
+    }
     // The turn readout is built in, not a widget: tokens, then how fast. The tokens are a live
     // counter; once the turn ends its footer in the transcript carries the same numbers.
     if app.busy && app.turn_ran && (app.turn_in > 0 || app.turn_out > 0) {
@@ -342,7 +391,11 @@ fn collect_items(app: &App, w: u16) -> Vec<Item> {
             )],
         ));
     }
-    if let Some(shown) = app.throughput.display(app.busy, std::time::Instant::now()) {
+    if let Some(shown) = app
+        .throughput
+        .display(app.busy, std::time::Instant::now())
+        .filter(|_| app.polish.show_tps)
+    {
         items.push(Item::left(
             Class::Throughput,
             vec![Span::styled(shown.label(), throughput_style(&shown))],

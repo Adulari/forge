@@ -15,6 +15,8 @@ pub enum Focus {
     Filter,
     /// The plan-and-dispatch form.
     Form,
+    /// The "while you were away" overlay.
+    Brief,
 }
 
 /// The detail pane's sections.
@@ -191,18 +193,26 @@ impl Composer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmKind {
     Archive(String),
+    /// Permanently delete a session (and its subagent sessions).
+    Delete(String),
+    /// A refusal to show whole (the daemon said why a delete cannot happen). No action.
+    Refusal,
     /// Cancel a proposed dispatch, or the not-yet-started rest of a running one.
     CancelDispatch(String),
     /// Merge every succeeded worker of this dispatch, in index order.
     MergeFinished(String),
     Merge(String),
+    /// Commit, push, open the PR and arm PR Watch for this session.
+    Ship(String),
     Discard(String),
+    /// Reclaim worktree space on the host, for the repository at this cwd.
+    Reclaim(Option<String>),
 }
 
 impl ConfirmKind {
     /// Irreversible — drawn in the danger tone instead of the warning tone.
     pub fn is_danger(&self) -> bool {
-        matches!(self, Self::Discard(_))
+        matches!(self, Self::Discard(_) | Self::Delete(_))
     }
 }
 
@@ -245,6 +255,8 @@ pub enum Hit {
     CloseDetail,
     Help,
     ProjectFilter,
+    /// The header's host-pressure chip.
+    Pressure,
     /// The header's `◆ dispatch` chip.
     DispatchChip,
     /// The header's zoom chip (`◆ <title> ✕`).
@@ -278,5 +290,6 @@ pub enum Button {
     CancelDispatch,
     MergeAll,
     Merge,
+    Ship,
     Discard,
 }
