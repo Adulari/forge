@@ -49,8 +49,8 @@ export interface DaemonFailing {
 
 /**
  * Null on every other platform, when the daemon is healthy, or when the marker is stale. A failed
- * invoke rejects instead of answering null: callers keep the last known state on a transient
- * error and clear the banner only on a real "not failing" answer.
+ * invoke rejects instead of answering null: callers keep the last known state when the call
+ * fails and clear the banner only on a real "not failing" answer.
  */
 export async function detectDaemonFailing(): Promise<DaemonFailing | null> {
   if (!isTauri) return null;
