@@ -741,7 +741,7 @@ pub fn prefill_allowance(model: &str, prompt_tokens: u64) -> Option<std::time::D
 
 /// A cheap upper-ish estimate of a prompt's size for deadline sizing (4 bytes ~ 1 token, rounded
 /// toward more tokens). Not for billing or context accounting.
-pub(crate) fn rough_prompt_tokens(messages: &[Message]) -> u64 {
+pub fn rough_prompt_tokens(messages: &[Message]) -> u64 {
     messages
         .iter()
         .map(|m| {

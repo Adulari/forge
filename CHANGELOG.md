@@ -6,6 +6,9 @@ All notable changes to Forge are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- SubQ Snap (`subq-snap-1.3`, alias `subq-snap-latest`) now has its documented 384,000-token context window and its price ($0.04 per million input tokens, output free) built in.
+
 ### Changed
 - Recovery-phrase encoding uses bip39 3.0.0; the 24-word phrases for existing recovery keys are unchanged (checked against the BIP39 reference vectors).
 
@@ -13,6 +16,7 @@ All notable changes to Forge are documented here. The format follows
 - The scheduled flake hunt now closes its tracking issue on a clean run instead of leaving it open after the flake is fixed.
 - Forge Desktop on Linux with no display (no `DISPLAY` or `WAYLAND_DISPLAY`, an SSH or headless session) now prints a one-line explanation and exits with status 1 instead of panicking with "Failed to initialize gtk backend!", and that panic is no longer filed as an automatic bug report (#1855).
 - Forge Desktop no longer risks the Windows "cannot move state from Destroyed" panic on quit: the tray icon and global shortcut are removed before the event loop shuts down, and background update tasks stop touching the app once shutdown has begun (#1856).
+- A turn that a loop guard ended, and the architect's plan phase, no longer die as "stalled" when the session model is SubQ Savant and the conversation is huge. Both send the whole transcript, so they now get the same minutes-long first-token allowance as a normal turn instead of the 3-minute idle window.
 
 ## [2.31.0] - 2026-12-02
 

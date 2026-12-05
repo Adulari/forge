@@ -1,6 +1,7 @@
 //! Provider request, stream handling, and failover policy for a model-loop step.
 
 use super::*;
+
 use crate::failure_verdict::{
     any_credentials_available, classify_attempt_failure, failure_verdict, in_set_advance_reason,
     pinned_failure_error, rejected_model_error,
