@@ -8,7 +8,6 @@
 
 use std::io::Write as _;
 use std::path::Path;
-use std::process::Command;
 
 /// A path the resolver is allowed to touch: a changelog file in any directory, so the repo's
 /// package copy is covered by the same rule.

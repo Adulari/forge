@@ -7,7 +7,6 @@
 //! fresh ones.
 
 use std::collections::HashMap;
-use std::process::Command;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -183,6 +182,7 @@ pub(super) async fn annotate(store: &std::sync::Arc<Store>, rows: &mut [SessionR
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     fn git(dir: &std::path::Path, args: &[&str]) {
         let status = Command::new("git")
