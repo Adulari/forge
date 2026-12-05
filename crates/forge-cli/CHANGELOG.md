@@ -18,6 +18,9 @@ All notable changes to Forge are documented here. The format follows
 - Pinning a model or provider that is disabled is now refused straight away, and the message names the command that re-enables it, instead of failing the turn with "disabled or has no API key".
 
 ### Fixed
+- The failing-daemon banner on desktop no longer disappears on a transient error while polling the marker; it keeps its last state and clears only when the poll answers that the daemon is not failing.
+- Sending the same text twice in a row ("ok", "ok") no longer drops both optimistic bubbles when only the first echo has landed; each history row settles one pending message. A send repeated within 600 ms (a double tap, or two Enter events before the cleared draft re-rendered) is ignored instead of reaching the daemon twice.
+- Session search and the command palette match composed and decomposed forms of the same accented text ("café" typed with a combining accent finds "café").
 - The message composer writes a draft that was typed in the last 300 ms when you switch session, leave the screen or hide the page, instead of losing it.
 - The browser-tab badge setting is no longer overwritten by the stored value if you toggle it before storage has answered.
 - A transcript window opened around a jumped-to message no longer comes back when you return to that session later.

@@ -54,6 +54,23 @@ describe("optimistic message reconciliation", () => {
   });
 });
 
+describe("reconcilePendingMessages with repeated text", () => {
+  const msg = (id: string, baselineSeq: number) => ({ id, text: "ok", baselineSeq });
+
+  it("one echoed row settles one of two identical sends", () => {
+    const left = reconcilePendingMessages([msg("a", 5), msg("b", 5)], [{ seq: 6, role: "user", content: "ok" }]);
+    expect(left.map((m) => m.id)).toEqual(["b"]);
+  });
+
+  it("two echoed rows settle both", () => {
+    const rows = [
+      { seq: 7, role: "user" as const, content: "ok" },
+      { seq: 6, role: "user" as const, content: "ok" },
+    ];
+    expect(reconcilePendingMessages([msg("a", 5), msg("b", 5)], rows)).toEqual([]);
+  });
+});
+
 describe("unqueuedPendingMessages", () => {
   const msg = (id: string, text: string) => ({ id, text, baselineSeq: 0 });
 
