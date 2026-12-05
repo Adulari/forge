@@ -235,6 +235,8 @@ impl IdeApp {
         let changed = if was {
             unmark_reviewed(&mut self.marks, &row.session_id, &row.path)
         } else {
+            self.recent_marks.retain(|key| key != &row.key);
+            self.recent_marks.push(row.key.clone());
             mark_reviewed(&mut self.marks, &row.session_id, &row.path, &row.file.hash)
         };
         if changed {
@@ -264,6 +266,7 @@ impl IdeApp {
     /// `a`: stage the hunk under the cursor (unstage when the diff is the staged side).
     pub fn accept_hunk(&mut self) -> Vec<IdeAction> {
         let Some((parsed, bucket, index)) = self.current_hunk() else {
+            self.say_no_hunk("stage");
             return Vec::new();
         };
         let Some(open) = &self.open else {
@@ -322,8 +325,17 @@ impl IdeApp {
     /// `x`: ask before reverting the hunk under the cursor.
     pub fn request_revert_hunk(&mut self) {
         let Some((parsed, bucket, index)) = self.current_hunk() else {
+            self.say_no_hunk("revert");
             return;
         };
+        if bucket == Bucket::Untracked {
+            self.say(
+                ToastLevel::Info,
+                "untracked file: there is nothing to revert to; X deletes it (asks first)"
+                    .to_string(),
+            );
+            return;
+        }
         let read_only = self
             .open
             .as_ref()
@@ -343,13 +355,33 @@ impl IdeApp {
         });
     }
 
+    /// Why `a` / `x` did nothing: there is no hunk under the cursor.
+    fn say_no_hunk(&mut self, verb: &str) {
+        let text = match self.parsed() {
+            None if self.open.is_some() => "the diff is still loading".to_string(),
+            None => "open a file first".to_string(),
+            Some((parsed, _)) if parsed.wire.binary => {
+                format!("binary file: no hunks to {verb}; stage it from the Git tab (4)")
+            }
+            Some(_) => format!("no hunks to {verb} in this file"),
+        };
+        self.say(ToastLevel::Info, text);
+    }
+
     /// `X`: ask before reverting the whole file.
     pub fn request_revert_file(&mut self) {
         let Some(open) = &self.open else {
             return;
         };
+        let untracked = self
+            .parsed()
+            .is_some_and(|(_, bucket)| bucket == Bucket::Untracked);
         self.confirm = Some(Confirm {
-            text: format!("revert all changes to {}?  y/n", open.path),
+            text: if untracked {
+                format!("delete untracked file {}?  y/n", open.path)
+            } else {
+                format!("revert all changes to {}?  y/n", open.path)
+            },
             kind: ConfirmKind::RevertFile,
         });
     }
@@ -431,6 +463,8 @@ impl IdeApp {
                 if row.file.look_hunks == 0
                     && mark_reviewed(&mut self.marks, &row.session_id, &row.path, &row.file.hash)
                 {
+                    self.recent_marks.retain(|key| key != &row.key);
+                    self.recent_marks.push(row.key.clone());
                     marked.push((row.session_id.clone(), row.path.clone()));
                 }
             } else {

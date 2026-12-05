@@ -116,6 +116,7 @@ fn open_diff(app: &mut IdeApp) -> String {
         path: path.clone(),
         bucket: hunk::Bucket::Unstaged,
         file: Ok(Some(diff_file(&path, 3))),
+        hash: None,
     }));
     path
 }
@@ -353,6 +354,7 @@ fn the_why_gutter_marks_lines_and_the_popup_jumps_to_the_turn() {
     app.apply(IdeEvent::Blame {
         session_id: "a".into(),
         path: "src/a.rs".into(),
+        hash: "h1".into(),
         result: Ok(vec![wire::BlameLine {
             line: 1,
             session_id: "a".into(),
@@ -525,10 +527,118 @@ fn the_terminal_opens_echoes_and_esc_esc_leaves() {
     assert_eq!(actions, vec![IdeAction::TermInput(b"t".to_vec())]);
     let actions = handle_key(&mut app, key(KeyCode::Enter));
     assert_eq!(actions, vec![IdeAction::TermInput(b"\r".to_vec())]);
-    let actions = handle_key(&mut app, key(KeyCode::Esc));
-    assert_eq!(actions, vec![IdeAction::TermInput(vec![0x1b])]);
+    assert!(
+        handle_key(&mut app, key(KeyCode::Esc)).is_empty(),
+        "the first Esc is held back"
+    );
     assert!(handle_key(&mut app, key(KeyCode::Esc)).is_empty());
     assert_eq!(app.focus, Pane::Editor);
+}
+
+fn open_terminal(app: &mut IdeApp) {
+    open_diff(app);
+    press(app, 't');
+    screen(app, 140, 40);
+    press(app, ']');
+    press(app, ']');
+    screen(app, 140, 40);
+    app.apply(IdeEvent::Tick);
+    assert!(app.term_focused());
+}
+
+#[test]
+fn a_lone_esc_reaches_the_shell_after_the_window_so_vim_still_works() {
+    let mut app = app();
+    open_terminal(&mut app);
+    assert!(handle_key(&mut app, key(KeyCode::Esc)).is_empty());
+    let mut sent = Vec::new();
+    for _ in 0..6 {
+        sent.extend(app.apply(IdeEvent::Tick));
+    }
+    assert!(sent.contains(&IdeAction::TermInput(vec![0x1b])), "{sent:?}");
+    assert!(app.term_focused(), "a lone Esc does not leave");
+}
+
+#[test]
+fn esc_then_a_key_sends_both_in_order() {
+    let mut app = app();
+    open_terminal(&mut app);
+    handle_key(&mut app, key(KeyCode::Esc));
+    assert_eq!(
+        press(&mut app, 'x'),
+        vec![IdeAction::TermInput(vec![0x1b, b'x'])]
+    );
+    assert!(app.term_focused());
+}
+
+#[test]
+fn the_terminal_gets_ctrl_punctuation_and_modified_arrows() {
+    use super::keys_input::key_bytes;
+    let ev = |code, modifiers| KeyEvent::new(code, modifiers);
+    assert_eq!(
+        key_bytes(&ev(KeyCode::Char('\\'), KeyModifiers::CONTROL)),
+        Some(vec![0x1c])
+    );
+    assert_eq!(
+        key_bytes(&ev(KeyCode::Char(']'), KeyModifiers::CONTROL)),
+        Some(vec![0x1d])
+    );
+    assert_eq!(
+        key_bytes(&ev(KeyCode::Left, KeyModifiers::CONTROL)),
+        Some(b"\x1b[1;5D".to_vec())
+    );
+    assert_eq!(
+        key_bytes(&ev(KeyCode::Up, KeyModifiers::SHIFT)),
+        Some(b"\x1b[1;2A".to_vec())
+    );
+    assert_eq!(
+        key_bytes(&ev(
+            KeyCode::Delete,
+            KeyModifiers::CONTROL | KeyModifiers::ALT
+        )),
+        Some(b"\x1b[3;7~".to_vec())
+    );
+    assert_eq!(key_bytes(&key(KeyCode::Left)), Some(b"\x1b[D".to_vec()));
+}
+
+#[test]
+fn the_bottom_panel_owns_its_keys() {
+    let mut app = app();
+    open_diff(&mut app);
+    press(&mut app, 't');
+    assert_eq!(app.focus, Pane::Bottom);
+    assert!(press(&mut app, 'x').is_empty());
+    assert!(
+        app.confirm.is_none(),
+        "x on an idle check must not ask to revert a hunk"
+    );
+    press(&mut app, 'a');
+    press(&mut app, 'r');
+    assert!(app.confirm.is_none());
+}
+
+#[test]
+fn checks_and_files_for_another_session_are_ignored() {
+    let mut app = app();
+    open_diff(&mut app);
+    press(&mut app, 't');
+    let found = WireActions {
+        actions: vec![],
+        untrusted: true,
+    };
+    app.apply(IdeEvent::Checks("other".into(), Ok(found.clone())));
+    assert!(!app.tools.checks.loaded, "another session's checks");
+    app.apply(IdeEvent::Checks("a".into(), Ok(found)));
+    assert!(app.tools.checks.loaded);
+    app.apply(IdeEvent::Entries {
+        session_id: "other".into(),
+        dir: String::new(),
+        result: Ok(WireEntries {
+            entries: vec![],
+            truncated: 0,
+        }),
+    });
+    assert!(!app.tools.files.dirs.contains_key(""));
 }
 
 #[test]
@@ -793,6 +903,7 @@ fn app_with_big_diff() -> IdeApp {
         path,
         bucket: hunk::Bucket::Unstaged,
         file: Ok(Some(big_diff(5000))),
+        hash: None,
     }));
     app
 }
@@ -832,6 +943,7 @@ fn opening_a_timeline_edit_lands_on_the_hunk_that_holds_its_line() {
         path,
         bucket: hunk::Bucket::Unstaged,
         file: Ok(Some(file)),
+        hash: None,
     }));
     assert_eq!(app.open.as_ref().unwrap().hunk, 2);
 }
@@ -1063,4 +1175,145 @@ fn a_ship_that_committed_but_failed_to_push_does_not_bring_the_message_back() {
         "committed, but the push failed: no remote".into(),
     )));
     assert!(app.commit.text.is_empty());
+}
+
+#[test]
+fn a_diff_read_for_an_older_hash_is_not_stored_as_current() {
+    let mut app = app();
+    let actions = press(&mut app, 'j');
+    let Some(IdeAction::FetchDiff { hash, path, .. }) = actions
+        .iter()
+        .find(|a| matches!(a, IdeAction::FetchDiff { .. }))
+    else {
+        panic!("{actions:?}");
+    };
+    assert_eq!(hash, "h1");
+    let path = path.clone();
+    // The agent edits the file while the read is out.
+    app.apply(IdeEvent::Changes(Ok(changes_with_hash(&path, "h1-new"))));
+    let actions = app.apply(IdeEvent::Diff(DiffLoaded {
+        session_id: "a".into(),
+        path: path.clone(),
+        bucket: hunk::Bucket::Unstaged,
+        file: Ok(Some(diff_file(&path, 3))),
+        hash: Some("h1".into()),
+    }));
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, IdeAction::FetchDiff { hash, .. } if hash == "h1-new")),
+        "the stale reply must trigger a fresh read: {actions:?}"
+    );
+}
+
+#[test]
+fn a_blame_read_for_an_older_hash_is_read_again() {
+    let mut app = app();
+    let path = open_diff(&mut app);
+    press(&mut app, 'w');
+    app.apply(IdeEvent::Changes(Ok(changes_with_hash(&path, "h1-new"))));
+    app.apply(IdeEvent::Blame {
+        session_id: "a".into(),
+        path: path.clone(),
+        hash: "h1".into(),
+        result: Ok(vec![]),
+    });
+    let actions = app.apply(IdeEvent::Tick);
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, IdeAction::FetchBlame { hash, .. } if hash == "h1-new")),
+        "{actions:?}"
+    );
+}
+
+#[test]
+fn a_file_that_is_one_newline_round_trips() {
+    let mut b = super::edit_buf::EditBuf::new("\n");
+    assert_eq!(b.to_text(), "\n");
+    assert_eq!(super::edit_buf::EditBuf::new("").to_text(), "");
+    b.insert_char('a');
+    assert_eq!(b.to_text(), "a\n");
+}
+
+#[test]
+fn x_on_an_untracked_file_says_why_and_big_x_offers_to_delete_it() {
+    let mut app = app();
+    let path = press(&mut app, 'j')
+        .iter()
+        .find_map(|a| match a {
+            IdeAction::FetchDiff { path, .. } => Some(path.clone()),
+            _ => None,
+        })
+        .unwrap();
+    app.apply(IdeEvent::Diff(DiffLoaded {
+        session_id: "a".into(),
+        path: path.clone(),
+        bucket: hunk::Bucket::Untracked,
+        file: Ok(Some(diff_file(&path, 1))),
+        hash: None,
+    }));
+    press(&mut app, 'x');
+    assert!(app.confirm.is_none());
+    let toast = app.toast.as_ref().unwrap().text.clone();
+    assert!(
+        toast.contains("untracked") && toast.contains("X deletes"),
+        "{toast}"
+    );
+    press(&mut app, 'X');
+    assert!(app
+        .confirm
+        .as_ref()
+        .unwrap()
+        .text
+        .starts_with("delete untracked file"));
+}
+
+#[test]
+fn a_and_x_on_a_diff_with_no_hunks_explain_themselves() {
+    let mut app = app();
+    let path = press(&mut app, 'j')
+        .iter()
+        .find_map(|a| match a {
+            IdeAction::FetchDiff { path, .. } => Some(path.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let mut file = diff_file(&path, 0);
+    file.binary = true;
+    app.apply(IdeEvent::Diff(DiffLoaded {
+        session_id: "a".into(),
+        path,
+        bucket: hunk::Bucket::Unstaged,
+        file: Ok(Some(file)),
+        hash: None,
+    }));
+    handle_key(&mut app, key(KeyCode::Tab));
+    for c in ['a', 'x'] {
+        app.toast = None;
+        press(&mut app, c);
+        let toast = app
+            .toast
+            .as_ref()
+            .map(|t| t.text.clone())
+            .unwrap_or_default();
+        assert!(toast.contains("binary file"), "{c}: {toast}");
+    }
+}
+
+#[test]
+fn the_help_overlay_scrolls_when_the_screen_is_short() {
+    let mut app = app();
+    press(&mut app, '?');
+    let first = screen(&mut app, 100, 12);
+    assert!(first.contains("next / previous changed file"), "{first}");
+    assert!(!first.contains("reload everything"), "{first}");
+    for _ in 0..80 {
+        press(&mut app, 'j');
+    }
+    assert!(app.help_open, "scroll keys keep it open");
+    let last = screen(&mut app, 100, 12);
+    assert!(last.contains("reload everything"), "{last}");
+    press(&mut app, 'q');
+    assert!(!app.help_open);
 }

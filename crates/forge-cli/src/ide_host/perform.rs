@@ -26,8 +26,9 @@ pub(super) fn perform(
             session_id,
             path,
             worktree,
+            hash,
         } => {
-            tokio::spawn(async move { api.diff(&session_id, &path, worktree).await });
+            tokio::spawn(async move { api.diff(&session_id, &path, worktree, hash).await });
         }
         IdeAction::FetchGitStatus(id) => {
             tokio::spawn(async move { api.status(&id).await });
@@ -130,8 +131,12 @@ pub(super) fn perform(
             tokio::spawn(async move { api.save(&session_id, &path, content, expected_hash).await });
         }
         IdeAction::ExternalEdit { .. } => {}
-        IdeAction::FetchBlame { session_id, path } => {
-            tokio::spawn(async move { api.blame(&session_id, &path).await });
+        IdeAction::FetchBlame {
+            session_id,
+            path,
+            hash,
+        } => {
+            tokio::spawn(async move { api.blame(&session_id, &path, hash).await });
         }
         IdeAction::FetchChecks(session) => {
             tokio::spawn(async move { api.checks(&session).await });

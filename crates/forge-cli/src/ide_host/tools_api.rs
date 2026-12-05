@@ -89,7 +89,7 @@ impl Api {
         }
     }
 
-    pub(super) async fn blame(&self, session: &str, path: &str) {
+    pub(super) async fn blame(&self, session: &str, path: &str, hash: String) {
         let result = get::<BlameResponse>(
             &self.http,
             &self.base,
@@ -101,6 +101,7 @@ impl Api {
         self.send(IdeEvent::Blame {
             session_id: session.to_string(),
             path: path.to_string(),
+            hash,
             result: result.map(|r| r.lines).map_err(|e| e.message),
         });
     }

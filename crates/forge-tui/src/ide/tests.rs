@@ -105,6 +105,7 @@ fn open_first(app: &mut IdeApp) -> String {
         path: path.clone(),
         bucket: hunk::Bucket::Unstaged,
         file: Ok(Some(diff_file(&path, 3))),
+        hash: None,
     }));
     path
 }
@@ -442,6 +443,7 @@ fn a_five_thousand_line_diff_draws_quickly() {
         path: "lib.rs".into(),
         bucket: hunk::Bucket::Unstaged,
         file: Ok(Some(big)),
+        hash: None,
     }));
     screen(&mut app, 200, 50);
     let mut term = Terminal::new(TestBackend::new(200, 50)).unwrap();
@@ -473,7 +475,39 @@ fn a_hunk_revert_confirmed_after_the_diff_changed_is_refused() {
         path,
         bucket: hunk::Bucket::Unstaged,
         file: Ok(Some(changed)),
+        hash: None,
     }));
     let actions = press(&mut app, 'y');
     assert!(actions.is_empty(), "same header, new content: {actions:?}");
+}
+
+#[test]
+fn a_review_comment_on_an_unattributed_file_is_sent_to_the_agent_it_was_filed_under() {
+    let mut calm = changes();
+    calm.sessions[1].waiting = false;
+    calm.sessions
+        .push(session("unattributed", false, vec![file("u.rs", "hu")]));
+    let mut app = IdeApp::new("/repo", NOW);
+    app.apply(IdeEvent::Reviewed(Default::default()));
+    app.apply(IdeEvent::Changes(Ok(calm)));
+    // The panel agent (cursor) is not the first session the daemon lists.
+    app.agent_cursor = app.agents.iter().position(|a| a.id == "b").unwrap();
+    app.open_file("unattributed".into(), "u.rs".into());
+    app.apply(IdeEvent::Diff(DiffLoaded {
+        session_id: "a".into(),
+        path: "u.rs".into(),
+        bucket: hunk::Bucket::Unstaged,
+        file: Ok(Some(diff_file("u.rs", 1))),
+        hash: None,
+    }));
+    press(&mut app, 'c');
+    for c in "fix".chars() {
+        press(&mut app, c);
+    }
+    handle_key(&mut app, key(KeyCode::Enter));
+    let actions = press(&mut app, 'S');
+    assert!(
+        matches!(actions.first(), Some(IdeAction::Input(id, _)) if id == "a"),
+        "{actions:?}"
+    );
 }

@@ -273,7 +273,7 @@ impl Api {
 
     /// One file's diff and which git bucket it sits in. A worktree session's diff is its whole
     /// branch; a shared tree's is the unstaged side, falling back to the staged side.
-    async fn diff(&self, session: &str, path: &str, worktree: bool) {
+    async fn diff(&self, session: &str, path: &str, worktree: bool, hash: String) {
         let result = self.diff_inner(session, path, worktree).await;
         let (bucket, file) = match result {
             Ok(found) => (found.0, Ok(found.1)),
@@ -284,6 +284,7 @@ impl Api {
             path: path.to_string(),
             bucket,
             file,
+            hash: Some(hash),
         }));
     }
 
@@ -778,7 +779,7 @@ mod tests {
     #[tokio::test]
     async fn a_diff_asks_status_then_the_unstaged_diff_of_that_path() {
         let (api, mut rx) = api(serve(Arc::default()).await);
-        api.diff("a", "src/a.rs", false).await;
+        api.diff("a", "src/a.rs", false, "h1".into()).await;
         match next(&mut rx).await {
             IdeEvent::Diff(loaded) => {
                 assert_eq!(loaded.bucket, Bucket::Unstaged);
@@ -901,6 +902,7 @@ mod tests {
                 m
             },
             10,
+            &[],
         );
         let path = dir.path().join(MARKS_FILE);
         std::fs::write(&path, &json).unwrap();

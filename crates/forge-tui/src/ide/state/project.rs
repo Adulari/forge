@@ -57,7 +57,26 @@ impl IdeApp {
         self.panel_session().map(|id| self.route_session(&id))
     }
 
+    /// The panel moved to another agent: its tree is not the one read for the last.
+    pub(super) fn sync_files(&mut self) -> Vec<IdeAction> {
+        let current = self.files_session();
+        if self.tools.files.session == current {
+            return Vec::new();
+        }
+        self.tools.files = FilesState {
+            session: current,
+            ..FilesState::default()
+        };
+        if self.rail_tab == RailTab::Files {
+            return self.ensure_files();
+        }
+        Vec::new()
+    }
+
     pub fn ensure_files(&mut self) -> Vec<IdeAction> {
+        if self.tools.files.session.is_none() {
+            self.tools.files.session = self.files_session();
+        }
         if self.tools.files.dirs.contains_key("") || self.tools.files.loading.contains("") {
             return Vec::new();
         }

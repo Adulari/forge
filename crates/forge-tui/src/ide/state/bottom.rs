@@ -411,16 +411,27 @@ impl IdeApp {
                 return self.open_terminal_now(session);
             }
         }
+        let mut flushed = Vec::new();
+        if self
+            .tools
+            .term
+            .esc_tick
+            .is_some_and(|t| self.tick.saturating_sub(t) > ESC_WINDOW)
+        {
+            self.tools.term.esc_tick = None;
+            flushed.push(IdeAction::TermInput(vec![0x1b]));
+        }
         let term = &mut self.tools.term;
         if !term.opened || term.view == (0, 0) || term.view == term.sent {
-            return Vec::new();
+            return flushed;
         }
         term.sent = term.view;
         let (cols, rows) = term.view;
         if let Some(grid) = term.grid.as_mut() {
             grid.resize(cols, rows);
         }
-        vec![IdeAction::TermResize(cols, rows)]
+        flushed.push(IdeAction::TermResize(cols, rows));
+        flushed
     }
 
     pub fn term_focused(&self) -> bool {
@@ -432,21 +443,26 @@ impl IdeApp {
 
     /// A key while the terminal has focus: Esc Esc leaves, everything else goes to the shell.
     pub fn term_key(&mut self, bytes: Vec<u8>, is_esc: bool) -> Vec<IdeAction> {
+        // A first Esc is held back: a second one within the window leaves the terminal, anything
+        // else sends it on in front of that key, and a lone one is sent when the window passes
+        // (`sync_term`), so vim still gets its Esc.
+        let held = self.tools.term.esc_tick.take();
+        let mut bytes = bytes;
         if is_esc {
-            if self
-                .tools
-                .term
-                .esc_tick
-                .is_some_and(|t| self.tick.saturating_sub(t) <= ESC_WINDOW)
-            {
-                self.tools.term.esc_tick = None;
+            if held.is_some_and(|t| self.tick.saturating_sub(t) <= ESC_WINDOW) {
                 self.tools.term.focused = false;
                 self.focus = Pane::Editor;
                 return Vec::new();
             }
             self.tools.term.esc_tick = Some(self.tick);
-        } else {
-            self.tools.term.esc_tick = None;
+            return if held.is_some() {
+                vec![IdeAction::TermInput(vec![0x1b])]
+            } else {
+                Vec::new()
+            };
+        }
+        if held.is_some() {
+            bytes.insert(0, 0x1b);
         }
         if self.tools.term.ended.is_some() {
             self.tools.term.opened = false;

@@ -40,6 +40,8 @@ pub struct JobsOverlay {
     selected: usize,
     /// The job whose log is on screen, and the lines.
     viewing: Option<(u32, Vec<String>)>,
+    /// The log last asked for: a read that lands after Esc stepped back must not reopen it.
+    wanted: Option<u32>,
     scroll: usize,
     /// The last thing a stop or a read said.
     pub notice: Option<String>,
@@ -75,6 +77,9 @@ impl JobsOverlay {
     }
 
     pub fn set_tail(&mut self, id: u32, text: &str) {
+        if self.wanted != Some(id) {
+            return;
+        }
         let lines: Vec<String> = text.lines().map(str::to_string).collect();
         self.scroll = lines.len();
         self.viewing = Some((id, lines));
@@ -89,7 +94,10 @@ impl JobsOverlay {
             let id = *id;
             let last = lines.len().saturating_sub(1);
             match key {
-                KeyKind::Esc | KeyKind::Char('q') | KeyKind::Left => self.viewing = None,
+                KeyKind::Esc | KeyKind::Char('q') | KeyKind::Left => {
+                    self.viewing = None;
+                    self.wanted = None;
+                }
                 KeyKind::Down | KeyKind::Char('j') => self.scroll = (self.scroll + 1).min(last),
                 KeyKind::Up | KeyKind::Char('k') => self.scroll = self.scroll.saturating_sub(1),
                 KeyKind::PageDown => self.scroll = (self.scroll + 10).min(last),
@@ -109,8 +117,9 @@ impl JobsOverlay {
             }
             KeyKind::Up | KeyKind::Char('k') => self.selected = self.selected.saturating_sub(1),
             KeyKind::Enter | KeyKind::Right => {
-                if let Some(row) = self.current() {
-                    return JobsAction::View(row.id);
+                if let Some(id) = self.current().map(|row| row.id) {
+                    self.wanted = Some(id);
+                    return JobsAction::View(id);
                 }
             }
             KeyKind::Char('x') => {
@@ -317,6 +326,7 @@ mod tests {
         let mut o = JobsOverlay::default();
         o.open();
         o.set_rows(vec![row(11, true)]);
+        o.key(KeyKind::Enter);
         o.set_tail(11, "one\ntwo\nthree");
         assert!(draw(&o, 80, 8).contains("three"));
         o.key(KeyKind::Char('k'));
@@ -346,5 +356,29 @@ mod tests {
         let mut o = JobsOverlay::default();
         o.open();
         assert!(draw(&o, 100, 6).contains("no background jobs"));
+    }
+}
+
+#[cfg(test)]
+mod late_read_tests {
+    use super::*;
+
+    #[test]
+    fn a_log_that_arrives_after_esc_does_not_reopen_the_viewer() {
+        let mut o = JobsOverlay::default();
+        o.open();
+        o.set_rows(vec![JobRow {
+            id: 7,
+            command: "sleep 9".into(),
+            running: true,
+            status: "running".into(),
+            age_secs: 1,
+        }]);
+        assert_eq!(o.key(KeyKind::Enter), JobsAction::View(7));
+        o.set_tail(7, "a\nb");
+        assert_eq!(o.key(KeyKind::Char('r')), JobsAction::View(7));
+        o.key(KeyKind::Esc);
+        o.set_tail(7, "a\nb\nc");
+        assert!(o.viewing().is_none(), "the late reload must be dropped");
     }
 }

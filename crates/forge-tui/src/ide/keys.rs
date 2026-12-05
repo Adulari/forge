@@ -131,7 +131,15 @@ pub fn handle_key(app: &mut IdeApp, key: KeyEvent) -> Vec<IdeAction> {
         return request_close(app);
     }
     if app.help_open {
-        app.help_open = false;
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => app.help_scroll += 1,
+            KeyCode::Up | KeyCode::Char('k') => app.help_scroll = app.help_scroll.saturating_sub(1),
+            KeyCode::PageDown | KeyCode::Char(' ') => app.help_scroll += 8,
+            KeyCode::PageUp => app.help_scroll = app.help_scroll.saturating_sub(8),
+            KeyCode::Home | KeyCode::Char('g') => app.help_scroll = 0,
+            KeyCode::End | KeyCode::Char('G') => app.help_scroll = usize::MAX / 2,
+            _ => app.help_open = false,
+        }
         return Vec::new();
     }
     if app.tools.why_popup.is_some() {
@@ -217,6 +225,7 @@ pub fn handle_key(app: &mut IdeApp, key: KeyEvent) -> Vec<IdeAction> {
         }
         KeyCode::Char('?') => {
             app.help_open = true;
+            app.help_scroll = 0;
             return Vec::new();
         }
         KeyCode::Char('1') => {
@@ -534,16 +543,16 @@ fn bottom_key(app: &mut IdeApp, key: KeyEvent) -> Vec<IdeAction> {
                 return app.stop_selected_check();
             }
             KeyCode::Esc if app.tools.checks.show_output => app.tools.checks.show_output = false,
-            _ => return review_key(app, key).unwrap_or_default(),
+            _ => {}
         },
         BottomTab::Shells => match key.code {
             KeyCode::Char('j') | KeyCode::Down => app.move_job(1),
             KeyCode::Char('k') | KeyCode::Up => app.move_job(-1),
             KeyCode::Enter => return app.view_job(),
             KeyCode::Esc if app.tools.jobs.viewing.is_some() => app.tools.jobs.viewing = None,
-            _ => return review_key(app, key).unwrap_or_default(),
+            _ => {}
         },
-        BottomTab::Terminal => return review_key(app, key).unwrap_or_default(),
+        BottomTab::Terminal => {}
     }
     Vec::new()
 }

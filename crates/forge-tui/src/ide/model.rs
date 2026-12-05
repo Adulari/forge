@@ -177,9 +177,18 @@ pub fn prune_reviewed(
 }
 
 /// The persisted shape of the marks: a flat JSON object.
-pub fn marks_to_json(marks: &ReviewedMarks, cap: usize) -> String {
+/// Marks beyond `cap` are dropped oldest first: `recent` lists the keys marked since the file was
+/// read (oldest first), and every one of them outranks a mark loaded from disk.
+pub fn marks_to_json(marks: &ReviewedMarks, cap: usize, recent: &[String]) -> String {
     let skip = marks.len().saturating_sub(cap);
-    let kept: BTreeMap<&String, &String> = marks.iter().skip(skip).collect();
+    let mut order: Vec<&String> = marks
+        .keys()
+        .filter(|key| !recent.contains(key))
+        .chain(recent.iter().filter(|key| marks.contains_key(*key)))
+        .collect();
+    order.drain(..skip.min(order.len()));
+    let kept: BTreeMap<&String, &String> =
+        order.into_iter().map(|key| (key, &marks[key])).collect();
     serde_json::to_string(&kept).unwrap_or_else(|_| "{}".to_string())
 }
 
@@ -671,7 +680,7 @@ mod tests {
     #[test]
     fn marks_round_trip_through_json_and_ignore_junk() {
         let marks = marked("s", "f.ts", "v1");
-        let json = marks_to_json(&marks, 10);
+        let json = marks_to_json(&marks, 10, &[]);
         assert_eq!(marks_from_json(&json), marks);
         assert!(marks_from_json("not json").is_empty());
         assert!(marks_from_json(r#"{"no-nul":"x","a\u0000b":1}"#).is_empty());
@@ -683,6 +692,25 @@ mod tests {
         for n in 0..5 {
             mark_reviewed(&mut marks, "s", &format!("f{n}"), "h");
         }
-        assert_eq!(marks_from_json(&marks_to_json(&marks, 2)).len(), 2);
+        assert_eq!(marks_from_json(&marks_to_json(&marks, 2, &[])).len(), 2);
+    }
+
+    #[test]
+    fn trimming_drops_the_oldest_marks_and_keeps_what_was_just_marked() {
+        let mut marks = ReviewedMarks::new();
+        for name in ["a", "b", "c", "z"] {
+            mark_reviewed(&mut marks, "s", name, "h");
+        }
+        let recent = vec![review_key("s", "a")];
+        let kept = marks_from_json(&marks_to_json(&marks, 2, &recent));
+        assert!(
+            kept.contains_key(&review_key("s", "a")),
+            "newest survives: {kept:?}"
+        );
+        assert_eq!(kept.len(), 2);
+        assert!(
+            !kept.contains_key(&review_key("s", "b")),
+            "oldest alphabetical goes first"
+        );
     }
 }

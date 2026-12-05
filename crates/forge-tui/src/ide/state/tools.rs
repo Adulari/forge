@@ -18,7 +18,7 @@ pub(super) const CHECKS_EVERY: u64 = 30;
 pub(super) const JOBS_EVERY: u64 = 20;
 pub(super) const TAIL_EVERY: u64 = 10;
 /// A second Esc within this many ticks leaves the terminal.
-pub(super) const ESC_WINDOW: u64 = 6;
+pub(super) const ESC_WINDOW: u64 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -157,6 +157,8 @@ pub struct TermState {
 
 #[derive(Default)]
 pub struct FilesState {
+    /// The session the tree was read for; a different panel agent starts a new tree.
+    pub session: Option<String>,
     pub dirs: HashMap<String, Vec<WireEntry>>,
     pub expanded: HashSet<String>,
     pub loading: HashSet<String>,
@@ -230,15 +232,23 @@ impl IdeApp {
             IdeEvent::Blame {
                 session_id,
                 path,
+                hash,
                 result,
-            } => self.apply_blame(session_id, path, result),
-            IdeEvent::Checks(_, result) => actions.extend(self.apply_checks(result)),
+            } => self.apply_blame(session_id, path, hash, result),
+            IdeEvent::Checks(session, result) => {
+                if self.is_panel_session(&session) {
+                    actions.extend(self.apply_checks(result));
+                }
+            }
             IdeEvent::CheckOutput {
+                session_id,
                 action,
                 text,
                 reset,
-                ..
             } => {
+                if !self.is_panel_session(&session_id) {
+                    return actions;
+                }
                 if reset {
                     self.tools.checks.outputs.remove(&action);
                 }
@@ -246,6 +256,10 @@ impl IdeApp {
                 self.refresh_refs();
                 self.recompute_failing();
             }
+            IdeEvent::Jobs(session, _) if !self.is_panel_session(&session) => {}
+            IdeEvent::JobTail { session_id, .. } if !self.is_panel_session(&session_id) => {}
+            IdeEvent::Entries { session_id, .. }
+                if self.files_session().as_deref() != Some(session_id.as_str()) => {}
             IdeEvent::Jobs(_, Ok(rows)) => {
                 self.tools.jobs.rows = rows;
                 self.tools.jobs.loaded = true;
@@ -295,6 +309,12 @@ impl IdeApp {
             _ => {}
         }
         actions
+    }
+
+    /// Whether `session` is the one the panel (checks, shells, files) is about.
+    pub(super) fn is_panel_session(&self, session: &str) -> bool {
+        self.panel_session()
+            .is_some_and(|id| self.route_session(&id) == session)
     }
 
     pub(crate) fn tools_after_changes(&mut self) -> Vec<IdeAction> {

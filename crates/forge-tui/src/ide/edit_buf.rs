@@ -33,6 +33,8 @@ pub struct EditBuf {
     undo: Vec<Edit>,
     redo: Vec<Edit>,
     trailing_newline: bool,
+    /// A file that is a single newline has one empty line, like an empty file does.
+    only_newline: bool,
     run: Run,
 }
 
@@ -70,13 +72,14 @@ impl EditBuf {
             undo: Vec::new(),
             redo: Vec::new(),
             trailing_newline,
+            only_newline: text == "\n",
             run: Run::None,
         }
     }
 
     pub fn to_text(&self) -> String {
         if self.lines.len() == 1 && self.lines[0].is_empty() {
-            return String::new();
+            return if self.only_newline { "\n" } else { "" }.to_string();
         }
         let mut out = self.lines.join("\n");
         if self.trailing_newline {
