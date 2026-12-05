@@ -41,6 +41,9 @@ env:
   # CI never reads a debugger-grade backtrace: panic locations come from the panic itself, not
   # from debuginfo. Dropping line tables shrinks every test binary link and the persistent target.
   CARGO_PROFILE_DEV_DEBUG: "0"
+  # The clap command tree is large enough that parsing it in a debug build overflows the 2 MiB
+  # stack of a test thread (`cli::commands::dispatch::tests` aborted with a stack overflow).
+  RUST_MIN_STACK: "16777216"
   FORGE_MAX_TARGET_CACHE_KIB: "33554432" # 32 GiB across all slots
 
 jobs:

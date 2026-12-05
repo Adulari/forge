@@ -35,6 +35,10 @@ permissions:
   contents: read
   issues: write
 
+env:
+  # Parsing the clap command tree in a debug build overflows a 2 MiB test-thread stack.
+  RUST_MIN_STACK: "16777216"
+
 jobs:
   hunt:
     # 'heavy' = archlinux-1 only, and this is NOT optional here. A flake hunt is a workspace-wide
