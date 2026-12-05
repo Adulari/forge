@@ -42,6 +42,9 @@ All notable changes to Forge are documented here. The format follows
 - `forge import claude` now brings over the rest of a Claude Code setup and shows a plan first (`--dry-run` writes nothing). Hooks from `~/.claude/settings.json` and the project's `.claude/settings.json` are merged into Forge's hooks without replacing the ones you have, and events or handler types Forge cannot run are listed as skipped with the reason instead of being dropped. Claude Code's auto-memory (`~/.claude/projects/<project>/memory/*.md`) becomes typed Forge memories of that project (`user` and `feedback` are preferences, `project` is a fact, `reference` stays), `permissions.defaultMode` sets the default temper (`bypassPermissions` is deliberately never imported), and `model`, `env` and other keys with no Forge counterpart are reported by name, never by value. Running it again adds nothing twice, and a Forge entry that differs is only replaced with `--force`. The same rows appear under the Claude settings filter of the terminal `/import`, in `GET /api/import/scan` and `POST /api/import`, and in a new Claude Code settings section of the Import screen on desktop, web and phone.
 - The Providers page on desktop and phone can remove a single stored key when a provider has several. Each key shows its own "Remove ...abcd" action beside "Remove stored keys"; the host deletes only the key ending in that masked suffix and refuses an ambiguous one. The route (`DELETE /api/providers/{provider}/keys/{suffix}`) is Direct-only like the rest of provider management and never returns key material.
 
+### Security
+- The promo video project (`scripts/promo`) now resolves `ws` to 8.23.0 through an npm override, closing the unbounded-pong memory-exhaustion advisory (Dependabot alert 108). Remotion pins 8.21.0 exactly and has no newer release; Forge never ships this tooling.
+
 ## [2.31.0] - 2026-12-02
 
 ### Added
