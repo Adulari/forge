@@ -13,6 +13,14 @@ All notable changes to Forge are documented here. The format follows
 - Recovery-phrase encoding uses bip39 3.0.0; the 24-word phrases for existing recovery keys are unchanged (checked against the BIP39 reference vectors).
 
 ### Fixed
+- IDE mode: holding down a shortcut no longer repeats it (only the movement keys repeat), so a held `x` or `a` cannot fire a string of reverts or stages, and keystrokes from an IME composition no longer trigger shortcuts.
+- "Continue in Claude Code" no longer types `claude --resume` into a terminal that already got it (a running Claude Code prompt), and a command queued for a terminal that never attached expires after 20 seconds instead of typing later. From the IDE it also switches to the session's project when that session is in another one.
+- IDE mode: Undo after reverting a hunk is offered only where it can really restore the file (not for created or deleted files, which it would leave empty).
+- IDE mode: the why-trace gutter is hidden on staged diffs, where blame's line numbers do not match.
+- IDE mode: a re-run check starts with empty output instead of showing the previous run's text.
+- IDE mode: reviewed marks cleared or pruned while the stored marks were still loading are no longer brought back or written over the stored blob.
+- IDE mode: when a shared tree's unattributed files move to another session, their reviewed marks and open diff tabs move with them instead of being dropped.
+- A reply with several thinking blocks (a model thinking again after a tool call) now shows all of them as reasoning, with the text between them as the answer, instead of showing the later `<think>` tags in the answer.
 - IDE mode: the `a` and `x` keys now obey the same rules as the hunk buttons, so `x` can no longer delete a new untracked file (its undo could not bring it back) and neither key runs over a relayed connection or on a renamed, binary or cut-short diff.
 - IDE mode: a reviewed file now shows as reviewed in the change queue, the file header and the `r` key while its agent is waiting or the file is failing or in conflict; before, the tick stayed empty and the next click silently cleared the mark.
 - IDE mode: switching to a project whose changes were not loaded yet no longer shows the previous project's unattributed files, an empty queue, or closes that project's open diff tabs while the answer is in flight.
