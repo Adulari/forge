@@ -220,12 +220,15 @@ fn center_view(app: &App) -> View {
 fn picker_enter_text(kind: Option<PickerKind>) -> &'static str {
     match kind {
         Some(PickerKind::Sessions) => "Enter resume this session",
-        Some(PickerKind::Checkpoints) => "Enter rewind to this point",
+        Some(PickerKind::Checkpoints) => "Enter choose what to restore from this point",
+        Some(PickerKind::RewindAction) => "Enter apply, 1-5 pick, type to guide a summary",
         Some(PickerKind::Tempers) => "Enter switch to this mode",
         Some(PickerKind::Models) => "Enter open this provider or pin this model",
         Some(PickerKind::ModelPin) | Some(PickerKind::ModelRung) => "Enter pin for this session",
         Some(PickerKind::CopyBlocks) => "Enter copy to the clipboard, w write to a file",
-        Some(PickerKind::Duel) => "Enter merge this candidate, Esc discard all",
+        Some(PickerKind::Duel) => {
+            "Enter merge this candidate, p open a PR from it, Esc discard all"
+        }
         _ => "Enter select",
     }
 }
@@ -271,13 +274,32 @@ fn picker_view(app: &App) -> View {
         spans
     });
     let mut footer = vec![hint("↑↓", "move"), hint("Enter", "select")];
+    if p.kind == Some(PickerKind::Duel) {
+        footer = vec![
+            hint("↑↓", "move"),
+            hint("Enter", "merge"),
+            hint("p", "open PR"),
+        ];
+    }
     if p.kind == Some(PickerKind::Sessions) {
         footer.insert(0, hint("Tab", "archived"));
     }
     if p.kind == Some(PickerKind::Sessions) {
         footer.insert(1, hint("Del", "archive"));
     }
-    footer.push(hint("Esc", "close"));
+    if p.kind == Some(PickerKind::Sessions) {
+        footer.insert(2, hint("^W", "delete"));
+    }
+    footer.push(hint(
+        "Esc",
+        if p.kind == Some(PickerKind::RewindAction) {
+            "back"
+        } else if p.kind == Some(PickerKind::Duel) {
+            "discard"
+        } else {
+            "close"
+        },
+    ));
     // Headings carry their own key hints (`resume a session · Tab archived · …`); the frame's
     // footer shows those, so the title keeps only its first part.
     let title = p
@@ -294,10 +316,18 @@ fn picker_view(app: &App) -> View {
         } else {
             format!("{} of {}", p.selected + 1, matches.len())
         },
-        filter: Some(Filter {
-            label: "filter",
-            query: p.query.clone(),
-            placeholder: "type to filter",
+        filter: Some(if p.kind == Some(PickerKind::RewindAction) {
+            Filter {
+                label: "focus",
+                query: p.query.clone(),
+                placeholder: "optional: what a summary should keep",
+            }
+        } else {
+            Filter {
+                label: "filter",
+                query: p.query.clone(),
+                placeholder: "type to filter",
+            }
         }),
         items,
         selected: p.selected,

@@ -4,7 +4,7 @@ use std::io::{IsTerminal, Write};
 
 use forge_types::SideEffect;
 use forge_types::{
-    Answer, ConfirmOutcome, Presenter, PresenterEvent, QChoice, Question, NO_ANSWER,
+    Answer, ConfirmOutcome, ConfirmReply, Presenter, PresenterEvent, QChoice, Question, NO_ANSWER,
 };
 
 use crate::answer::resolve_answer;
@@ -110,14 +110,14 @@ impl Presenter for HeadlessPresenter {
             PresenterEvent::AssistantText(text) => {
                 self.end_reasoning();
                 self.mid_line = false;
-                out!("\n{text}");
+                out!("\n{}", clean(&text));
             }
             PresenterEvent::AssistantDelta(delta) => {
                 self.end_reasoning();
                 if !delta.is_empty() {
                     self.mid_line = !delta.ends_with('\n');
                 }
-                print!("{delta}");
+                print!("{}", clean(&delta));
                 let _ = std::io::stdout().flush();
             }
             PresenterEvent::Reasoning(delta) => {
@@ -126,7 +126,7 @@ impl Presenter for HeadlessPresenter {
                 if self.styled {
                     print!(
                         "{}",
-                        crate::theme::paint(crate::theme::t().palette.fg_muted, &delta)
+                        crate::theme::paint(crate::theme::t().palette.fg_muted, &clean(&delta))
                     );
                     let _ = std::io::stdout().flush();
                     self.reasoning_open = true;
@@ -147,7 +147,7 @@ impl Presenter for HeadlessPresenter {
                                 forge_types::JobNotice::Exit(exit) => {
                                     out!("  ⚙ {}", exit.summary());
                                     for l in &exit.tail {
-                                        out!("      {l}");
+                                        out!("      {}", clean(l));
                                     }
                                 }
                             }
@@ -162,17 +162,17 @@ impl Presenter for HeadlessPresenter {
                     }
                     None => {}
                 }
-                out!("  ⚡ steer: {text}");
+                out!("  ⚡ steer: {}", clean(&text));
             }
             PresenterEvent::Warning(msg) => {
                 if std::mem::take(&mut self.mid_line) {
                     out!();
                 }
-                out!("  ⚠ {msg}");
+                out!("  ⚠ {}", clean(&msg));
             }
             PresenterEvent::Error(msg) => {
                 // Red + distinct glyph so a hard failure can't be mistaken for the yellow warning.
-                let line = fold_for_terminal(&format!("  ✖ {msg}"));
+                let line = fold_for_terminal(&format!("  ✖ {}", clean(&msg)));
                 if self.styled && std::env::var_os("NO_COLOR").is_none() {
                     eprintln!(
                         "{}",
@@ -180,6 +180,41 @@ impl Presenter for HeadlessPresenter {
                     );
                 } else {
                     eprintln!("{line}");
+                }
+            }
+            PresenterEvent::ProviderOutage {
+                model,
+                since,
+                next_try,
+                until,
+                reason,
+                ..
+            } => {
+                let text = crate::outage_line(&model, since, next_try, until, &reason);
+                if self.styled {
+                    out!(
+                        "{}",
+                        crate::theme::paint(crate::theme::t().palette.fg_muted, &text)
+                    );
+                } else {
+                    out!("{text}");
+                }
+            }
+            PresenterEvent::TurnStopped { text, .. } => {
+                if std::mem::take(&mut self.mid_line) {
+                    out!();
+                }
+                eprintln!("  ⚠ {}", clean(&text));
+            }
+            PresenterEvent::ProviderRecovered { model, down_secs } => {
+                let text = crate::recovered_line(&model, down_secs);
+                if self.styled {
+                    out!(
+                        "{}",
+                        crate::theme::paint(crate::theme::t().palette.fg_muted, &text)
+                    );
+                } else {
+                    out!("{text}");
                 }
             }
             PresenterEvent::ModelSearch { model, retrying } => {
@@ -200,13 +235,15 @@ impl Presenter for HeadlessPresenter {
                 }
             }
             PresenterEvent::ToolStart { name, args } => {
-                out!("  ↳ {name}({args})");
+                out!("  ↳ {name}({})", clean(&args));
             }
+            // Live samples are for interactive cards; a script reads the final result line.
+            PresenterEvent::ToolOutputDelta { .. } => {}
             PresenterEvent::ToolResult {
                 name, ok, summary, ..
             } => {
                 let mark = if ok { "✓" } else { "✗" };
-                out!("  {mark} {name}: {summary}");
+                out!("  {mark} {name}: {}", clean(&summary));
             }
             // Headless prints only the summary, so a script needs the path to read the rest.
             PresenterEvent::ToolOutput { output, .. } => {
@@ -223,7 +260,7 @@ impl Presenter for HeadlessPresenter {
                 ));
             }
             PresenterEvent::SubagentStart { agent, task, .. } => {
-                out!("  ⤷ spawn [{agent}]: {task}");
+                out!("  ⤷ spawn [{agent}]: {}", clean(&task));
             }
             // Live per-child deltas are for the interactive TUI row; the line-based renderer
             // stays quiet and shows the final SubagentResult.
@@ -236,11 +273,14 @@ impl Presenter for HeadlessPresenter {
                 ..
             } => {
                 let mark = if ok { "✓" } else { "✗" };
-                out!("  {mark} agent [{agent}] (${cost_usd:.4}): {summary}");
+                out!(
+                    "  {mark} agent [{agent}] (${cost_usd:.4}): {}",
+                    clean(&summary)
+                );
             }
             PresenterEvent::Diff(diff) => {
                 // Plain unified-diff text for scripting/pipes (no ANSI).
-                out_inline!("{}", render::diff_to_plain(&diff));
+                out_inline!("{}", clean(&render::diff_to_plain(&diff)));
                 let _ = std::io::stdout().flush();
             }
             PresenterEvent::AssayProgress(msg) => {
@@ -307,6 +347,14 @@ impl Presenter for HeadlessPresenter {
             }
             PresenterEvent::AuxiliaryRequest { model, purpose } => {
                 out!("  ◇ {purpose} via {model}…");
+            }
+            PresenterEvent::ExpertConsult {
+                trigger,
+                summary,
+                status,
+                ..
+            } => {
+                out!("  ◇ {status} ({trigger}): {summary}");
             }
             PresenterEvent::AuxiliaryProgress { .. } => {}
             PresenterEvent::ShellDiagnosis {
@@ -387,21 +435,23 @@ impl Presenter for HeadlessPresenter {
     }
 
     fn confirm(&mut self, tool: &str, side_effect: SideEffect) -> ConfirmOutcome {
+        self.confirm_reply(tool, side_effect).outcome
+    }
+
+    fn confirm_reply(&mut self, tool: &str, side_effect: SideEffect) -> ConfirmReply {
         if !self.interactive {
             out!("  ⚠ denying {tool} ({side_effect:?}) — non-interactive session");
-            return ConfirmOutcome::Deny;
+            return ConfirmOutcome::Deny.into();
         }
-        out_inline!("  ⚠ allow {tool} ({side_effect:?})? [y/a=always/N] ");
+        out_inline!(
+            "  ⚠ allow {tool} ({side_effect:?})? [y/s=this session/a=always/N, then an optional note] "
+        );
         let _ = std::io::stdout().flush();
         let mut line = String::new();
         if std::io::stdin().read_line(&mut line).is_err() {
-            return ConfirmOutcome::Deny;
+            return ConfirmOutcome::Deny.into();
         }
-        match line.trim() {
-            "a" | "A" | "always" => ConfirmOutcome::AlwaysAllow,
-            "y" | "Y" | "yes" => ConfirmOutcome::Allow,
-            _ => ConfirmOutcome::Deny,
-        }
+        parse_confirm_line(&line)
     }
 
     fn ask(&mut self, question: &str, options: &[QChoice], allow_other: bool) -> String {
@@ -548,9 +598,45 @@ fn ask_one_headless(q: &Question) -> Answer {
     Answer::default()
 }
 
+/// A typed permission answer: the first word decides (`y`, `s`, `a`, anything else denies) and
+/// the rest of the line is a note for the model.
+fn parse_confirm_line(line: &str) -> ConfirmReply {
+    let line = line.trim();
+    let (word, note) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    let outcome = match word {
+        "a" | "A" | "always" => ConfirmOutcome::AlwaysAllow,
+        "s" | "S" | "session" => ConfirmOutcome::AllowSession,
+        "y" | "Y" | "yes" => ConfirmOutcome::Allow,
+        _ => ConfirmOutcome::Deny,
+    };
+    ConfirmReply::with_note(outcome, note)
+}
+
+/// Model, tool and file text with control characters removed before it reaches the terminal:
+/// written raw, an escape sequence in a reply or a tool result could set the clipboard (OSC 52),
+/// retitle the window or move the cursor. Forge's own styling is added after this.
+fn clean(text: &str) -> String {
+    crate::app::sanitize_terminal_text(text)
+}
+
 #[cfg(test)]
 mod ask_tests {
     use super::*;
+
+    #[test]
+    fn a_typed_permission_answer_takes_its_first_word_and_keeps_the_rest_as_a_note() {
+        assert_eq!(parse_confirm_line("y\n"), ConfirmOutcome::Allow.into());
+        assert_eq!(
+            parse_confirm_line("s\n"),
+            ConfirmOutcome::AllowSession.into()
+        );
+        assert_eq!(
+            parse_confirm_line("n use rg instead\n"),
+            ConfirmReply::with_note(ConfirmOutcome::Deny, "use rg instead")
+        );
+        assert_eq!(parse_confirm_line(""), ConfirmOutcome::Deny.into());
+        assert_eq!(parse_confirm_line("yolo"), ConfirmOutcome::Deny.into());
+    }
 
     fn opts() -> Vec<QChoice> {
         vec![

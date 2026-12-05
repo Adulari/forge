@@ -2,14 +2,14 @@ import { AlertTriangle, RefreshCw, Trash2 } from "lucide-react-native";
 import React, { useCallback, useEffect, useState } from "react";
 import { StyleSheet, Text, View } from "react-native";
 
-import { BackLink } from "../../components/ds/BackLink";
+import { PageHeader } from "../../components/ds/PageHeader";
 import { Badge } from "../../components/ds/Badge";
 import { Banner } from "../../components/ds/Banner";
 import { Button } from "../../components/ds/Button";
 import { Card } from "../../components/ds/Card";
 import { Screen } from "../../components/ds/Screen";
 import { useAnywhere } from "../../lib/AnywhereProvider";
-import { clearOfflineHistory, decryptSyncChange, fetchSyncFeed, markSyncConflicts, readOfflineHistory, syncPayloadText, writeOfflineHistory, type OfflineHistoryEntry } from "../../lib/anywhereSyncBrowser";
+import { clearOfflineHistory, decryptSyncChange, fetchSyncFeed, markSyncConflicts, readOfflineHistory, syncPayloadText, withoutAccountSyncRecords, writeOfflineHistory, type OfflineHistoryEntry } from "../../lib/anywhereSyncBrowser";
 import { useTokens } from "../../theme/ThemeProvider";
 import { space } from "../../theme/tokens";
 import { type } from "../../theme/typography";
@@ -28,7 +28,7 @@ export default function AnywhereHistoryScreen() {
       const token = await anywhere.accessToken();
       const feed = await fetchSyncFeed(credentials.serviceUrl ?? "https://app.forge.adulari.dev", token, 0);
       const decrypted = await Promise.all(feed.changes.map((change) => decryptSyncChange(change, credentials)));
-      const next = markSyncConflicts(decrypted).sort((a, b) => b.cursor - a.cursor);
+      const next = markSyncConflicts(withoutAccountSyncRecords(decrypted)).sort((a, b) => b.cursor - a.cursor);
       await writeOfflineHistory(credentials, next); setEntries(next);
     } catch (reason) { setError(reason instanceof Error ? reason.message : "History could not be refreshed"); }
     finally { setBusy(false); }
@@ -36,9 +36,7 @@ export default function AnywhereHistoryScreen() {
   const clear = async () => { if (!credentials) return; await clearOfflineHistory(credentials); setEntries([]); };
 
   return <Screen scroll contentContainerStyle={styles.content}>
-    <BackLink label="Anywhere" />
-    <Text style={[type.title, { color: tokens.ink }]}>Offline encrypted history</Text>
-    <Text style={[type.sub, { color: tokens.ink2 }]}>Objects are signature-checked, decrypted in memory, then cached as device-bound ciphertext. Provider credentials and host-only data are excluded upstream.</Text>
+    <PageHeader title="Offline encrypted history" subtitle="Objects are signature-checked, decrypted in memory, then cached as device-bound ciphertext. Provider credentials and host-only data are excluded upstream." backLabel="Anywhere" />
     {error ? <Banner tone="danger" message={error} /> : null}
     <View style={styles.actions}><Button label="Refresh" loading={busy} icon={<RefreshCw size={18} color={tokens.ink} />} variant="secondary" onPress={() => void refresh()} style={styles.grow} /><Button label="Clear offline" icon={<Trash2 size={18} color={tokens.danger} />} variant="ghost" onPress={() => void clear()} style={styles.grow} /></View>
     {entries.length === 0 ? <Card><Text style={[type.sub, { color: tokens.ink3 }]}>No decrypted records are cached on this device.</Text></Card> : entries.map((entry) => <Card key={`${entry.cursor}-${entry.record.stable_id}`} style={styles.card}>

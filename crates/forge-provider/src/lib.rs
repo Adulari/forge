@@ -9,23 +9,34 @@ use forge_types::{EffortLevel, Message, QuotaHint, ToolCall, Usage};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+pub mod agent_install;
 mod bridge_answer;
 mod cache_hints;
+mod claude_bridge_auth;
 mod claude_bridge_home;
+pub use claude_bridge_auth::{
+    bridge_auth_present, claude_bridge_env, BridgeAuth, BRIDGE_SETUP_HINT,
+};
+pub use claude_bridge_home::real_claude_config_dir;
+mod chat_template_calls;
 mod cli_provider;
 mod codex_oauth;
 mod codex_websocket;
 mod custom_models;
+mod dsml;
 mod dsml_stream_guard;
 mod embedder;
 mod error;
 mod genai_provider;
 mod genai_tool_chunk_progress;
 pub mod headroom;
+mod key_failure;
 mod mock;
+mod mock_advisor;
 mod mock_goal;
 mod mock_long;
 mod mock_soak;
+mod mock_tools;
 mod oauth_responses;
 mod output_cap;
 pub mod prompt_cache;
@@ -39,13 +50,15 @@ pub mod wire_params;
 mod xai_oauth;
 
 pub use cli_provider::{
-    codex_cli_detected_plan, codex_rollout_is_account_wide, BridgeModelSource, BridgeModels,
-    ClaudeInitialization, ClaudeModelCapability, CliKind, CliProvider, BRIDGE_CLASSIFIER_MODEL_ENV,
-    SUBAGENT_SINK_ENV,
+    codex_cli_detected_plan, codex_harness_preamble, codex_rollout_is_account_wide,
+    BridgeModelSource, BridgeModels, ClaudeInitialization, ClaudeModelCapability, CliKind,
+    CliProvider, BRIDGE_CLASSIFIER_MODEL_ENV, BRIDGE_PROVIDER_KEYS_ENV, SUBAGENT_SINK_ENV,
 };
 
 mod bridge_login;
-pub use bridge_login::{any_bridge_logged_in, bridge_credentials_known_absent};
+pub use bridge_login::{
+    any_bridge_logged_in, bridge_credentials, bridge_credentials_known_absent, CliCredentials,
+};
 
 pub use codex_oauth::{
     detected_plan as codex_oauth_detected_plan, exchange_code as exchange_codex_oauth_code,
@@ -57,12 +70,14 @@ pub use custom_models::CustomModel;
 pub use embedder::{select_embedder, GenaiEmbedder};
 pub use error::ProviderError;
 pub use genai_provider::{
-    bundled_http_client, conversation_id, is_discoverable, list_custom_models, list_models,
-    set_conversation_id, GenAiProvider,
+    bundled_http_client, conversation_id, falls_back_to_local_ollama, is_discoverable,
+    list_custom_models, list_models, set_conversation_id, GenAiProvider,
 };
+pub use key_failure::{classify_key_failure, KeyFailure};
 pub use mock::MockProvider;
 pub use tool_recovery::{
     looks_like_unexecuted_tool_call, recover_text_tool_calls, repair_malformed_args,
+    strip_tool_call_markup,
 };
 pub use xai_oauth::{
     has_session as has_xai_oauth_session, is_pinned_xai_url, list_models as list_xai_oauth_models,
@@ -71,7 +86,7 @@ pub use xai_oauth::{
 };
 
 /// Normalize legacy underscore-prefixed bridge/provider ids to the canonical hyphen form so
-/// `codex_cli::gpt-5.4-mini` / `claude_cli::opus` / `xai_oauth::grok-4` work identically to their
+/// `codex_cli::gpt-5.6-luna` / `claude_cli::opus` / `xai_oauth::grok-4` work identically to their
 /// hyphen forms.
 pub fn normalize_model_id(model: &str) -> std::borrow::Cow<'_, str> {
     if let Some(rest) = model.strip_prefix("claude_cli::") {
@@ -640,6 +655,10 @@ pub enum StreamEvent {
         ok: bool,
         summary: String,
     },
+    /// How many model calls the bridged CLI's own agent loop made inside the turn that just
+    /// finished (Claude Code; the whole loop is one `complete()` here, so one response and one
+    /// usage row would otherwise be all a session could ever count).
+    ModelCalls(u64),
     /// A subagent was spawned. Emitted by the CLI bridge by tailing the out-of-band event sink
     /// that `forge mcp-serve` writes (so bridge-spawned subagents are visible in the TUI just
     /// like native ones — RFC subagent-orchestration Phase 3c).
@@ -684,104 +703,53 @@ pub enum StreamEvent {
         tool: String,
         side_effect: forge_types::SideEffect,
         answer_path: std::path::PathBuf,
+        /// The call's arguments, so the prompt names what it acts on (the file, the command).
+        args: Option<serde_json::Value>,
+        /// The change a write would make, so the prompt shows the same diff a native write does.
+        diff: Option<Box<forge_types::FileDiff>>,
     },
+    /// `forge mcp-serve`'s progress ledger stopped this bridged turn: the model's calls were going
+    /// nowhere, and every call since is refused with an instruction to answer. `headline` is what
+    /// the person is told. The parent ends the turn as stalled instead of re-driving a plan that
+    /// is not moving (CLI bridge only).
+    Stall { headline: String },
 }
 
 /// A sink for [`StreamEvent`]s as they arrive (text, reasoning, tool activity).
 pub type EventSink<'a> = dyn FnMut(StreamEvent) + Send + 'a;
 
-/// The per-turn snapshot context a CLI-bridge turn needs to hand its `forge mcp-serve` child so the
-/// child snapshots the model's file edits into THIS turn's checkpoint dir and gates on the parent's
-/// live permission mode. Passed EXPLICITLY (parent → provider → child `Command` env) instead of
-/// through the parent's process-global env: a process-wide `set_var` here races a concurrent
-/// `getenv` (UB) and would clobber another session's context in a future multi-session host. The
-/// child still reads the same `FORGE_CHECKPOINT_*` / `FORGE_PERMISSION_MODE` var names from ITS OWN
-/// env — only the parent stops mutating its global env. Field names map 1:1 to
-/// `forge_core::snapshot::ENV_*`.
-#[derive(Debug, Clone)]
-pub struct CheckpointContext {
-    /// Parent session id (`FORGE_CHECKPOINT_SESSION`).
-    pub session: String,
-    /// Current user-turn seq (`FORGE_CHECKPOINT_SEQ`).
-    pub seq: i64,
-    /// Absolute checkpoint root the child snapshots into (`FORGE_CHECKPOINT_ROOT`).
-    pub root: String,
-    /// Absolute workspace cwd for this session. CLI bridges and their `forge mcp-serve` children
-    /// must run here rather than inheriting a multi-session daemon's process cwd.
-    pub workspace: String,
-    /// Parent's live permission temper key (`FORGE_PERMISSION_MODE`).
-    pub mode: String,
-    /// The conversation's history epoch: bumped whenever the transcript is rewritten from the
-    /// outside (`/rewind`, `/uncompact`, a full-history reload). A CLI bridge that resumes its own
-    /// server-side session must key that resume on this too — after a rewind the bridge's session
-    /// still holds the turns Forge just removed, and a resumed delta would re-attach them.
-    pub epoch: u64,
+mod options;
+pub use options::{CheckpointContext, CompletionOptions, ResponseFormat, BRIDGE_WORKSPACE_ENV};
+
+/// Models that serve multi-million-token prompts and may send nothing at all while they prefill.
+fn is_long_prefill_model(model: &str) -> bool {
+    model.starts_with("subq::")
 }
 
-/// Env var naming the session workspace for a bridge's `forge mcp-serve` child.
-pub const BRIDGE_WORKSPACE_ENV: &str = "FORGE_BRIDGE_WORKSPACE";
-
-/// A provider-neutral structured-output request (OpenAI `response_format`). Backends that support
-/// it (currently the genai/API path) map it to their JSON-mode / JSON-schema knob; backends that
-/// don't (the CLI bridges) ignore it.
-#[derive(Debug, Clone)]
-pub enum ResponseFormat {
-    /// Free-form JSON object (`{"type":"json_object"}`).
-    JsonObject,
-    /// Schema-constrained JSON (`{"type":"json_schema", ...}`).
-    JsonSchema {
-        name: String,
-        schema: serde_json::Value,
-    },
+/// The most silence a COLD prompt of `prompt_tokens` can legitimately cost before the first
+/// response byte, for a model that prefills multi-million-token prompts without keepalives.
+///
+/// SubQ documents keepalive comments only for its Responses API; on chat completions a 4M-token
+/// prefill may send nothing for a long time, so the generic 120 s first-event deadline would kill a
+/// healthy request. A fixed 120 s floor plus a quarter of a millisecond per prompt token (about
+/// 370 s at 1M tokens, 1,120 s at 4M) is generous against the provider's published 5M-tokens/min
+/// ingest rate. `None` for every other model: their own deadlines stand.
+pub fn prefill_allowance(model: &str, prompt_tokens: u64) -> Option<std::time::Duration> {
+    is_long_prefill_model(model)
+        .then(|| std::time::Duration::from_secs(120 + prompt_tokens / 4_000))
 }
 
-/// Per-completion options that extend the base [`Provider::complete`] signature without breaking
-/// existing call sites. Passed via [`Provider::complete_with`]; the base `complete` ignores it.
-#[derive(Debug, Clone, Default)]
-pub struct CompletionOptions {
-    /// Reasoning / thinking intensity hint forwarded to the model. `None` = provider default.
-    pub effort: Option<EffortLevel>,
-    /// Sampling temperature. `None` = provider default; coding turns set a low value so edits and
-    /// patches are deterministic rather than creatively varied.
-    pub temperature: Option<f32>,
-    /// Penalties applied ONLY while a turn is under repetition pressure (the model has already
-    /// restated itself). A coding turn runs at a low temperature on purpose, which also makes a
-    /// repeated context produce a repeated continuation; these give the next request a different
-    /// shape instead of asking the model again with the same one. `None` = send nothing, which is
-    /// what every ordinary step does. Providers that do not accept them must omit them.
-    pub frequency_penalty: Option<f32>,
-    pub presence_penalty: Option<f32>,
-    /// Checkpoint context handed explicitly to a CLI-bridge child. `None` for non-bridge calls and
-    /// the base `complete` path, which fall back to inherited process env for legacy compatibility.
-    pub checkpoint: Option<CheckpointContext>,
-    /// Stable conversation identity for provider-side prompt caching. Main turns populate this via
-    /// [`CheckpointContext::session`]; Forge's auxiliary calls use a purpose-scoped derivative so
-    /// compaction/recap/diagnosis prefixes cache automatically without colliding with the main loop.
-    pub prompt_cache_key: Option<String>,
-    /// Ask the provider not to retain or train on this request, where it has a request-level
-    /// control for that (OpenRouter `provider.data_collection = "deny"`). Set under
-    /// `[privacy] zero_retention`; providers without such a control ignore it.
-    pub deny_data_collection: bool,
-    /// Per-call output ceiling. This is intentionally narrower than the provider-wide
-    /// `mesh.max_output_tokens` setting: tiny auxiliary calls such as recap and suggestion can
-    /// bound a misbehaving model without constraining the main coding turn. Providers that reject
-    /// output caps may omit it.
-    pub max_output_tokens: Option<u32>,
-    /// A provider may retain a stateful response chain across this user-turn boundary. Main-loop
-    /// callers set this only for a mesh-classified dependent continuation on the same warm model;
-    /// the provider must still scope reuse to the exact session/model/account and verify that the
-    /// new logical input extends the acknowledged chain. `false` starts a fresh turn boundary.
-    pub reuse_response_chain: bool,
-    /// Visible reusable request prefix at this completion boundary. Stateful providers compare
-    /// this with observed cache and hidden-chain carry costs before retaining a response id across
-    /// user turns. Zero means the caller has no defensible estimate.
-    pub response_chain_prefix_tokens: u64,
-    /// Structured-output request (OpenAI `response_format`). `None` = provider default (free text).
-    pub response_format: Option<ResponseFormat>,
-    /// Ask the provider to answer with a tool call (`tool_choice: "required"`). Set for the one
-    /// request after the model narrated its next step and stopped with tasks still open. Honoured
-    /// only where the provider is known to accept it; elsewhere it is a no-op.
-    pub require_tool_call: bool,
+/// A cheap upper-ish estimate of a prompt's size for deadline sizing (4 bytes ~ 1 token, rounded
+/// toward more tokens). Not for billing or context accounting.
+pub(crate) fn rough_prompt_tokens(messages: &[Message]) -> u64 {
+    messages
+        .iter()
+        .map(|m| {
+            let calls: usize = m.tool_calls.iter().map(|c| c.args.to_string().len()).sum();
+            let reasoning = m.reasoning.as_ref().map_or(0, String::len);
+            (m.content.len() + calls + reasoning) as u64 / 3
+        })
+        .sum()
 }
 
 pub(crate) fn effective_output_token_cap(
@@ -843,6 +811,20 @@ pub trait Provider: Send + Sync {
     fn context_fill(&self, model: &str, owner: &str) -> Option<u64> {
         let _ = (model, owner);
         None
+    }
+
+    /// Start, in the background of the caller, whatever a first turn on `model` would otherwise
+    /// pay for before its prompt can be sent: a CLI bridge's process start and tool-server
+    /// handshake. A hint. A provider with nothing to warm does nothing, and a turn that arrives
+    /// first pays the cost as it always did. `checkpoint` and `effort` must be what that turn will
+    /// pass, or the warmed process cannot serve it.
+    async fn prewarm(
+        &self,
+        model: &str,
+        checkpoint: &CheckpointContext,
+        effort: Option<EffortLevel>,
+    ) {
+        let _ = (model, checkpoint, effort);
     }
 }
 
@@ -938,6 +920,18 @@ impl Provider for DispatchProvider {
 
     fn context_fill(&self, model: &str, owner: &str) -> Option<u64> {
         self.cli_for(model)?.context_fill(model, owner)
+    }
+
+    async fn prewarm(
+        &self,
+        model: &str,
+        checkpoint: &CheckpointContext,
+        effort: Option<EffortLevel>,
+    ) {
+        let model = normalize_model_id(model);
+        if model.starts_with("claude-cli::") {
+            self.claude_cli.prewarm(&model, checkpoint, effort).await;
+        }
     }
 
     async fn complete(

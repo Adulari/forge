@@ -1,10 +1,11 @@
 //! `--output-format json`: one final result object, shaped like `claude -p --output-format json`.
 
 use std::io::Write;
-use std::time::Instant;
 
 use forge_types::{SideEffect, StopReason};
 
+use crate::result_totals::ResultTotals;
+use crate::usage_source::UsageSlot;
 use crate::{ConfirmOutcome, Presenter, PresenterEvent, QChoice, NO_ANSWER};
 
 /// Buffers a whole turn and prints a single Claude-Code-shaped `result` object when it ends, so
@@ -12,36 +13,42 @@ use crate::{ConfirmOutcome, Presenter, PresenterEvent, QChoice, NO_ANSWER};
 /// Nothing else reaches stdout; warnings and errors are folded into the object or kept on stderr.
 pub struct JsonResultPresenter {
     out: Box<dyn Write + Send>,
-    started: Instant,
-    session_id: String,
-    turns: u64,
-    cost_usd: f64,
-    input: u64,
-    cached: Option<u64>,
-    output: u64,
-    /// Session totals restored before this invocation's first model call (`--continue`/`--resume`).
-    baseline: Option<(f64, u64, u64, u64)>,
-    last_error: Option<String>,
-}
-
-pub(crate) fn result_subtype(stop_reason: StopReason) -> &'static str {
-    match stop_reason {
-        StopReason::FinalAnswer => "success",
-        StopReason::MaxSteps => "error_max_turns",
-        _ => "error_during_execution",
-    }
+    totals: ResultTotals,
 }
 
 /// The terminal `result` line for a run that failed before (or without) the presenter's `Done`:
 /// a machine consumer must see `is_error: true`, not an empty stdout it cannot tell from a crash.
+/// It carries the same fields as a finished run's result, zeroed, as Claude Code's does.
 pub fn error_result_line(message: &str) -> String {
-    let value = serde_json::json!({
+    error_result_line_with(message, None)
+}
+
+/// [`error_result_line`] plus the stored end reason of the turn that failed, so a script can tell
+/// "the provider stayed down" from any other failure without parsing the message.
+pub fn error_result_line_with(message: &str, end_reason: Option<&str>) -> String {
+    let mut value = serde_json::json!({
         "type": "result",
         "subtype": "error_during_execution",
         "is_error": true,
         "result": message,
         "stop_reason": "error",
+        "uuid": forge_types::new_id(),
+        "duration_ms": 0,
+        "duration_api_ms": 0,
+        "num_turns": 0,
+        "total_cost_usd": 0.0,
+        "usage": {
+            "input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "output_tokens": 0,
+        },
+        "modelUsage": {},
+        "permission_denials": [],
     });
+    if let Some(reason) = end_reason {
+        value["end_reason"] = reason.into();
+    }
     value.to_string()
 }
 
@@ -59,86 +66,34 @@ impl JsonResultPresenter {
     pub fn with_writer(out: Box<dyn Write + Send>) -> Self {
         Self {
             out,
-            started: Instant::now(),
-            session_id: String::new(),
-            turns: 0,
-            cost_usd: 0.0,
-            input: 0,
-            cached: None,
-            output: 0,
-            baseline: None,
-            last_error: None,
+            totals: ResultTotals::new(),
         }
     }
 
+    /// Fill `usage.cache_creation_input_tokens` and `modelUsage` from the session's store (see
+    /// [`UsageSlot`]); without one they come from the turn's cost events alone.
+    pub fn with_usage_slot(mut self, slot: UsageSlot) -> Self {
+        self.totals.set_usage_slot(slot);
+        self
+    }
+
     fn finish(&mut self, final_text: &str, stop_reason: StopReason) {
-        let subtype = result_subtype(stop_reason);
-        let is_error = stop_reason != StopReason::FinalAnswer;
-        let result = if final_text.trim().is_empty() {
-            self.last_error.clone().unwrap_or_default()
-        } else {
-            final_text.to_string()
-        };
-        let (base_usd, base_in, base_cached, base_out) = self.baseline.unwrap_or_default();
-        let value = serde_json::json!({
-            "type": "result",
-            "subtype": subtype,
-            "is_error": is_error,
-            "duration_ms": self.started.elapsed().as_millis() as u64,
-            "num_turns": self.turns.max(1),
-            "result": result,
-            "stop_reason": stop_reason.as_str(),
-            "session_id": self.session_id,
-            "total_cost_usd": (self.cost_usd - base_usd).max(0.0),
-            "usage": {
-                "input_tokens": self.input.saturating_sub(base_in),
-                "cache_read_input_tokens": self.cached.unwrap_or(0).saturating_sub(base_cached),
-                "output_tokens": self.output.saturating_sub(base_out)
-            }
-        });
+        let value = self.totals.result(final_text, stop_reason);
         if serde_json::to_writer(&mut self.out, &value).is_ok() {
             let _ = self.out.write_all(b"\n");
             let _ = self.out.flush();
         }
+        self.totals.finish_turn();
     }
 }
 
 impl Presenter for JsonResultPresenter {
     fn emit(&mut self, event: PresenterEvent) {
+        self.totals.observe(&event);
         match event {
-            PresenterEvent::SessionStarted { id } => self.session_id = id,
-            PresenterEvent::Routing { .. } => self.turns += 1,
-            PresenterEvent::Cost {
-                session_total_usd,
-                session_in,
-                session_cached_in,
-                session_out,
-                ..
-            } if self.turns == 0 && self.baseline.is_none() => {
-                self.baseline = Some((
-                    session_total_usd,
-                    session_in,
-                    session_cached_in.unwrap_or(0),
-                    session_out,
-                ));
-            }
-            PresenterEvent::Cost {
-                session_total_usd,
-                session_in,
-                session_cached_in,
-                session_out,
-                ..
-            } => {
-                self.cost_usd = session_total_usd;
-                self.input = session_in;
-                self.cached = session_cached_in;
-                self.output = session_out;
-            }
-            PresenterEvent::Error(msg) => {
-                eprintln!("error: {msg}");
-                self.last_error = Some(msg);
-            }
+            PresenterEvent::Error(msg) => eprintln!("error: {msg}"),
             PresenterEvent::Warning(msg) => eprintln!("warning: {msg}"),
+            PresenterEvent::TurnStopped { text, .. } => eprintln!("warning: {text}"),
             PresenterEvent::Done {
                 final_text,
                 stop_reason,
@@ -147,7 +102,8 @@ impl Presenter for JsonResultPresenter {
         }
     }
 
-    fn confirm(&mut self, _tool: &str, _side_effect: SideEffect) -> ConfirmOutcome {
+    fn confirm(&mut self, tool: &str, _side_effect: SideEffect) -> ConfirmOutcome {
+        self.totals.record_denial(tool);
         ConfirmOutcome::Deny
     }
 
@@ -161,6 +117,10 @@ impl Presenter for JsonResultPresenter {
 
     fn is_attended(&self) -> bool {
         false
+    }
+
+    fn turn_end_reason(&mut self, reason: &str) {
+        self.totals.set_end_reason(reason);
     }
 
     fn consumes_recap(&self) -> bool {
@@ -213,6 +173,42 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_run_result_names_the_stored_end_reason() {
+        let with: serde_json::Value =
+            serde_json::from_str(&error_result_line_with("down", Some("provider_down"))).unwrap();
+        assert_eq!(with["stop_reason"], "error");
+        assert_eq!(with["end_reason"], "provider_down");
+        let without: serde_json::Value = serde_json::from_str(&error_result_line("boom")).unwrap();
+        assert!(without.get("end_reason").is_none());
+    }
+
+    #[test]
+    fn the_result_carries_the_stored_end_reason_next_to_the_stop_reason() {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let mut p = JsonResultPresenter::with_writer(Box::new(Buf(buf.clone())));
+        p.turn_end_reason("final_answer_open_tasks");
+        p.emit(PresenterEvent::Done {
+            final_text: "Next I will run the tests".into(),
+            stop_reason: StopReason::FinalAnswer,
+        });
+        p.emit(PresenterEvent::Done {
+            final_text: String::new(),
+            stop_reason: StopReason::Stalled,
+        });
+        let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        let out: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(out[0]["stop_reason"], "final_answer");
+        assert_eq!(out[0]["end_reason"], "final_answer_open_tasks");
+        assert_eq!(
+            out[1]["end_reason"], "stalled",
+            "falls back to the stop reason"
+        );
+    }
+
+    #[test]
     fn emits_exactly_one_cc_shaped_result_object() {
         let out = run(vec![
             PresenterEvent::SessionStarted { id: "s-1".into() },
@@ -238,10 +234,17 @@ mod tests {
         assert_eq!(r["session_id"], "s-1");
         assert_eq!(r["num_turns"], 1);
         assert_eq!(r["total_cost_usd"], 0.25);
-        assert_eq!(r["usage"]["input_tokens"], 100);
+        assert_eq!(
+            r["usage"]["input_tokens"], 60,
+            "uncached input, as Anthropic reports it"
+        );
         assert_eq!(r["usage"]["cache_read_input_tokens"], 40);
+        assert_eq!(r["usage"]["cache_creation_input_tokens"], 0);
         assert_eq!(r["usage"]["output_tokens"], 7);
         assert!(r["duration_ms"].is_u64());
+        assert_eq!(r["modelUsage"]["m"]["inputTokens"], 60);
+        assert_eq!(r["modelUsage"]["m"]["outputTokens"], 7);
+        assert!(r["uuid"].is_string() && r["permission_denials"].is_array());
     }
 
     #[test]
@@ -270,7 +273,7 @@ mod tests {
             },
         ]);
         let r = &out[0];
-        assert_eq!(r["usage"]["input_tokens"], 40);
+        assert_eq!(r["usage"]["input_tokens"], 30);
         assert_eq!(r["usage"]["cache_read_input_tokens"], 10);
         assert_eq!(r["usage"]["output_tokens"], 2);
         assert!((r["total_cost_usd"].as_f64().unwrap() - 0.15).abs() < 1e-9);
@@ -298,5 +301,8 @@ mod error_line_tests {
         let v: serde_json::Value = serde_json::from_str(&super::error_result_line("boom")).unwrap();
         assert_eq!(v["is_error"], true);
         assert_eq!(v["result"], "boom");
+        assert_eq!(v["usage"]["cache_creation_input_tokens"], 0);
+        assert!(v["uuid"].is_string() && v["modelUsage"].is_object());
+        assert_eq!(v["permission_denials"], serde_json::json!([]));
     }
 }

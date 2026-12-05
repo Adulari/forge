@@ -9,7 +9,12 @@
 // wire (UI_RULES.md #4).
 
 import { parseNoticesResponse, type NoticesResponse } from "./notices/core";
+import type { Crew, CrewBody } from "./crews";
+import { noteHostResponse } from "./hostStatus";
 import { tFetch, TWebSocket } from "./transport";
+import type { DaemonUpdateInfo } from "./updateBanner";
+import { offsetChanges } from "./usageActivity";
+import type { HostPressure, ReclaimOutcome, WorktreeGate } from "./hostPressure";
 
 export class ApiError extends Error {
   status: number;
@@ -29,6 +34,14 @@ export class ApiError extends Error {
 
 export interface ConfigResponse {
   fields: ConfigField[];
+  /** A saved setting that cannot work yet (an expert model without its budget), keyed by field.
+   * Absent on older daemons and when nothing is wrong. */
+  warnings?: ConfigWarning[];
+}
+
+export interface ConfigWarning {
+  key: string;
+  text: string;
 }
 
 export interface HostIdentity {
@@ -37,6 +50,12 @@ export interface HostIdentity {
   version?: string;
   /** Remote session protocol spoken by this daemon. */
   protocol?: number;
+  /** Newest release this daemon has seen when it is newer than the daemon itself. */
+  update_available?: string | null;
+  /** Disk and memory pressure on the host; absent from daemons that predate the sampler. */
+  pressure?: HostPressure | null;
+  /** What the host does for PRs and Ship over Anywhere; absent from a host that predates them. */
+  ship?: { pr: boolean; over_relay: boolean };
 }
 
 export interface DiagnosticsResponse {
@@ -97,7 +116,7 @@ export interface UpdateConfigRequest {
   scope: "user" | "project";
 }
 
-export interface SkillRow { name: string; description: string; scope: "builtin" | "user" | "project"; tier: string | null; resources: number; }
+export interface SkillRow { name: string; description: string; scope: "builtin" | "user" | "project"; tier: string | null; resources: number; uses: number; pack: string | null; }
 
 /** A declared workflow parameter (`meta.args`). `arg_type` is the author's free-form type word —
  * the wire field is not called `type` because that is a Rust keyword. */
@@ -135,6 +154,10 @@ export interface ModelsResponse {
   refreshed_at?: number | null;
   /** The daemon is rediscovering behind this answer; a follow-up fetch returns a newer catalog. */
   refreshing?: boolean;
+  /** `[mesh] disabled` entries (hidden models/providers). Disabled ids are absent from `providers`. */
+  disabled?: string[];
+  /** `[mesh] favorites` model ids. */
+  favorites?: string[];
 }
 export interface ModelProvider {
   provider: string;
@@ -179,6 +202,16 @@ export interface ProviderRow {
   version: string | null;
   serving: boolean | null;
   restart_required: boolean;
+  /** Set when the provider itself refused this key; cleared by the next success. Optional so an
+   * older daemon, which never sends it, still type-checks as "no verdict". */
+  key_verdict?: ProviderKeyVerdict | null;
+}
+export interface ProviderKeyVerdict {
+  status: "expired" | "rejected" | "quota";
+  headline: string;
+  reason: string;
+  first_seen: number;
+  last_seen: number;
 }
 export interface ProvidersResponse {
   direct_only: true;
@@ -209,21 +242,44 @@ export interface AzureProviderRequest {
 
 export interface CreateMcpServerRequest { name: string; transport: "stdio" | "http" | "sse"; command?: string; args?: string[]; url?: string; token_env?: string; }
 
-export interface McpResponse { servers: McpServerRow[]; allowed_servers: string[]; allowed_tools: string[]; call_timeout_secs: number; connect_timeout_secs: number; }
+export interface McpResponse { servers: McpServerRow[]; builtins?: McpBuiltinRow[]; allowed_servers: string[]; allowed_tools: string[]; call_timeout_secs: number; connect_timeout_secs: number; }
 // `editable` is false for a server the daemon resolves from somewhere other than the mcp.toml
 // files it writes (an imported `.mcp.json`) — PATCH would 404, so the row stays read-only.
 // Optional: a pre-v9 daemon omits it, and an absent flag must not disable a working toggle.
-export interface McpServerRow { name: string; transport: "stdio" | "http" | "sse"; enabled: boolean; auth_configured: boolean; secret_env_count: number; editable?: boolean; }
+export interface McpServerRow { name: string; transport: "stdio" | "http" | "sse"; enabled: boolean; auth_configured: boolean; secret_env_count: number; editable?: boolean;
+  // v-P23 fields; a daemon that predates them omits all of these.
+  scope?: "global" | "project"; status?: McpStatus; last_error?: string | null; tool_count?: number | null;
+  disabled_tools?: string[]; command?: string | null; args?: string[]; url?: string | null; token_env?: string | null;
+  /** True when the host masked secrets in `args`/`url` for this caller; never send them back as an edit. */
+  redacted?: boolean; }
+export type McpStatus = "connected" | "failed" | "unauthorized" | "reconnecting" | "slow" | "disabled" | "blocked" | "unknown";
+export interface McpBuiltinRow { id: string; label: string; detail: string; enabled: boolean; toggleable: boolean; tool_count: number | null; }
 /** `PATCH /api/mcp` — 404 when the server is configured somewhere the CLI does not write
  * (an imported `.mcp.json`); the daemon refuses to fork the source of truth. */
-export interface UpdateMcpServerRequest { name: string; enabled: boolean; }
+export interface UpdateMcpServerRequest { name: string; enabled?: boolean; disabled_tools?: string[]; }
 
 // --- Git review dock (crates/forge-cli/src/serve_git.rs) ---
 
 /** `status` is git's porcelain letter for the bucket the row sits in: `M`/`A`/`D`/`R`/`C`/`T`/`U`
  * for tracked changes, `?` for untracked. A file edited after staging appears in BOTH buckets. */
 export interface GitFileRow { path: string; status: string; orig_path: string | null; adds: number; dels: number; binary: boolean; }
-export interface GitStatusResponse { root: string; branch: string; base_branch: string | null; staged: GitFileRow[]; unstaged: GitFileRow[]; untracked: GitFileRow[]; truncated: number; }
+export interface GitStatusResponse {
+  root: string;
+  branch: string;
+  base_branch: string | null;
+  staged: GitFileRow[];
+  unstaged: GitFileRow[];
+  untracked: GitFileRow[];
+  /** Paths with unresolved merge conflicts (absent from a daemon that predates the field). */
+  conflicted?: GitFileRow[];
+  truncated: number;
+  upstream?: string | null;
+  ahead?: number;
+  behind?: number;
+  /** `merge` / `rebase` / `cherry-pick` / `revert` while one is unfinished. */
+  operation?: string | null;
+  has_remote?: boolean;
+}
 export interface GitBranchRow {
   name: string;
   oid: string;
@@ -246,8 +302,27 @@ export interface GitSwitchRequest { session: string; branch: string; }
 export interface GitCreateBranchRequest { session: string; name: string; }
 export interface GitBranchActionResponse { ok: boolean; branch: string; }
 /** Same shape as the WS snapshot's `DiffHunk` — the first character of each line is the gutter. */
-export interface GitDiffHunk { header: string; lines: string[]; }
-export interface GitDiffFile { path: string; kind: "created" | "modified" | "deleted" | "renamed"; orig_path: string | null; binary: boolean; adds: number; dels: number; hunks: GitDiffHunk[]; skipped_lines: number; }
+export interface GitDiffHunk {
+  header: string;
+  lines: string[];
+  /** The daemon's verdict: "routine" hunks (lockfile churn, whitespace, import reorders) can be accepted in bulk. Absent from an older daemon. */
+  risk?: HunkRisk;
+  /** One line saying why: "lockfile churn", "deletes a test". */
+  reason?: string;
+}
+export type HunkRisk = "routine" | "look";
+export interface GitDiffFile {
+  path: string;
+  kind: "created" | "modified" | "deleted" | "renamed";
+  orig_path: string | null;
+  binary: boolean;
+  adds: number;
+  dels: number;
+  hunks: GitDiffHunk[];
+  skipped_lines: number;
+  /** Every hunk line the file has, returned or not. Absent from a daemon that predates it. */
+  total_lines?: number;
+}
 export interface GitDiffResponse { root: string; staged: boolean; files: GitDiffFile[]; }
 export interface GitPathsRequest { session: string; paths: string[]; }
 export interface GitCommitRequest { session: string; message: string; }
@@ -261,7 +336,10 @@ export interface SessionDiffResponse { base: string; branch: string; worktree: s
 export type WorkspaceEntryKind = "directory" | "file" | "symlink";
 export interface WorkspaceEntry { name: string; path: string; kind: WorkspaceEntryKind; size: number; modified_ms: number | null; }
 export interface WorkspaceEntriesResponse { root: string; path: string; entries: WorkspaceEntry[]; truncated: number; }
-export interface WorkspaceFileResponse { root: string; path: string; name: string; content: string; size: number; modified_ms: number | null; hash: string; extension: string | null; }
+/** `path` is where the file really is, which can differ from the path asked for: a chat chip's
+ * `SOLVER.md` resolves to `notes/SOLVER.md`, or to an absolute path outside the workspace that the
+ * session's transcript names. Those outside files come back `read_only`. */
+export interface WorkspaceFileResponse { root: string; path: string; name: string; content: string; size: number; modified_ms: number | null; hash: string; extension: string | null; read_only?: boolean; }
 export type WorkspaceSearchMode = "files" | "content";
 export interface WorkspaceSearchResult { path: string; kind: "file" | "match"; line: number | null; column: number | null; preview: string | null; }
 export interface WorkspaceSearchResponse { query: string; mode: WorkspaceSearchMode; results: WorkspaceSearchResult[]; scanned_files: number; truncated: boolean; }
@@ -271,23 +349,33 @@ export interface WorkspaceWriteRequest { session: string; path: string; content:
 
 /** `cron` is the stored spec verbatim (`every:1800` / `daily:09:00` / `cron:<expr>`);
  * `spec_label` is the human rendering `forge schedule list` prints. */
-export interface ScheduleRow { id: string; task: string; cwd: string; mode: string | null; model: string | null; cron: string; spec_label: string; enabled: boolean; created_at: number; last_run: number | null; }
+export type ScheduleRunStatus = "running" | "ok" | "failed" | "interrupted" | "skipped";
+/** One tick of a schedule. `session_id` links to the Fleet session the tick created. */
+export interface ScheduleRun { id: string; schedule_id: string; started_at: number; finished_at: number | null; status: ScheduleRunStatus; trigger: "timer" | "manual"; attempt: number; session_id: string | null; summary: string | null; error: string | null; read: boolean; }
+export interface SchedulePolicyFields { tz: string | null; max_runtime_secs: number | null; max_iterations: number | null; retries: number; backoff_secs: number; misfire: "run" | "skip"; stop_on_error: boolean; stop_when: string | null; }
+export interface ScheduleRow extends SchedulePolicyFields { id: string; task: string; cwd: string; mode: string | null; model: string | null; cron: string; spec_label: string; enabled: boolean; created_at: number; last_run: number | null; latest_run: ScheduleRun | null; }
 /** Exactly one of `every` / `at` / `cron` must be set. */
-export interface CreateScheduleRequest { task: string; cwd?: string; every?: string; at?: string; cron?: string; mode?: string; model?: string; }
+export interface CreateScheduleRequest { task: string; cwd?: string; every?: string; at?: string; cron?: string; mode?: string; model?: string; tz?: string; max_runtime_secs?: number; max_iterations?: number; retries?: number; backoff_secs?: number; misfire?: "run" | "skip"; stop_on_error?: boolean; stop_when?: string; }
 export interface DeleteScheduleResponse { ok: true; deleted: true; }
 
 // --- What's New (`GET /api/changelog`) ---
 
 /** `section` is the `### Added` / `### Changed` / `### Fixed` heading the bullet sat under. */
 export interface ChangelogEntry { section: string; text: string; }
-/** `date` is null for the `Unreleased` section, which carries none. */
-export interface ChangelogRelease { version: string; date: string | null; entries: ChangelogEntry[]; }
+/** `date` is null for the `Unreleased` section, which carries none. `headline` and `chips` come
+ * from the optional `<!-- headline: … -->` / `<!-- chips: A | B -->` lines under a release heading;
+ * a daemon that predates them (or a release without them) omits both. */
+export interface ChangelogRelease { version: string; date: string | null; headline?: string; chips?: string[]; entries: ChangelogEntry[]; }
 
 export interface UsageResponse {
   week: { sinceEpoch: number; combined: UsageTotals; providers: UsageProvider[] };
+  /** Since the daemon host's local midnight. Absent on daemons that predate it. */
+  today?: { sinceEpoch: number; combined: UsageTotals; providers: UsageProvider[] };
   session: { sessionId: string; combined: UsageTotals; providers: UsageProvider[] } | null;
   quota: UsageQuota[];
 }
+export interface UsageActivityDay { day: string; provider: string; inputTokens: number; outputTokens: number; costUsd: number; calls: number }
+export interface UsageActivityResponse { utcOffsetSecs: number; sinceEpoch: number; days: UsageActivityDay[] }
 export interface UsageTotals { inputTokens: number; cachedInputTokens: number; outputTokens: number; costUsd: number }
 export interface UsageProvider extends UsageTotals { provider: string; kind: "bridge" | "oauth" | "api" }
 export interface UsageQuota {
@@ -342,8 +430,37 @@ export interface SessionRow {
    * and one that burned a turn producing nothing look identical. Additive. */
   last_turn_outcome?: "success" | "failed" | null;
   /** The precise reason behind `last_turn_outcome` (`final_answer`, `max_steps`,
-   * `budget_exhausted`, `interrupted`, `no_output`). Additive. */
+   * `budget_exhausted`, `interrupted`, `no_output`, `stalled`). Additive. */
   last_stop_reason?: string | null;
+  /** Set while the session's turn waits out a provider outage: which provider, since when (unix
+   * seconds). Absent otherwise and from an older daemon. Additive. */
+  outage?: SessionOutage | null;
+  /** The model's namespace (`claude-cli`, `inferhub`), so a row can show its provider mark. Absent
+   * from an older daemon; `providerFamily(row.model)` reads the same thing off the model id. */
+  provider?: string | null;
+  /** The session this one was forked from or spawned by. Additive. */
+  parent_id?: string | null;
+  /** Working-tree lines added/removed against HEAD; null until the daemon has measured them. */
+  diff_added?: number | null;
+  diff_removed?: number | null;
+  /** The checked-out branch of the session's working directory. */
+  branch?: string | null;
+  /** Starred sessions float to the top of every list. Additive. */
+  starred?: boolean;
+  /** Unix seconds the session was marked done; absent or null while it is not. Additive. */
+  done_at?: number | null;
+  /** `fix` or `merge` while PR Watch is armed on the session. Additive. */
+  pr_watch?: "fix" | "merge" | null;
+  /** How many `/duel` candidates this session raced; absent or 0 when it never ran one. Additive. */
+  duel_candidates?: number;
+}
+
+export interface SessionOutage {
+  provider: string;
+  model?: string;
+  since_unix: number;
+  next_try_unix?: number;
+  until_unix?: number;
 }
 
 export interface PastSessionRow {
@@ -357,6 +474,8 @@ export interface PastSessionRow {
   last_activity: number;
   created_at: number;
   preview: string | null;
+  starred?: boolean;
+  done_at?: number | null;
 }
 
 export interface SessionSearchResult {
@@ -417,6 +536,15 @@ export interface HistoryRow {
    * (`created_at` is stored in whole seconds). Absent from a pre-v9 daemon, null when the epoch
    * could not be read. */
   elapsed_ms?: number | null;
+  /** Lines an edit call added and removed, counted by the daemon from the call's full arguments
+   * (the stored copy is capped). Present on an edit-call row of an `include_tools` page. */
+  adds?: number;
+  dels?: number;
+  /** What the model reply behind this row consumed and cost. Absent from older daemons and from
+   * rows that were not produced by a billed reply. */
+  input_tokens?: number;
+  output_tokens?: number;
+  cost_usd?: number;
 }
 
 export type PermissionMode = "default" | "accept-edits" | "bypass" | "plan";
@@ -429,6 +557,13 @@ export interface CreateSessionRequest {
   mode?: PermissionMode;
   resume?: string;
   temper?: string;
+  /** MCP server names to leave out of this session only. */
+  mcp_off?: string[];
+  /** Name for the new worktree and its branch. Implies `worktree`; a friendly random name is
+   * used when `worktree` is true and this is omitted. An older daemon rejects the field. */
+  branch?: string;
+  /** "low".."max", applied before the first prompt. */
+  effort?: string;
   /** Run the new session's first turn with this text immediately, server-side — added so the
    * task composer's very first prompt survives even when this device's WebSocket to the new
    * session never reaches `open` before the screen unmounts (see mobile/src/app/new-session.tsx).
@@ -451,13 +586,35 @@ export function isUnsupportedPromptFieldError(error: unknown): boolean {
   );
 }
 
-export interface ForkSessionRequest { at_seq: number; }
+export interface ForkSessionRequest {
+  at_seq: number;
+  /** Pin the child to this model instead of inheriting the source's. Additive: an older daemon rejects it. */
+  model?: string;
+  effort?: string;
+  temper?: string;
+  /** First prompt, sent in the child as soon as it starts. */
+  prompt?: string;
+  title?: string;
+  /** Fork every message, the latest turn included, instead of stopping before `at_seq`. Additive. */
+  whole_thread?: boolean;
+  /** Move the thread: the daemon hands the source's worktree to the child and archives the source
+   * without snapshotting it. Additive: an older daemon rejects it. */
+  move_source?: boolean;
+}
+
+/** The 400 an older daemon returns for a fork body carrying fields it predates
+ * (`deny_unknown_fields`); the caller retries with the fork point alone. */
+export function isUnsupportedForkFieldError(error: unknown): boolean {
+  return error instanceof ApiError && (error.status === 400 || error.status === 422) && error.message.includes("unknown field");
+}
 
 export interface CreateSessionResponse {
   id: string;
   title: string;
   cwd: string;
   worktree: string | null;
+  /** Set when the worktree was created while the host's disk was under its warn threshold. */
+  pressure?: WorktreeGate | null;
 }
 
 export interface ProjectRow {
@@ -471,6 +628,10 @@ export interface ProjectCatalog {
   default_cwd: string;
   recent: ProjectRow[];
   roots: ProjectRow[];
+  /** Projects the user switched off; absent from older daemons. */
+  hidden?: ProjectRow[];
+  /** Recent folders that no longer exist, listed so they can be relocated; absent from older daemons. */
+  missing?: ProjectRow[];
 }
 
 export interface BrowseProjectsResponse {
@@ -489,6 +650,8 @@ export interface MergeSuccessResponse {
   ok: true;
   merged: true;
   branch: string;
+  /** The repository the changes were staged in; absent from older daemons. */
+  base?: string;
 }
 
 export interface MergeDirtyConflictResponse {
@@ -524,6 +687,8 @@ export interface AnswerRequest {
   session: string;
   seq: number;
   allow: boolean;
+  /** One-line reason (deny) or instruction (allow) the model reads with the tool result. */
+  note?: string;
 }
 
 export interface ErrorBody {
@@ -602,7 +767,7 @@ const LARGE_UPLOAD_TIMEOUT_MS = 120_000;
 // showing "request timed out" for a session that was in fact being created.
 const CREATE_SESSION_TIMEOUT_MS = 90_000;
 
-async function request<T>(
+export async function request<T>(
   baseUrl: string,
   path: string,
   init?: RequestInit,
@@ -647,14 +812,16 @@ async function request<T>(
 
   try {
     if (res.status === 404) {
-      // Deliberately unrevealing per §1.1 — could be wrong token OR a real 404 route.
-      let body: unknown;
+      // A wrong token falls through to the daemon's plain-text fallback, so it never carries the
+      // JSON `{error}` body a real route answers with; keeping the token case generic is §1.1.
+      let body: ErrorBody | undefined;
       try {
-        body = await res.json();
+        body = (await res.json()) as ErrorBody;
       } catch {
         // no body
       }
-      throw new ApiError(404, "pairing invalid, re-scan", body);
+      const routeMessage = typeof body?.error === "string" && body.error !== "" ? body.error : null;
+      throw new ApiError(404, routeMessage ?? "pairing invalid, re-scan", body);
     }
 
     if (!res.ok) {
@@ -664,6 +831,7 @@ async function request<T>(
       } catch {
         // no body
       }
+      noteHostResponse(baseUrl, res.status, body);
       throw new ApiError(res.status, body?.error ?? `request failed (${res.status})`, body);
     }
 
@@ -725,6 +893,19 @@ export function getProjects(baseUrl: string): Promise<ProjectCatalog> {
 
 export function browseProjects(baseUrl: string, path?: string): Promise<BrowseProjectsResponse> {
   return request(baseUrl, `/api/projects/browse${qs({ path })}`);
+}
+
+/** Free what `forge worktree reclaim --artifacts --yes` would on the host (direct connections only). */
+export function reclaimHostSpace(baseUrl: string, cwd?: string): Promise<ReclaimOutcome> {
+  return request(baseUrl, "/api/host/reclaim", {
+    method: "POST",
+    body: JSON.stringify({ cwd }),
+  });
+}
+
+/** What Reclaim would free across every repo the host knows (`reclaimable_bytes` is null when it could not be surveyed). */
+export function getReclaimPreview(baseUrl: string): Promise<{ reclaimable_bytes?: number | null }> {
+  return request(baseUrl, "/api/host/pressure");
 }
 
 export function createSession(
@@ -792,6 +973,26 @@ export function archiveSession(baseUrl: string, id: string): Promise<OkResponse>
   });
 }
 
+export function starSession(baseUrl: string, id: string, starred: boolean): Promise<OkResponse> {
+  return request(baseUrl, `/api/sessions/${encodeURIComponent(id)}/star`, {
+    method: "POST",
+    body: JSON.stringify({ starred }),
+  });
+}
+
+export function markSessionDone(baseUrl: string, id: string, done: boolean): Promise<OkResponse> {
+  return request(baseUrl, `/api/sessions/${encodeURIComponent(id)}/done`, {
+    method: "POST",
+    body: JSON.stringify({ done }),
+  });
+}
+
+export function restoreSession(baseUrl: string, id: string): Promise<OkResponse> {
+  return request(baseUrl, `/api/sessions/${encodeURIComponent(id)}/restore`, {
+    method: "POST",
+  });
+}
+
 export function mergeSession(
   baseUrl: string,
   id: string,
@@ -810,8 +1011,8 @@ export function discardSession(
   });
 }
 
-export function getSkills(baseUrl: string): Promise<SkillRow[]> {
-  return expectArray(request(baseUrl, "/api/skills"), "skills");
+export function getSkills(baseUrl: string, session?: string | null): Promise<SkillRow[]> {
+  return expectArray(request(baseUrl, `/api/skills${session ? `?session=${encodeURIComponent(session)}` : ""}`), "skills");
 }
 
 export function getWorkflows(baseUrl: string, session?: string): Promise<WorkflowRow[]> {
@@ -822,6 +1023,34 @@ export function getWorkflows(baseUrl: string, session?: string): Promise<Workflo
  * projecting its cached catalog — what a pull-to-refresh should mean. */
 export function getModels(baseUrl: string, refresh = false): Promise<ModelsResponse> {
   return request(baseUrl, refresh ? "/api/models?refresh=true" : "/api/models");
+}
+
+export interface ModelReportEntry {
+  model: string;
+  calls: number;
+  completed: number;
+  failed: number;
+  failed_over: number;
+  median_latency_ms: number | null;
+  median_cost_usd: number | null;
+  cost_samples: number;
+  tool_calls: number;
+  tool_errors: number;
+  completion_rate: number | null;
+  tool_error_rate: number | null;
+  benchmark_intelligence: number | null;
+  benchmark_coding: number | null;
+}
+export interface ModelReportResponse { days: number; repo: string | null; generated_at: number; models: ModelReportEntry[]; /** How the window's turns ended, most common first; absent from an older host. */ turn_endings?: { reason: string; count: number }[] }
+
+/** How each model did for this user over the last `days` days, from the host's local counts. */
+export function getModelReport(baseUrl: string, days = 30, repo?: string): Promise<ModelReportResponse> {
+  return request(baseUrl, `/api/models/report${qs({ days, repo })}`);
+}
+
+export interface UpdateModelRequest { model: string; favorite?: boolean; hidden?: boolean }
+export function updateModel(baseUrl: string, body: UpdateModelRequest): Promise<{ ok: boolean }> {
+  return request(baseUrl, "/api/models", { method: "PATCH", body: JSON.stringify(body) });
 }
 
 export function getProviders(baseUrl: string): Promise<ProvidersResponse> {
@@ -889,6 +1118,16 @@ export function updateConfig(baseUrl: string, body: UpdateConfigRequest): Promis
 }
 
 export function getHooks(baseUrl: string): Promise<HookRow[]> { return expectArray(request(baseUrl, "/api/hooks"), "hooks"); }
+export async function getCrews(baseUrl: string, cwd?: string): Promise<Crew[]> {
+  const body = await expectObject(request<{ crews?: Crew[] }>(baseUrl, `/api/crews${qs({ cwd })}`), "crews");
+  return Array.isArray(body.crews) ? body.crews : [];
+}
+export function putCrew(baseUrl: string, body: CrewBody): Promise<{ ok: boolean; path?: string }> {
+  return request(baseUrl, "/api/crews", { method: "PUT", body: JSON.stringify(body) });
+}
+export function deleteCrew(baseUrl: string, name: string): Promise<{ ok: boolean }> {
+  return request(baseUrl, `/api/crews${qs({ name })}`, { method: "DELETE" });
+}
 export function getPlans(baseUrl: string): Promise<PlanRow[]> { return expectArray(request(baseUrl, "/api/plans"), "plans"); }
 
 export function createMcpServer(baseUrl: string, body: CreateMcpServerRequest): Promise<McpResponse> { return request(baseUrl, "/api/mcp", { method: "POST", body: JSON.stringify(body) }); }
@@ -897,6 +1136,90 @@ export function getMcp(baseUrl: string): Promise<McpResponse> { return expectObj
 
 export function updateMcpServer(baseUrl: string, body: UpdateMcpServerRequest): Promise<McpResponse> {
   return request(baseUrl, "/api/mcp", { method: "PATCH", body: JSON.stringify(body) });
+}
+
+// ---------------------------------------------------------------------------
+// Account sync (Forge Anywhere): per-machine setup carried across machines
+// ---------------------------------------------------------------------------
+
+export type AccountSyncCategoryId = "keys" | "skills" | "settings" | "mcp" | "instructions";
+
+export interface AccountSyncConflict {
+  item: string;
+  detail: string;
+}
+
+export interface AccountSyncSkipped {
+  item: string;
+  reason: string;
+}
+
+export interface AccountSyncCategory {
+  id: AccountSyncCategoryId | (string & {});
+  label: string;
+  enabled: boolean;
+  items: number;
+  pending: number;
+  last_sync_at: number | null;
+  /** Items other devices synced that this machine has not applied; null when unknown (disabled). */
+  remote_only: number | null;
+  conflicts: AccountSyncConflict[];
+  skipped: AccountSyncSkipped[];
+  /** True only for keys: cannot be switched over Anywhere. */
+  toggle_requires_direct: boolean;
+}
+
+export interface AccountSyncSignIn {
+  provider: string;
+  label: string;
+  command: string;
+}
+
+export interface AccountSyncMissingTool {
+  tool: string;
+  label: string;
+  hint: string;
+}
+
+export interface AccountSyncOutbox {
+  /** Journal rows waiting to upload, across every record kind. */
+  pending: number;
+  /** Epoch seconds the oldest waiting row was journaled. */
+  oldest_at: number | null;
+  /** Rows are waiting and the upload worker is failing: nothing behind the oldest row uploads. */
+  blocked: boolean;
+  /** The service's error code, e.g. `replay_detected`. */
+  code: string | null;
+  error: string | null;
+  blocked_since_ms: number | null;
+  attempts: number;
+}
+
+export interface AccountSyncStatus {
+  /** Absent from daemons that predate the outbox report. */
+  outbox?: AccountSyncOutbox;
+  signed_in: boolean;
+  anywhere_enabled: boolean;
+  last_sync_at: number | null;
+  last_error: string | null;
+  categories: AccountSyncCategory[];
+  sign_ins: AccountSyncSignIn[];
+  missing_tools: AccountSyncMissingTool[];
+}
+
+export function getAccountSync(baseUrl: string): Promise<AccountSyncStatus> {
+  return expectObject(request(baseUrl, "/api/anywhere/sync"), "account sync");
+}
+
+export function updateAccountSync(
+  baseUrl: string,
+  body: { category: string; enabled: boolean },
+): Promise<AccountSyncStatus> {
+  return request(baseUrl, "/api/anywhere/sync", { method: "PUT", body: JSON.stringify(body) });
+}
+
+export function runAccountSyncNow(baseUrl: string): Promise<{ ok: boolean }> {
+  return request(baseUrl, "/api/anywhere/sync/now", { method: "POST" });
 }
 
 // ---------------------------------------------------------------------------
@@ -940,11 +1263,24 @@ export function getGitStatus(baseUrl: string, session: string): Promise<GitStatu
  * tree vs index (with an all-additions render for untracked files). */
 export function getGitDiff(
   baseUrl: string,
-  params: { session: string; path: string; staged?: boolean },
+  params: {
+    session: string;
+    path: string;
+    staged?: boolean;
+    /** Context lines around each change; the daemon's default of 3 when omitted. */
+    context?: number;
+    ignoreWhitespace?: boolean;
+  },
 ): Promise<GitDiffResponse> {
   return request(
     baseUrl,
-    `/api/git/diff${qs({ session: params.session, path: params.path, staged: params.staged ? "true" : "false" })}`,
+    `/api/git/diff${qs({
+      session: params.session,
+      path: params.path,
+      staged: params.staged ? "true" : "false",
+      context: params.context,
+      ignore_whitespace: params.ignoreWhitespace ? "true" : undefined,
+    })}`,
   );
 }
 
@@ -959,6 +1295,87 @@ export function unstagePaths(baseUrl: string, body: GitPathsRequest): Promise<Ok
 /** Commits ONLY what is already staged — the dock's staging decisions are the whole contract. */
 export function commitStaged(baseUrl: string, body: GitCommitRequest): Promise<GitCommitResponse> {
   return request(baseUrl, "/api/git/commit", { method: "POST", body: JSON.stringify(body) });
+}
+
+/** One child agent of a session, from any turn (`GET /api/sessions/{id}/agents`). Newest first. */
+export interface AgentIndexRow {
+  session_id: string;
+  agent: string;
+  task: string;
+  model: string | null;
+  status: "running" | "done" | "failed" | "cancelled";
+  cost_usd: number;
+  created_at: number;
+  /** 1-based person-typed turn of the parent that spawned it. */
+  turn: number;
+}
+
+export function getSessionAgents(baseUrl: string, id: string): Promise<AgentIndexRow[]> {
+  return request(baseUrl, `/api/sessions/${encodeURIComponent(id)}/agents`);
+}
+
+/** One turn as the host reports how it ended: the plain label and the way out are the host's
+ * words, so no client prints a raw end-reason name. */
+export interface TurnEndRow {
+  id: number;
+  session_id: string;
+  started_at: number;
+  ended_at: number | null;
+  reason: string;
+  label: string;
+  advice: string;
+  shape: string | null;
+  shape_label: string | null;
+  finished: boolean;
+  resumable: boolean;
+}
+export interface TurnEndCount { reason: string; label: string; count: number }
+export interface SessionTurnsResponse { session_id: string; counts: TurnEndCount[]; turns: TurnEndRow[] }
+export interface TurnsSummaryResponse { since: number; days: number; counts: TurnEndCount[]; unfinished: TurnEndRow[] }
+
+/** How a session's recent turns ended. An older host answers an error ("no endings to show"). */
+export function getSessionTurns(baseUrl: string, id: string, limit = 20): Promise<SessionTurnsResponse> {
+  return request(baseUrl, `/api/sessions/${encodeURIComponent(id)}/turns${qs({ limit })}`);
+}
+
+/** Counts by end reason and the recent turns that did not finish, across the host's sessions. */
+export function getTurnsSummary(baseUrl: string, days = 7): Promise<TurnsSummaryResponse> {
+  return request(baseUrl, `/api/turns/summary${qs({ days })}`);
+}
+
+export interface SpendTotals {
+  input_tokens: number;
+  /** Null when no call of the session reported a cache split. */
+  cached_input_tokens: number | null;
+  output_tokens: number;
+  calls: number;
+  /** Billed spend; zero for subscription and free routes. */
+  cost_usd: number;
+  /** The same work at list price; null when a model used has no tracked price. */
+  estimate_usd: number | null;
+}
+
+export interface SpendModelRow extends SpendTotals {
+  model: string;
+}
+
+export interface SpendSubagentRow extends SpendTotals {
+  session_id: string;
+  label: string;
+  model: string | null;
+}
+
+export interface SessionSpend {
+  session_id: string;
+  total: SpendTotals;
+  models: SpendModelRow[];
+  subagents: SpendSubagentRow[];
+}
+
+/** What one session spent, per model and per subagent. A host without the route answers an error,
+ * which the Spend dock treats as "no data" and stays hidden. */
+export function getSessionSpend(baseUrl: string, id: string): Promise<SessionSpend> {
+  return expectObject(request(baseUrl, `/api/sessions/${encodeURIComponent(id)}/spend`), "spend");
 }
 
 export function getSessionDiff(baseUrl: string, id: string): Promise<SessionDiffResponse> {
@@ -1011,6 +1428,23 @@ export function writeWorkspaceFile(
 }
 
 // ---------------------------------------------------------------------------
+// Keybindings (crates/forge-cli/src/serve_keybindings.rs)
+// ---------------------------------------------------------------------------
+
+export interface KeybindingsFile {
+  app: Record<string, unknown>;
+  tui: Record<string, unknown>;
+}
+
+export function getKeybindings(baseUrl: string): Promise<KeybindingsFile> {
+  return request(baseUrl, "/api/keybindings");
+}
+
+export function putKeybindings(baseUrl: string, app: Record<string, unknown>): Promise<KeybindingsFile> {
+  return request(baseUrl, "/api/keybindings", { method: "PUT", body: JSON.stringify({ app }) });
+}
+
+// ---------------------------------------------------------------------------
 // Schedules
 // ---------------------------------------------------------------------------
 
@@ -1020,6 +1454,23 @@ export function getSchedules(baseUrl: string): Promise<ScheduleRow[]> {
 
 export function createSchedule(baseUrl: string, body: CreateScheduleRequest): Promise<ScheduleRow> {
   return request(baseUrl, "/api/schedules", { method: "POST", body: JSON.stringify(body) });
+}
+
+export function updateSchedule(baseUrl: string, id: string, body: CreateScheduleRequest): Promise<ScheduleRow> {
+  return request(baseUrl, `/api/schedules/${encodeURIComponent(id)}/update`, { method: "POST", body: JSON.stringify(body) });
+}
+
+export function runScheduleNow(baseUrl: string, id: string): Promise<{ ok: true; started: true }> {
+  return request(baseUrl, `/api/schedules/${encodeURIComponent(id)}/run`, { method: "POST" });
+}
+
+export function getScheduleRuns(baseUrl: string, scheduleId?: string, limit?: number): Promise<ScheduleRun[]> {
+  return request(baseUrl, `/api/schedule-runs${qs({ schedule_id: scheduleId, limit })}`);
+}
+
+export function markScheduleRunRead(baseUrl: string, id: string | null): Promise<{ ok: true; changed: number }> {
+  const path = id === null ? "/api/schedule-runs/read-all" : `/api/schedule-runs/${encodeURIComponent(id)}/read`;
+  return request(baseUrl, path, { method: "POST" });
 }
 
 export function pauseSchedule(baseUrl: string, id: string): Promise<ScheduleRow> {
@@ -1042,6 +1493,10 @@ export function getChangelog(baseUrl: string, limit?: number): Promise<Changelog
   return request(baseUrl, `/api/changelog${qs({ limit })}`);
 }
 
+export function getUsageActivity(baseUrl: string, days = 365, tzOffsetSecs = -new Date().getTimezoneOffset() * 60): Promise<UsageActivityResponse> {
+  return request(baseUrl, `/api/usage/activity${qs({ days, tzOffset: tzOffsetSecs, tzChanges: offsetChanges(Date.now(), days) })}`);
+}
+
 export function getUsage(baseUrl: string, session?: string): Promise<UsageResponse> {
   return request(baseUrl, `/api/usage${qs({ session })}`);
 }
@@ -1051,13 +1506,38 @@ export function getUsage(baseUrl: string, session?: string): Promise<UsageRespon
  * sends the same request and gets the same payload it always did. */
 export function getHistory(
   baseUrl: string,
-  params: { session: string; before?: number; limit?: number; include_tools?: boolean },
+  params: {
+    session: string;
+    before?: number;
+    limit?: number;
+    include_tools?: boolean;
+    /** Only rows whose text contains this. A host that predates it ignores it, so callers
+     * re-check the rows they get back. */
+    q?: string;
+    /** Only rows of this role. Same older-host caveat as `q`. */
+    role?: "user" | "assistant";
+    /** The page that ends just past this `seq`; an older host ignores it. */
+    around?: number;
+  },
 ): Promise<HistoryRow[]> {
   const { include_tools, ...page } = params;
   return expectArray(
     request<HistoryRow[]>(baseUrl, `/api/history${qs({ ...page, include_tools: include_tools ? 1 : undefined })}`),
     "history",
   );
+}
+
+export interface HistoryGap {
+  count: number;
+  reason: string;
+}
+
+/** Whether the host's stored record of this session has holes in it. An older host answers the
+ * page it always did, which reads as "no gap". */
+export async function getHistoryIntegrity(baseUrl: string, session: string): Promise<HistoryGap | null> {
+  const body = await request<unknown>(baseUrl, `/api/history${qs({ session, integrity: 1 })}`);
+  const gap = (body as { history_gap?: HistoryGap | null } | null)?.history_gap;
+  return gap && typeof gap.count === "number" && gap.count > 0 ? gap : null;
 }
 
 export function uploadFile(
@@ -1102,11 +1582,71 @@ export function getIdentity(baseUrl: string): Promise<HostIdentity> {
   return request(baseUrl, "/api/identity");
 }
 
+/** The daemon's own update status (`GET /api/update`). Older daemons answer 404. */
+export function getDaemonUpdate(baseUrl: string, refresh = false): Promise<DaemonUpdateInfo> {
+  return request(baseUrl, refresh ? "/api/update?refresh=1" : "/api/update");
+}
+
+export interface DaemonUpdateResult {
+  status: "updated" | "already_current" | "manual";
+  version: string;
+  restart: "scheduled" | "waiting_for_idle" | "manual" | "not_needed";
+  command: string | null;
+}
+
+/** Runs the daemon's self-update. Loopback only: the daemon refuses it from any other address. */
+export function applyDaemonUpdate(baseUrl: string): Promise<DaemonUpdateResult> {
+  return request(baseUrl, "/api/update", { method: "POST" }, 10 * 60_000);
+}
+
 /** Notices the model sent with `push_notification` newer than `after` (a daemon sequence number).
  * The same path serves both transports: direct HTTP, and the encrypted Anywhere bridge route
  * `list_notices`. */
 export async function getNotices(baseUrl: string, after = 0): Promise<NoticesResponse> {
   return parseNoticesResponse(await request<unknown>(baseUrl, `/api/notices?after=${Math.max(0, Math.floor(after))}`));
+}
+
+export interface RecoveryBackup {
+  name: string;
+  /** The schema version this copy was taken before migrating to. */
+  before_version: number;
+  bytes: number;
+  modified: number;
+}
+
+/** What a daemon whose session store will not open reports about it. */
+export interface RecoveryStatus {
+  error: string;
+  schema_version: number;
+  data_dir: string;
+  backups: RecoveryBackup[];
+  can_open_folder: boolean;
+}
+
+export interface RecoveryOutcome {
+  ok: boolean;
+  message: string;
+}
+
+export function getRecovery(baseUrl: string): Promise<RecoveryStatus> {
+  return expectObject(request(baseUrl, "/api/recovery"), "recovery");
+}
+
+export function retryRecovery(baseUrl: string): Promise<RecoveryOutcome> {
+  return request(baseUrl, "/api/recovery/retry", { method: "POST" }, 60_000);
+}
+
+export function restoreRecoveryBackup(baseUrl: string, backup: string): Promise<RecoveryOutcome> {
+  return request(
+    baseUrl,
+    "/api/recovery/restore",
+    { method: "POST", body: JSON.stringify({ backup }) },
+    60_000,
+  );
+}
+
+export function openRecoveryFolder(baseUrl: string): Promise<RecoveryOutcome> {
+  return request(baseUrl, "/api/recovery/open-folder", { method: "POST" });
 }
 
 /** Bounded aggregate diagnostics; deliberately excludes secrets, paths, prompts, and logs. */
@@ -1157,17 +1697,21 @@ export interface TerminalSessionSummary {
   status: TerminalStatus;
   clients: number;
   updated_at_ms: number;
+  /** Output counter: it moves whenever the terminal prints or is cleared. Older daemons omit it. */
+  sequence?: number;
+  /** The shell's own exit code; absent while it runs and when it was killed. */
+  exit_code?: number | null;
 }
 
 type TerminalServerFrame =
-  | { kind: "status"; status: TerminalStatus }
+  | { kind: "status"; status: TerminalStatus; exitCode: number | null }
   | { kind: "cleared" };
 
 export interface TerminalSocketHandlers {
   /** Decoded pty output. UTF-8 is decoded in STREAMING mode, so a multi-byte glyph split across
    * two frames is reassembled instead of turning into replacement characters. */
   onOutput: (chunk: string) => void;
-  onStatus?: (status: TerminalStatus) => void;
+  onStatus?: (status: TerminalStatus, exitCode: number | null) => void;
   onClear?: () => void;
   onOpen?: () => void;
   onClose?: (event: { code: number; reason: string }) => void;
@@ -1194,6 +1738,27 @@ export function listTerminalSessions(
   sessionId: string,
 ): Promise<TerminalSessionSummary[]> {
   return request(baseUrl, `/api/terminals${qs({ session: sessionId })}`);
+}
+
+/** Discard a daemon-owned terminal and its history: attach just long enough to say so. */
+export function closeTerminal(baseUrl: string, sessionId: string, terminalId: string): void {
+  let socket: TerminalSocket | null = null;
+  try {
+    socket = openTerminalSocket(
+      baseUrl,
+      sessionId,
+      {
+        onOutput: () => undefined,
+        onOpen: () => {
+          socket?.kill();
+          setTimeout(() => socket?.close(), 400);
+        },
+      },
+      { terminalId },
+    );
+  } catch {
+    // An unroutable host has nothing to close.
+  }
 }
 
 /** Attach to a daemon-owned PTY in a session's directory. The process survives socket detach. */
@@ -1227,7 +1792,7 @@ export function openTerminalSocket(
     if (typeof data === "string") {
       const control = parseTerminalServerFrame(data);
       if (control?.kind === "status") {
-        handlers.onStatus?.(control.status);
+        handlers.onStatus?.(control.status, control.exitCode);
         return;
       }
       if (control?.kind === "cleared") {
@@ -1257,16 +1822,134 @@ export function openTerminalSocket(
 
 function parseTerminalServerFrame(value: string): TerminalServerFrame | null {
   try {
-    const frame = JSON.parse(value) as Partial<TerminalServerFrame>;
+    const frame = JSON.parse(value) as {
+      kind?: string;
+      status?: string;
+      exit_code?: unknown;
+    };
     if (frame.kind === "cleared") return { kind: "cleared" };
     if (
       frame.kind === "status"
       && (frame.status === "running" || frame.status === "exited")
     ) {
-      return { kind: "status", status: frame.status };
+      const exitCode = typeof frame.exit_code === "number" ? frame.exit_code : null;
+      return { kind: "status", status: frame.status, exitCode };
     }
   } catch {
     // A non-control text frame is a human-readable daemon error.
   }
   return null;
+}
+
+// ---------------------------------------------------------------------------
+// IDE mode routes (crates/forge-cli/src/serve_ide.rs, serve_git/{hunk,changes}.rs)
+// ---------------------------------------------------------------------------
+
+export type GitHunkAction = "stage" | "unstage" | "revert";
+/** `patch` is a single-file, single-hunk unified diff; `hunk_header` is its `@@` line. `revert`
+ * undoes the hunk in the working tree only; a staged hunk is `unstage`d first. */
+export interface GitHunkRequest {
+  session: string;
+  path: string;
+  hunk_header: string;
+  patch: string;
+  action: GitHunkAction;
+}
+export interface GitHunkResponse { ok: boolean; action: GitHunkAction; }
+/** 409 `stale_patch` means the file moved on: refetch the diff. 409 `session_busy` means a revert
+ * was refused mid-turn. */
+export function applyGitHunk(baseUrl: string, body: GitHunkRequest): Promise<GitHunkResponse> {
+  return request(baseUrl, "/api/git/hunk", { method: "POST", body: JSON.stringify(body) });
+}
+
+/** One line a recorded `write_file`/`edit_file` wrote. Lines nobody recorded are absent. */
+export interface BlameLine {
+  line: number;
+  session_id: string;
+  /** `seq` of the assistant message whose tool call wrote the line. */
+  turn: number;
+  model: string | null;
+  tool_call_id: string | null;
+  prompt_summary: string | null;
+  created_at: number | null;
+}
+export interface BlameResponse { path: string; line_count: number; lines: BlameLine[]; }
+export function getBlame(baseUrl: string, session: string, path: string): Promise<BlameResponse> {
+  return request(baseUrl, `/api/blame${qs({ session, path })}`);
+}
+
+export interface SessionJob {
+  id: number;
+  command: string;
+  running: boolean;
+  /** `running`, `exited N` or `gone`. */
+  status: string;
+  started_at: number;
+}
+export interface SessionJobsResponse { jobs: SessionJob[]; }
+export interface JobTailResponse { id: number; running: boolean; status: string; text: string; }
+export function getSessionJobs(baseUrl: string, session: string): Promise<SessionJobsResponse> {
+  return request(baseUrl, `/api/sessions/${encodeURIComponent(session)}/jobs`);
+}
+export interface HistorySearchHit {
+  seq: number;
+  role: string;
+  /** The match in context; matched words are wrapped in `[` `]`. */
+  snippet: string;
+  /** Folded out of the model's context by a compaction (still stored, still readable). */
+  folded: boolean;
+}
+export interface HistorySearchResponse { hits: HistorySearchHit[]; }
+/** Ranked word search over a session's whole history, folded rows included. */
+export function searchSessionHistory(
+  baseUrl: string,
+  session: string,
+  query: string,
+  limit = 30,
+): Promise<HistorySearchResponse> {
+  return request(
+    baseUrl,
+    `/api/sessions/${encodeURIComponent(session)}/history/search${qs({ q: query, limit })}`,
+  );
+}
+export function getJobTail(
+  baseUrl: string,
+  session: string,
+  job: number,
+  lines?: number,
+): Promise<JobTailResponse> {
+  return request(
+    baseUrl,
+    `/api/sessions/${encodeURIComponent(session)}/jobs/${job}/tail${qs({ lines })}`,
+  );
+}
+
+export interface ChangedFile {
+  path: string;
+  kind: "created" | "modified" | "deleted" | "renamed";
+  adds: number;
+  dels: number;
+  /** Changes whenever the file's current content does; drop "reviewed" marks on a new value. */
+  content_hash: string;
+  /** "routine" when every hunk is safe to accept in bulk. Absent from an older daemon. */
+  risk?: HunkRisk;
+  risk_reason?: string;
+  look_hunks?: number;
+  routine_hunks?: number;
+}
+export interface SessionChanges {
+  /** A session id, or the synthetic group `"unattributed"`. */
+  session_id: string;
+  title: string;
+  branch: string;
+  worktree: string | null;
+  waiting: boolean;
+  busy: boolean;
+  files: ChangedFile[];
+  truncated: number;
+}
+export interface ProjectChangesResponse { cwd: string; sessions: SessionChanges[]; }
+export const UNATTRIBUTED_SESSION_ID = "unattributed";
+export function getProjectChanges(baseUrl: string, cwd: string): Promise<ProjectChangesResponse> {
+  return request(baseUrl, `/api/projects/changes${qs({ cwd })}`);
 }

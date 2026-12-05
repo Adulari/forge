@@ -51,6 +51,20 @@ impl SnapshotFrame {
             .clone()
     }
 
+    /// The resync form of this frame for a client that missed `missed` revisions the host could
+    /// no longer replay. Built per call: the gap is specific to the connection it is sent to.
+    pub(super) fn text_with_gap(&self, missed: u64) -> Arc<str> {
+        let mut snapshot = self.snapshot.clone();
+        snapshot.resync = true;
+        snapshot.history_gap = Some(super::HistoryGap {
+            count: missed,
+            reason: "replay_window_exceeded",
+        });
+        serde_json::to_string(&snapshot)
+            .unwrap_or_else(|_| "{}".into())
+            .into()
+    }
+
     /// What this frame costs the log: the struct is about as large as its JSON, and the resync
     /// copy is built on demand, so the serialized form counts twice.
     fn retained_bytes(&self) -> usize {
@@ -58,11 +72,14 @@ impl SnapshotFrame {
     }
 }
 
+const SEEN_CLIENT_MSG_IDS_CAP: usize = 256;
+
 pub struct EventLog {
     ring: std::collections::VecDeque<(u64, Arc<SnapshotFrame>)>,
     cap: usize,
     max_bytes: usize,
     bytes: usize,
+    seen_client_msg_ids: std::collections::VecDeque<String>,
 }
 
 pub(super) fn lock_event_log(events: &Mutex<EventLog>) -> std::sync::MutexGuard<'_, EventLog> {
@@ -82,7 +99,27 @@ impl EventLog {
             cap,
             max_bytes,
             bytes: 0,
+            seen_client_msg_ids: std::collections::VecDeque::new(),
         }
+    }
+
+    /// `true` the first time a client-chosen prompt id is seen on this session, `false` for a
+    /// repeat. The log is the one structure every WS connection of a session already shares, so a
+    /// retry that arrives on a fresh connection after a dropped ack still finds the original id.
+    pub fn first_sighting(&mut self, client_msg_id: &str) -> bool {
+        if self
+            .seen_client_msg_ids
+            .iter()
+            .any(|id| id == client_msg_id)
+        {
+            return false;
+        }
+        if self.seen_client_msg_ids.len() >= SEEN_CLIENT_MSG_IDS_CAP {
+            self.seen_client_msg_ids.pop_front();
+        }
+        self.seen_client_msg_ids
+            .push_back(client_msg_id.to_string());
+        true
     }
 
     /// Record a broadcast frame, evicting the oldest beyond the count or byte cap (memory stays
@@ -139,6 +176,17 @@ mod tests {
             ..Snapshot::default()
         };
         Arc::new(SnapshotFrame::new(snapshot))
+    }
+
+    #[test]
+    fn a_gapped_resync_carries_its_count_and_the_shared_frame_does_not() {
+        let frame = frame(30, 0);
+        let v: serde_json::Value = serde_json::from_str(&frame.text_with_gap(24)).unwrap();
+        assert_eq!(v["resync"], true);
+        assert_eq!(v["history_gap"]["count"], 24);
+        assert_eq!(v["history_gap"]["reason"], "replay_window_exceeded");
+        let plain: serde_json::Value = serde_json::from_str(&frame.text(true)).unwrap();
+        assert!(plain.get("history_gap").is_none());
     }
 
     #[test]

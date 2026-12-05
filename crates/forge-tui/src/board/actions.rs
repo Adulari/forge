@@ -89,6 +89,49 @@ impl BoardApp {
         self.focus = Focus::Confirm;
     }
 
+    /// `P` / the header chip: offer to free worktree space while the host is low.
+    pub(crate) fn request_reclaim(&mut self) {
+        let Some(p) = self.pressure.as_ref().filter(|p| p.is_pressured()) else {
+            self.toast(ToastLevel::Info, "this host has room: nothing to reclaim");
+            return;
+        };
+        let why = p.summary.clone().unwrap_or_default();
+        if !p.offers_reclaim() {
+            self.toast(
+                ToastLevel::Info,
+                format!("{why}. Low memory, not disk: reclaiming worktrees would not help"),
+            );
+            return;
+        }
+        self.confirm = Some(Confirm {
+            kind: ConfirmKind::Reclaim(None),
+            title: "Reclaim worktree space?".into(),
+            body: format!(
+                "{why}.\n\nRemoves worktrees that are merged, clean, pushed and not in use, and \
+                 stale build directories (`forge worktree reclaim --artifacts --yes`). Anything \
+                 else is kept."
+            ),
+        });
+        self.focus = Focus::Confirm;
+    }
+
+    pub(crate) fn request_delete(&mut self) {
+        let Some(c) = self.selected_card() else {
+            return;
+        };
+        self.confirm = Some(Confirm {
+            kind: ConfirmKind::Delete(c.id.clone()),
+            title: "Delete this session forever?".into(),
+            body: format!(
+                "{} is deleted permanently: its messages, tool records and snapshots, every \
+                 subagent session under it, and its copy on your synced devices. This cannot \
+                 be undone. A running session or one with a worktree is refused.",
+                c.display_title()
+            ),
+        });
+        self.focus = Focus::Confirm;
+    }
+
     pub(crate) fn resolve_confirm(&mut self, yes: bool) -> Vec<BoardAction> {
         let Some(c) = self.confirm.take() else {
             return Vec::new();
@@ -98,7 +141,7 @@ impl BoardApp {
         } else {
             Focus::Board
         };
-        if !yes {
+        if !yes || c.kind == ConfirmKind::Refusal {
             return Vec::new();
         }
         self.resolve_dispatch_confirm(c.kind)

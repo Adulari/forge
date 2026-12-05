@@ -69,9 +69,22 @@ impl McpConfig {
         self.allow.servers.is_empty() || self.allow.servers.iter().any(|s| s == name)
     }
 
+    /// Is this qualified tool switched off through its server's `disabled_tools`?
+    pub fn tool_disabled(&self, qualified: &str) -> bool {
+        self.servers.iter().any(|server| {
+            qualified
+                .strip_prefix(server.name.as_str())
+                .and_then(|rest| rest.strip_prefix("__"))
+                .is_some_and(|raw| server.disabled_tools.iter().any(|d| d == raw))
+        })
+    }
+
     /// Is this qualified tool (`server__tool`) permitted? Empty `allow.tools` = every tool of an
     /// allowed server. Otherwise the qualified name must be listed explicitly.
     pub fn tool_allowed(&self, qualified: &str) -> bool {
+        if self.tool_disabled(qualified) {
+            return false;
+        }
         self.allow.tools.is_empty() || self.allow.tools.iter().any(|t| t == qualified)
     }
 
@@ -113,6 +126,10 @@ pub struct McpServerConfig {
     /// started it). Set `shared = true` on a stdio server that is stateless, to run one child.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared: Option<bool>,
+    /// Raw tool names (without the `<server>__` prefix) hidden from the model and refused at call
+    /// time. Lets a noisy or dangerous tool be switched off without dropping the whole server.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_tools: Vec<String>,
 }
 
 /// One extra secret env var for a stdio server: the child-env var name + the keyring slot the
@@ -427,6 +444,7 @@ fn server_from_json(name: &str, spec: &serde_json::Value, out: &mut ParsedServer
         return;
     };
     out.servers.push(McpServerConfig {
+        disabled_tools: Vec::new(),
         name: name.to_string(),
         transport,
         auth,
@@ -483,6 +501,21 @@ pub fn import_mcp_json(path: &Path) -> Result<ParsedServers, ConfigError> {
         ));
     }
     Ok(servers_from_json(&root))
+}
+
+/// Translate ONE server's JSON object (`claude mcp add-json <name> '<json>'`) exactly as an entry
+/// of `.mcp.json` would be, secrets captured for the keyring and never put in the config.
+pub fn import_mcp_server_json(name: &str, json: &str) -> Result<ParsedServers, ConfigError> {
+    let spec: serde_json::Value = serde_json::from_str(json)
+        .map_err(|e| ConfigError::Write(format!("parsing the server JSON: {e}")))?;
+    if !spec.is_object() {
+        return Err(ConfigError::Write(
+            "the server JSON must be an object".into(),
+        ));
+    }
+    let mut out = ParsedServers::default();
+    server_from_json(name, &spec, &mut out);
+    Ok(out)
 }
 
 /// One place Forge found MCP servers declared (a specific tool's config file). Surfaced by
@@ -683,8 +716,50 @@ pub fn write_mcp_toml(path: &Path, config: &McpConfig) -> Result<(), ConfigError
     crate::toml_write::save_doc(path, &doc)
 }
 
+pub(crate) fn merge_mcp_servers(
+    destination: &mut Vec<McpServerConfig>,
+    incoming: Vec<McpServerConfig>,
+) {
+    for server in incoming {
+        if let Some(existing) = destination.iter_mut().find(|item| item.name == server.name) {
+            *existing = server;
+        } else {
+            destination.push(server);
+        }
+    }
+}
+
+/// Why the MCP file at `path` would be ignored, or `None` when it is absent or parses. The
+/// loader only logs a malformed file, so a listing that shows "no servers" uses this to say why.
+pub fn mcp_toml_problem(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    toml::from_str::<McpConfig>(&text)
+        .err()
+        .map(|error| error.message().to_string())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn disabled_tools_hide_only_that_servers_named_tool() {
+        let config = McpConfig {
+            servers: vec![
+            toml::from_str(
+                "name = \"a\"\ndisabled_tools = [\"rm\"]\n[transport]\ntype = \"stdio\"\ncommand = \"x\"\n",
+            )
+            .unwrap(),
+            toml::from_str("name = \"b\"\n[transport]\ntype = \"stdio\"\ncommand = \"x\"\n").unwrap(),
+            ],
+            ..McpConfig::default()
+        };
+        assert!(!config.tool_allowed("a__rm"));
+        assert!(config.tool_allowed("a__ls"));
+        assert!(config.tool_allowed("b__rm"));
+        let round: McpServerConfig =
+            toml::from_str(&toml::to_string(&config.servers[0]).unwrap()).unwrap();
+        assert_eq!(round.disabled_tools, ["rm"]);
+    }
+
     use super::*;
 
     #[test]
@@ -733,6 +808,7 @@ mod tests {
         let c = McpConfig {
             servers: vec![
                 McpServerConfig {
+                    disabled_tools: Vec::new(),
                     name: "a".into(),
                     transport: stdio(),
                     auth: None,
@@ -741,6 +817,7 @@ mod tests {
                     shared: None,
                 },
                 McpServerConfig {
+                    disabled_tools: Vec::new(),
                     name: "a".into(),
                     transport: stdio(),
                     auth: None,
@@ -1136,6 +1213,39 @@ Authorization = "Bearer SECRET-TOKEN"
         assert_eq!(reparsed.servers.len(), 2);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn one_server_json_imports_like_an_mcp_json_entry() {
+        let parsed = import_mcp_server_json(
+            "corridor",
+            r#"{"type":"http","url":"https://app.corridor.dev/api/mcp","headers":{"Authorization":"Bearer tok-SECRET"}}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.servers.len(), 1);
+        assert_eq!(parsed.servers[0].name, "corridor");
+        assert!(matches!(
+            &parsed.servers[0].transport,
+            McpTransport::Http { url, .. } if url == "https://app.corridor.dev/api/mcp"
+        ));
+        assert!(parsed.secrets.values().any(|v| v.contains("tok-SECRET")));
+        let toml = toml::to_string(&McpConfig {
+            servers: parsed.servers.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            !toml.contains("tok-SECRET"),
+            "secret kept out of the config"
+        );
+
+        let stdio =
+            import_mcp_server_json("fs", r#"{"command":"npx","args":["-y","srv"]}"#).unwrap();
+        assert!(
+            matches!(&stdio.servers[0].transport, McpTransport::Stdio { command, .. } if command == "npx")
+        );
+        assert!(import_mcp_server_json("x", "[1]").is_err());
+        assert!(import_mcp_server_json("x", "not json").is_err());
     }
 
     #[test]

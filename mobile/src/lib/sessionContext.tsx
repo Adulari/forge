@@ -13,8 +13,11 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 
 import type { Attachment } from "../components/chat/attach";
+import { consumeComposerFocus, onComposerFocusRequest } from "./alertTargets";
 import { useAuth } from "./auth";
 import { useSessions } from "./queries";
+import { EMPTY_DRAFT, type DraftMap, withDraftAttachments, withDraftText } from "./sessionDrafts";
+import type { StreamStore } from "./streamStore";
 import { type ConnectionState, type RemoteInput, type Snapshot, useSessionSocket } from "./ws";
 
 const REOPEN_WINDOW_MS = 60_000;
@@ -25,12 +28,6 @@ const MAX_REOPENS_PER_WINDOW = 3;
  * the Composer (see Composer.tsx's `commit`) — but never leaks into a wrong session if this
  * provider instance is ever handed a different `sessionId` without remounting. Deliberately
  * session-lifetime only (no AsyncStorage): a half-typed draft dying with the app is fine. */
-interface Draft {
-  text: string;
-  attachments: Attachment[];
-}
-
-const EMPTY_DRAFT: Draft = { text: "", attachments: [] };
 
 export type PendingAnswer = Extract<RemoteInput, { kind: "allow" | "answer" }>;
 
@@ -58,6 +55,8 @@ export interface SessionLiveCtxValue {
 export interface SessionStableCtxValue {
   sessionId: string;
   baseUrl: string | null;
+  /** The reply being written; read it with `useStreamText` so only the row that draws it re-renders. */
+  streamStore: StreamStore;
   send: (input: RemoteInput) => boolean;
   pendingAnswer: PendingAnswer | null;
   setPendingAnswer: (answer: PendingAnswer) => void;
@@ -68,11 +67,14 @@ export interface SessionStableCtxValue {
    * call for this; it isn't inferred automatically). 0 until the shell's first layout pass. */
   headerHeight: number;
   setHeaderHeight: (h: number) => void;
-  /** Composer draft for THIS session — see `Draft` above. */
-  draftText: string;
-  draftAttachments: Attachment[];
+  /** Setters + a reader for the composer draft of THIS session (see `Draft` above). The draft
+   * VALUE lives in its own context (`useSessionDraft`): it changes on every keystroke, and
+   * keeping it here re-rendered every stable-context consumer — the whole chat screen and the
+   * session shell — once per character typed. `getDraftText` reads the latest text without
+   * subscribing to it (quote/edit actions only need it at click time). */
   setDraftText: (text: string) => void;
   setDraftAttachments: (next: Attachment[] | ((prev: Attachment[]) => Attachment[])) => void;
+  getDraftText: () => string;
   lastPrompt: string | null;
   setLastPrompt: (text: string) => void;
   /** `suggested_prompt` value already consumed by a send, keyed per session — a completed turn
@@ -94,7 +96,14 @@ export interface SessionStableCtxValue {
  * genuinely read both (or haven't been split yet). */
 export interface SessionCtxValue extends SessionStableCtxValue, SessionLiveCtxValue {}
 
+/** The composer draft itself — changes per keystroke, so only the Composer subscribes. */
+export interface SessionDraftCtxValue {
+  draftText: string;
+  draftAttachments: Attachment[];
+}
+
 const SessionLiveCtx = createContext<SessionLiveCtxValue | null>(null);
+const SessionDraftCtx = createContext<SessionDraftCtxValue | null>(null);
 const SessionStableCtx = createContext<SessionStableCtxValue | null>(null);
 
 export function SessionProvider({
@@ -105,7 +114,7 @@ export function SessionProvider({
   children: React.ReactNode;
 }) {
   const { baseUrl } = useAuth();
-  const { snapshot, connectionState, send, reopen } = useSessionSocket(baseUrl, sessionId);
+  const { snapshot, streamStore, connectionState, send, reopen } = useSessionSocket(baseUrl, sessionId);
   // The daemon sends `closed` whenever a session's driver stops — including when the daemon
   // itself restarts (an update, a crash), after which it resumes the session. Treating every
   // `closed` as final left each open screen read-only ("session ended") until the user left and
@@ -124,8 +133,13 @@ export function SessionProvider({
   }, [connectionState, stillListed, reopen]);
   const [headerHeight, setHeaderHeight] = useState(0);
   const [pendingAnswer, setPendingAnswer] = useState<PendingAnswer | null>(null);
-  const [drafts, setDrafts] = useState<Record<string, Draft>>({});
+  const [drafts, setDrafts] = useState<DraftMap>({});
   const draft = drafts[sessionId] ?? EMPTY_DRAFT;
+  const draftTextRef = useRef(draft.text);
+  useEffect(() => {
+    draftTextRef.current = draft.text;
+  }, [draft.text]);
+  const getDraftText = useCallback(() => draftTextRef.current, []);
   const [lastPrompts, setLastPrompts] = useState<Record<string, string>>({});
   const [suppressedSuggestions, setSuppressedSuggestions] = useState<Record<string, string | null>>({});
   const [composerFocusSignal, setComposerFocusSignal] = useState(0);
@@ -144,18 +158,14 @@ export function SessionProvider({
 
   const setDraftText = useCallback(
     (text: string) => {
-      setDrafts((prev) => ({ ...prev, [sessionId]: { text, attachments: prev[sessionId]?.attachments ?? [] } }));
+      setDrafts((prev) => withDraftText(prev, sessionId, text));
     },
     [sessionId],
   );
 
   const setDraftAttachments = useCallback(
     (next: Attachment[] | ((prev: Attachment[]) => Attachment[])) => {
-      setDrafts((prev) => {
-        const current = prev[sessionId] ?? EMPTY_DRAFT;
-        const attachments = typeof next === "function" ? next(current.attachments) : next;
-        return { ...prev, [sessionId]: { text: current.text, attachments } };
-      });
+      setDrafts((prev) => withDraftAttachments(prev, sessionId, next));
     },
     [sessionId],
   );
@@ -176,6 +186,13 @@ export function SessionProvider({
     () => setComposerFocusSignal((n) => n + 1),
     [],
   );
+  useEffect(() => {
+    const focusIfRequested = () => {
+      if (consumeComposerFocus(sessionId)) focusComposer();
+    };
+    focusIfRequested();
+    return onComposerFocusRequest(focusIfRequested);
+  }, [sessionId, focusComposer]);
 
   const live = useMemo<SessionLiveCtxValue>(
     () => ({ snapshot, snapshotTimedOut, connectionState }),
@@ -186,16 +203,16 @@ export function SessionProvider({
     () => ({
       sessionId,
       baseUrl,
+      streamStore,
       send,
       pendingAnswer,
       setPendingAnswer,
       clearPendingAnswer,
       headerHeight,
       setHeaderHeight,
-      draftText: draft.text,
-      draftAttachments: draft.attachments,
       setDraftText,
       setDraftAttachments,
+      getDraftText,
       lastPrompt: lastPrompts[sessionId] ?? null,
       setLastPrompt,
       suppressedSuggestion: suppressedSuggestions[sessionId] ?? null,
@@ -206,12 +223,13 @@ export function SessionProvider({
     [
       sessionId,
       baseUrl,
+      streamStore,
       send,
       pendingAnswer,
       setPendingAnswer,
       clearPendingAnswer,
       headerHeight,
-      draft,
+      getDraftText,
       setDraftText,
       setDraftAttachments,
       lastPrompts,
@@ -223,9 +241,16 @@ export function SessionProvider({
     ],
   );
 
+  const draftValue = useMemo<SessionDraftCtxValue>(
+    () => ({ draftText: draft.text, draftAttachments: draft.attachments }),
+    [draft],
+  );
+
   return (
     <SessionStableCtx.Provider value={stable}>
-      <SessionLiveCtx.Provider value={live}>{children}</SessionLiveCtx.Provider>
+      <SessionDraftCtx.Provider value={draftValue}>
+        <SessionLiveCtx.Provider value={live}>{children}</SessionLiveCtx.Provider>
+      </SessionDraftCtx.Provider>
     </SessionStableCtx.Provider>
   );
 }
@@ -233,9 +258,21 @@ export function SessionProvider({
 /** Stable slice only (see `SessionStableCtxValue`) — use this instead of `useSessionCtx()`
  * whenever a component never reads `snapshot`/`snapshotTimedOut`/`connectionState`, so it
  * doesn't re-render on every WS frame. */
+/** The session context, or null outside a session (markdown shown in What's New, a replay). */
+export function useOptionalSessionStable(): SessionStableCtxValue | null {
+  return useContext(SessionStableCtx);
+}
+
 export function useSessionStable(): SessionStableCtxValue {
   const ctx = useContext(SessionStableCtx);
   if (!ctx) throw new Error("useSessionStable must be used within a SessionProvider");
+  return ctx;
+}
+
+/** The composer draft (text + attachments). Subscribe only where the draft is rendered. */
+export function useSessionDraft(): SessionDraftCtxValue {
+  const ctx = useContext(SessionDraftCtx);
+  if (!ctx) throw new Error("useSessionDraft must be used within a SessionProvider");
   return ctx;
 }
 

@@ -35,6 +35,9 @@ pub(super) struct LiveSession {
     pub(super) claude_session: Option<String>,
     /// Set at spawn, cleared once the Forge MCP handshake (harness mode) has completed.
     pub(super) needs_init: bool,
+    /// Handshaken ahead of any turn (see `prewarm`) and not yet given one: it holds no history,
+    /// so a turn takes it over as it would a fresh spawn, with the full transcript.
+    pub(super) unused: bool,
     /// Spawned with `--resume`: a failure before any output falls back to a fresh full-transcript
     /// spawn instead of failing the turn.
     pub(super) resumed: bool,
@@ -96,6 +99,13 @@ pub(super) fn claude_assistant_context(line: &str) -> Option<u64> {
 /// `FORGE_BRIDGE_IDLE_TTL_SECS`.
 pub(super) const LIVE_IDLE_TTL: Duration = Duration::from_secs(20 * 60);
 
+/// How long to wait between `mcp_status` polls while Forge's tool server is still `pending`.
+/// claude usually asks for the status before the server (45 ms from its spawn to a handshake)
+/// has answered `initialize`, so the poll that finds it connected landed up to one interval late:
+/// with 50 ms, a median 34 to 53 ms of every fresh bridge process's start (two interleaved
+/// zero-quota runs, 12 and 20 spawns per arm, 316 and 351 ms from spawn to ready).
+const MCP_STATUS_POLL: Duration = Duration::from_millis(10);
+
 /// Max parked live processes per provider (one per conversation owner). Past it the least recently
 /// used idle one is torn down.
 pub(super) const LIVE_MAX_SLOTS: usize = 4;
@@ -125,9 +135,26 @@ pub(super) type SlotRef = std::sync::Arc<tokio::sync::Mutex<LiveSlot>>;
 #[derive(Default)]
 pub(super) struct LiveMap {
     pub(super) slots: Vec<(Option<String>, SlotRef, std::time::Instant)>,
+    /// Owners whose process is being warmed ahead of a turn (see `prewarm`). The warm-up holds the
+    /// owner's slot for its whole run, so a turn that finds the slot locked and its owner here
+    /// waits for the process instead of being turned away.
+    warming: std::collections::HashSet<String>,
 }
 
 impl LiveMap {
+    /// Mark `owner` as warming; `false` when it already is.
+    pub(super) fn begin_warming(&mut self, owner: &str) -> bool {
+        self.warming.insert(owner.to_string())
+    }
+
+    pub(super) fn end_warming(&mut self, owner: &str) {
+        self.warming.remove(owner);
+    }
+
+    pub(super) fn is_warming(&self, owner: Option<&str>) -> bool {
+        owner.is_some_and(|owner| self.warming.contains(owner))
+    }
+
     /// The slot for `owner` if one exists — unlike [`Self::slot_for`] never creates or evicts.
     pub(super) fn peek(&self, owner: &str) -> Option<SlotRef> {
         self.slots
@@ -323,7 +350,7 @@ impl LiveSession {
                 "connected" => return Ok(()),
                 "pending" => {
                     attempt = attempt.saturating_add(1);
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    tokio::time::sleep(MCP_STATUS_POLL).await;
                 }
                 other => {
                     return Err(std::io::Error::other(format!(
@@ -360,6 +387,8 @@ impl LiveSession {
         let mut tool_names: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
         let mut active_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // `tool_search` calls in flight: lookups the transcript never shows (see `bridge_call`).
+        let mut lookups: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut claude_stream = ClaudeStreamState::default();
         // Backstop against a wedged turn that never truly progresses (#714: a claude persistent-
         // bridge tool round-trip that deadlocks — claude goes silent on stdout while out-of-band
@@ -370,6 +399,7 @@ impl LiveSession {
         // streams real progress — is never truncated; only a genuinely stuck turn trips it.
         let max_claude_silence = idle.saturating_mul(6);
         let mut last_line = std::time::Instant::now();
+        let mut first_line = true;
         enum Ev {
             Line(std::io::Result<Option<String>>),
             Sub(StreamEvent),
@@ -409,6 +439,10 @@ impl LiveSession {
                     continue;
                 }
                 Ok(Ev::Line(Ok(Some(l)))) => {
+                    if first_line {
+                        first_line = false;
+                        tracing::debug!(target: "forge::turn", "bridge: first line from claude");
+                    }
                     last_line = std::time::Instant::now();
                     l
                 }
@@ -451,17 +485,31 @@ impl LiveSession {
                         }
                     }
                     Parsed::ToolStarted { id, name, args } => {
-                        data.tool_ran = true;
-                        active_tools.insert(id.clone());
-                        tool_names.insert(id, name.clone());
-                        on_event(StreamEvent::ToolStarted { name, args });
+                        match super::cli_stream::bridge_call(name, args) {
+                            super::cli_stream::BridgeCall::Run { name, args } => {
+                                data.tool_ran = true;
+                                active_tools.insert(id.clone());
+                                tool_names.insert(id, name.clone());
+                                on_event(StreamEvent::ToolStarted { name, args });
+                            }
+                            super::cli_stream::BridgeCall::Lookup => {
+                                lookups.insert(id);
+                                on_event(StreamEvent::ProviderActivity);
+                            }
+                        }
                     }
                     Parsed::ToolFinished { id, ok, summary } => {
-                        active_tools.remove(&id);
-                        let name = tool_names.get(&id).cloned().unwrap_or_default();
-                        on_event(StreamEvent::ToolFinished { name, ok, summary });
+                        if lookups.remove(&id) {
+                            on_event(StreamEvent::ProviderActivity);
+                        } else {
+                            active_tools.remove(&id);
+                            let name = tool_names.get(&id).cloned().unwrap_or_default();
+                            let ok = super::cli_stream::tool_call_succeeded(&name, ok, &summary);
+                            on_event(StreamEvent::ToolFinished { name, ok, summary });
+                        }
                     }
                     Parsed::Usage(u) => data.usage = u,
+                    Parsed::ModelCalls(n) => on_event(StreamEvent::ModelCalls(n)),
                     Parsed::Quota {
                         window,
                         status,
@@ -480,7 +528,12 @@ impl LiveSession {
                         data.final_text = Some(f);
                         turn_done = true;
                     }
-                    Parsed::Error(e) => data.in_band_error = Some(e),
+                    Parsed::Error(e) => {
+                        if is_login_failure(kind.prefix(), &e) {
+                            return Err(TurnError::LoggedOut(e));
+                        }
+                        data.in_band_error = Some(e);
+                    }
                 }
             }
             if turn_done {

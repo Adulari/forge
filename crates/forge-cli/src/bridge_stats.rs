@@ -11,7 +11,6 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use chrono::{Datelike, Local};
 use serde_json::Value;
 
 #[derive(Debug, Default, Clone)]
@@ -58,6 +57,10 @@ pub struct BridgeStats {
 /// wrong to leak into a quota probe: a checkpoint id would attribute unrelated work, a sink path
 /// would inject lifecycle events into a session this probe has nothing to do with, and a permission
 /// mode would silently widen what that child may do.
+/// No MCP servers and no transcript left in ~/.claude/projects. The tool and setting-source
+/// switches are in `probe_command` ahead of the positional prompt.
+const PROBE_LEAN_ARGS: [&str; 2] = ["--strict-mcp-config", "--no-session-persistence"];
+
 const PROBE_SCRUBBED_ENV: [&str; 5] = [
     "FORGE_DB",
     "FORGE_SUBAGENT_SINK",
@@ -71,6 +74,15 @@ const PROBE_SCRUBBED_ENV: [&str; 5] = [
 fn probe_command() -> std::process::Command {
     let mut cmd = std::process::Command::new("claude");
     cmd.args([
+        // The probe reads response headers, not an answer. Without these two it loaded the user's
+        // hooks, CLAUDE.md and every built-in tool definition (~100 KB of request) to ask for one
+        // period, which cost a `claude` start-up's worth of CPU beside the first prompt. They come
+        // first because `--tools` takes a list: placed before the positional prompt it would
+        // swallow it.
+        "--tools",
+        "",
+        "--setting-sources",
+        "",
         "--debug",
         "--print",
         "--model",
@@ -78,8 +90,15 @@ fn probe_command() -> std::process::Command {
         "--append-system-prompt",
         "Reply with a single period.",
     ])
+    // Only the response headers matter, so the turn carries nothing it does not need. Without
+    // these the probe ran with the user's whole claude setup: every MCP server in ~/.claude.json
+    // started (six `npx` servers here, ~1 GB of processes for a few seconds), the SessionStart
+    // hooks ran, and the request carried the CLAUDE.md files, the full skill listing and every
+    // tool schema — 107 KB, about 27k Haiku tokens of the user's subscription, per probe.
+    .args(PROBE_LEAN_ARGS)
     .arg(".")
     .env("ANTHROPIC_LOG", "debug")
+    .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1")
     .stdin(std::process::Stdio::null());
     for key in PROBE_SCRUBBED_ENV {
         cmd.env_remove(key);
@@ -113,8 +132,16 @@ pub fn probe_claude_limits() -> Vec<(String, f64, Option<i64>)> {
     const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        #[allow(unused_mut)]
         let mut cmd = probe_command();
+        // The bridge's hook-free claude config dir (and its other bridge settings), so the
+        // user's SessionStart/UserPromptSubmit hooks do not run for a quota read.
+        let Ok(env) = forge_provider::claude_bridge_env() else {
+            let _ = tx.send(Err(std::io::Error::other("claude bridge not configured")));
+            return;
+        };
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
         // `--debug` makes the real `claude` CLI write verbose diagnostic output straight to the
         // controlling terminal via /dev/tty, bypassing stdout/stderr redirection entirely (a
         // common "always show this even if piped" pattern). Stdio::piped() (what `.output()`
@@ -158,6 +185,12 @@ pub fn probe_claude_limits() -> Vec<(String, f64, Option<i64>)> {
             "anthropic-ratelimit-unified-7d-reset",
             "weekly",
         ),
+        // The per-model (Fable) weekly meter; only accounts that have it get these headers.
+        (
+            "anthropic-ratelimit-unified-7d_oi-utilization",
+            "anthropic-ratelimit-unified-7d_oi-reset",
+            forge_types::subscription_pacing::FABLE_WEEKLY_WINDOW,
+        ),
     ] {
         if let Some(frac) = first_float_after(&text, utilization_header) {
             res.push((
@@ -171,7 +204,7 @@ pub fn probe_claude_limits() -> Vec<(String, f64, Option<i64>)> {
 }
 
 /// Read the active Codex OAuth account's authoritative, account-wide quota headers. The Codex
-/// backend has no quota-only endpoint, so this is one tiny `gpt-5.4-mini` request with a
+/// backend has no quota-only endpoint, so this is one tiny `gpt-5.6-luna` request with a
 /// one-character reply. Callers gate it on freshness; an unavailable OAuth session intentionally
 /// yields no observation so the CLI-bridge rollout fallback remains available.
 pub async fn probe_codex_limits() -> Vec<forge_types::QuotaHint> {
@@ -206,11 +239,7 @@ fn first_reset_after(text: &str, key: &str) -> Option<i64> {
                 .parse::<i64>()
                 .ok()
                 .filter(|value| *value > 1_000_000_000)
-                .or_else(|| {
-                    chrono::DateTime::parse_from_rfc3339(token)
-                        .ok()
-                        .map(|timestamp| timestamp.timestamp())
-                })
+                .or_else(|| crate::timefmt::parse_rfc3339(token))
         })
 }
 
@@ -305,10 +334,12 @@ fn codex_line_observed_at(v: &Value, path: &Path) -> Option<i64> {
 
 /// All Codex session `.jsonl` files from the last `look_back` days, sorted newest-first.
 fn jsonl_files_in_recent_days(root: &Path, look_back: u32) -> Vec<PathBuf> {
-    let now = Local::now();
+    let now = jiff::Zoned::now();
     let mut all: Vec<PathBuf> = Vec::new();
     for delta in 0..=look_back {
-        let day = now.date_naive() - chrono::Duration::days(delta as i64);
+        let day = now
+            .date()
+            .saturating_sub(jiff::Span::new().days(i64::from(delta)));
         let dir = root
             .join(day.year().to_string())
             .join(format!("{:02}", day.month()))
@@ -571,9 +602,7 @@ fn now_epoch() -> i64 {
 }
 
 fn parse_ts(s: &str) -> i64 {
-    s.parse::<chrono::DateTime<chrono::Utc>>()
-        .map(|d| d.timestamp())
-        .unwrap_or(0)
+    crate::timefmt::parse_rfc3339(s).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -582,7 +611,7 @@ mod tests {
 
     /// Write a rollout file under `<home>/.codex/sessions/<today>/` and return its path.
     fn write_named_rollout(home: &Path, name: &str, lines: &str) -> PathBuf {
-        let now = Local::now();
+        let now = jiff::Zoned::now();
         let dir = home
             .join(".codex/sessions")
             .join(now.year().to_string())
@@ -620,9 +649,9 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let now = now_epoch();
         // A line whose event timestamp is 2 hours old — observed_at must reflect THAT, not now.
-        let two_hours_ago = chrono::DateTime::from_timestamp(now - 7200, 0)
+        let two_hours_ago = jiff::Timestamp::from_second(now - 7200)
             .unwrap()
-            .to_rfc3339();
+            .to_string();
         write_rollout(
             home.path(),
             &token_count_line(Some(&two_hours_ago), now + 3600, now + 86400),
@@ -722,7 +751,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let now = now_epoch();
         let line = serde_json::json!({
-            "timestamp": chrono::DateTime::from_timestamp(now - 30, 0).unwrap().to_rfc3339(),
+            "timestamp": jiff::Timestamp::from_second(now - 30).unwrap().to_string(),
             "type": "event_msg",
             "payload": {
                 "type": "token_count",
@@ -803,6 +832,43 @@ mod tests {
         }
     }
 
+    /// The probe asks for one period to read response headers. It must not load the user's hooks,
+    /// CLAUDE.md or tool definitions (~100 KB of request), and the prompt must stay the last
+    /// argument: `--tools` takes a list and would swallow a positional that followed it.
+    #[test]
+    fn probe_child_loads_no_user_settings_or_tools_and_keeps_its_prompt() {
+        let cmd = super::probe_command();
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let value_of = |flag: &str| {
+            let at = args.iter().position(|a| a == flag).unwrap_or_else(|| {
+                panic!("{flag} missing from {args:?}");
+            });
+            args[at + 1].clone()
+        };
+        assert_eq!(value_of("--tools"), "");
+        assert_eq!(value_of("--setting-sources"), "");
+        assert_eq!(args.last().map(String::as_str), Some("."));
+    }
+
+    /// The probe reads response headers only: no MCP servers, tools, CLAUDE.md files or saved
+    /// transcript may ride along on the user's subscription.
+    #[test]
+    fn probe_turn_is_lean() {
+        let cmd = super::probe_command();
+        let args: Vec<&str> = cmd.get_args().filter_map(|a| a.to_str()).collect();
+        for flag in ["--strict-mcp-config", "--no-session-persistence"] {
+            assert!(args.contains(&flag), "{flag} missing from {args:?}");
+        }
+        let tools = args.iter().position(|a| *a == "--tools").expect("--tools");
+        assert_eq!(args[tools + 1], "", "built-in tools must be off");
+        assert!(cmd
+            .get_envs()
+            .any(|(k, v)| k == "CLAUDE_CODE_DISABLE_CLAUDE_MDS" && v.is_some()));
+    }
+
     /// A probe running in the project directory is what made `claude` load the project's .mcp.json
     /// and spawn the forge grandchild that poisoned the store.
     #[test]
@@ -822,9 +888,9 @@ mod tests {
     }
 
     fn claude_line(secs_ago: i64, inp: u64, out: u64) -> String {
-        let ts = chrono::DateTime::from_timestamp(now_epoch() - secs_ago, 0)
+        let ts = jiff::Timestamp::from_second(now_epoch() - secs_ago)
             .unwrap()
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            .to_string();
         format!(
             r#"{{"type":"assistant","timestamp":"{ts}","message":{{"usage":{{"input_tokens":{inp},"output_tokens":{out}}}}}}}"#
         ) + "\n"
@@ -894,5 +960,23 @@ mod tests {
         let mut stats = BridgeStats::default();
         fetch_claude(&mut stats, home.path());
         assert_eq!((stats.claude_weekly_in, stats.claude_weekly_out), (7, 3));
+    }
+}
+
+#[cfg(test)]
+mod time_pins {
+    use super::*;
+
+    #[test]
+    fn rollout_timestamps_parse_to_epoch_seconds_and_garbage_is_zero() {
+        assert_eq!(parse_ts("2023-11-14T22:13:20Z"), 1_700_000_000);
+        assert_eq!(parse_ts("2023-11-14T22:13:20.999Z"), 1_700_000_000);
+        assert_eq!(parse_ts("2023-11-14T23:13:20+01:00"), 1_700_000_000);
+        assert_eq!(
+            parse_ts("2023-11-14T22:13:20.123456789+00:00"),
+            1_700_000_000
+        );
+        assert_eq!(parse_ts("not a time"), 0);
+        assert_eq!(parse_ts(""), 0);
     }
 }

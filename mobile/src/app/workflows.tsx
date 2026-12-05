@@ -1,6 +1,6 @@
 // Machined Workflows library ("D Workflow Library" L649-666 / "M Workflows" L228-253): definition
 // cards (name, description, phase chips, typed argument fields, Run button, run-history strip) for
-// every workflow `.forge/workflows/` exposes. Reachable from Settings, not scoped to a live
+// every workflow `.forge/workflows/` exposes. Reachable from Settings (Forge list + rail), not scoped to a live
 // session, so there is no active-run pill here.
 //
 // Running a workflow hands its `/workflow run <name> [args]` command to a brand-new session via
@@ -19,13 +19,14 @@ import React, { useCallback, useState } from "react";
 import { ActivityIndicator, RefreshControl, StyleSheet, Text, View } from "react-native";
 
 import { DesktopDrillDown } from "../components/fleet/DesktopDrillDown";
-import { BackLink } from "../components/ds/BackLink";
+import { PageHeader } from "../components/ds/PageHeader";
 import { Button } from "../components/ds/Button";
 import { EmptyState } from "../components/ds/EmptyState";
 import { Input } from "../components/ds/Input";
 import { Screen } from "../components/ds/Screen";
 import type { WorkflowArg, WorkflowRow, WorkflowRun } from "../lib/api";
 import { useWorkflows } from "../lib/queries";
+import { SettingsShell } from "./(tabs)/settings";
 import { useTokens } from "../theme/ThemeProvider";
 import { radii, space } from "../theme/tokens";
 import { formatCost, formatRelativeTime, monoFamily, tabularNums, type as typeScale } from "../theme/typography";
@@ -248,14 +249,11 @@ function WorkflowsScreenBody() {
       refreshControl={<RefreshControl refreshing={pull.refreshing} onRefresh={pull.onRefresh} />}
       contentContainerStyle={styles.content}
     >
-      <BackLink />
-      <View style={styles.headerRow}>
-        <Text style={[typeScale.title, { color: tokens.ink }]}>Workflows</Text>
-        <Text style={[typeScale.monoMeta, { color: tokens.ink4 }]}>.forge/workflows/</Text>
-      </View>
-      <Text style={[typeScale.sub, { color: tokens.ink3 }]}>
-        Saved multi-agent runs. Running one starts a new session with the run as its first prompt.
-      </Text>
+      <PageHeader
+        title="Workflows"
+        titleMeta={<Text style={[typeScale.monoMeta, { color: tokens.ink4 }]}>.forge/workflows/</Text>}
+        subtitle="Saved multi-agent runs. Running one starts a new session with the run as its first prompt."
+      />
 
       {query.isLoading ? (
         <View style={styles.loading}>
@@ -289,13 +287,15 @@ function WorkflowsScreenBody() {
 export default function WorkflowsScreen() {
   return (
     <DesktopDrillDown>
-      <WorkflowsScreenBody />
+      <SettingsShell active="workflows">
+        <WorkflowsScreenBody />
+      </SettingsShell>
     </DesktopDrillDown>
   );
 }
 
 const styles = StyleSheet.create({
-  content: { paddingTop: space.space12, paddingBottom: space.space32, gap: space.space8, width: "100%", maxWidth: 1000, alignSelf: "center" },
+  content: { paddingTop: space.space12, paddingBottom: space.space32, gap: space.space8 },
   headerRow: { flexDirection: "row", alignItems: "baseline", gap: space.space8 },
   loading: { alignItems: "center", justifyContent: "center", padding: space.space32, gap: space.space12 },
   grid: { marginTop: space.space12, gap: space.space16 },

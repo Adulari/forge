@@ -5,7 +5,8 @@
 // App Store reviewer with no daemon running — explains what Forge is with a bundled,
 // no-network "how it works" note before any pairing UI. QR scan is the primary path
 // (native camera / web "scan on your phone" hint via the `QRScan.native`/`.web` Metro
-// split); a mono URL field covers paste + manual entry; `?url=` deep links prefill it.
+// split); the "other ways" sheet covers paste, a photo of the code and manual entry; `?url=` deep links and
+// `#token=` page loads go to the same confirm card (sanitised host, cleartext warning) before connecting.
 import { router, useLocalSearchParams } from "expo-router";
 import { Flame, X } from "lucide-react-native";
 import React, { useCallback, useEffect, useRef, useState } from "react";
@@ -15,16 +16,22 @@ import Svg, { Path } from "react-native-svg";
 import { EntitlementBadge } from "../components/anywhere/EntitlementBadge";
 import { Banner } from "../components/ds/Banner";
 import { Button } from "../components/ds/Button";
-import { Card } from "../components/ds/Card";
 import { IconButton } from "../components/ds/IconButton";
-import { Input } from "../components/ds/Input";
 import { Screen } from "../components/ds/Screen";
 import { StatusDot } from "../components/ds/StatusDot";
 import { useToast } from "../components/ds/ToastHost";
+import { ConfirmTargetCard } from "../components/pairing/ConfirmTargetCard";
+import { InstallHint } from "../components/pairing/InstallHint";
+import { NearbyHosts } from "../components/pairing/NearbyHosts";
+import { AddMachineSheet } from "../components/pairing/AddMachineSheet";
+import { OtherWaysSheet, type ManualPrefill } from "../components/pairing/OtherWaysSheet";
 import { QRScan } from "../components/pairing/QRScan";
 import { useAnywhere, useAnywhereHosts } from "../lib/anywhere/store";
 import { type ConnectTestState, parseConnectUrl, useAuth } from "../lib/auth";
+import { describeConnectTarget, type ConnectTarget } from "../lib/connectUrl";
+import { readPairingFromLocation, stripPairingFromLocation } from "../lib/pairingLocation";
 import {
+  desktopConnectUrl,
   detectForgeServe,
   resolveDesktopConnection,
   forgeBinaryAvailable,
@@ -46,8 +53,10 @@ import { useBreakpoint } from "../theme/useBreakpoint";
 // ARCHITECTURE §3) — this is not app-fixable, so it must always be shown in full.
 const STATE_COPY: Record<Exclude<ConnectTestState, "idle" | "testing" | "ok">, string> = {
   "bad-token": "pairing invalid — re-scan the qr code or re-copy the connect url from `forge serve`.",
+  "cert-changed":
+    "this server's certificate changed since it was paired, so it may be a different machine. if you replaced it on purpose, re-pair: run `forge serve pair` on the host and scan the new code.",
   unreachable:
-    "server unreachable — is `forge serve` running? default `--lan` uses a self-signed certificate that native networking, browsers, and Tauri's WebView all reject. use `--anywhere` for a public tunnel with real TLS, or `--local` plus Tailscale/VPN to reach it directly.",
+    "server unreachable — is `forge serve` running and on the same network? a link from `forge serve` pins its self-signed certificate on desktop; on phones use `--tailscale` or `--tunnel` for a certificate every device trusts, or `--local` plus a VPN.",
   "server-error": "the server returned an error — check the `forge serve` logs on the host.",
 };
 
@@ -110,23 +119,45 @@ export default function ConnectScreen() {
   // the active connection out from under the user (see attemptConnect below).
   const canClose = router.canGoBack();
 
-  const [url, setUrl] = useState("");
+  const [otherOpen, setOtherOpen] = useState(false);
+  const [addMachineOpen, setAddMachineOpen] = useState(false);
+  const [prefill, setPrefill] = useState<ManualPrefill | null>(null);
+  const [confirm, setConfirm] = useState<{ candidate: string; target: ConnectTarget } | null>(null);
   const [scanEnabled, setScanEnabled] = useState(false);
   const [testState, setTestState] = useState<ConnectTestState>("idle");
   const [formatError, setFormatError] = useState<string | null>(null);
+
+  const busy = testState === "testing";
+
+  const requestConnect = useCallback((candidate: string) => {
+    setOtherOpen(false);
+    setTestState("idle");
+    const parsed = parseConnectUrl(candidate);
+    if (!parsed) {
+      setConfirm(null);
+      setFormatError(
+        "that doesn't look like a forge connect url — paste it exactly as `forge serve` printed it, or scan its qr code.",
+      );
+      return;
+    }
+    setFormatError(null);
+    setConfirm({ candidate, target: describeConnectTarget(parsed, isTauri) });
+  }, []);
 
   useEffect(() => {
     const raw = params.url;
     if (typeof raw !== "string" || raw.length === 0) return;
     if (lastAppliedUrl.current === raw) return;
     lastAppliedUrl.current = raw;
-    setUrl(decodeParam(raw));
-    // A fresh deep link supersedes whatever the previous attempt on this screen left behind.
-    setTestState("idle");
-    setFormatError(null);
-  }, [params.url]);
+    requestConnect(decodeParam(raw));
+  }, [params.url, requestConnect]);
 
-  const busy = testState === "testing";
+  useEffect(() => {
+    const fromLocation = readPairingFromLocation();
+    if (!fromLocation) return;
+    stripPairingFromLocation();
+    requestConnect(fromLocation);
+  }, [requestConnect]);
 
   const onClose = useCallback(() => goBackOr("/(tabs)/settings"), []);
 
@@ -145,7 +176,7 @@ export default function ConnectScreen() {
       setTestState("testing");
       let result: ConnectTestState;
       try {
-        result = await testConnection(parsed.baseUrl);
+        result = await testConnection(parsed.baseUrl, parsed.fingerprint);
       } catch {
         result = "unreachable";
       }
@@ -160,6 +191,7 @@ export default function ConnectScreen() {
           const added = await addServer(candidate, { setActive: !additional });
           if (attempt !== attemptRef.current) return;
           haptics.pairSuccess();
+          stripPairingFromLocation();
           if (additional) {
             toast.show(`added ${added.name}`, { tone: "success" });
             goBackOr("/(tabs)/settings");
@@ -199,7 +231,7 @@ export default function ConnectScreen() {
       switch (plan.kind) {
         case "connect":
           setDesktopState({ kind: "idle" });
-          void attemptConnect(plan.state.base_url);
+          void attemptConnect(desktopConnectUrl(plan.state));
           return;
         case "confirm-lan":
           setDesktopState({ kind: "found-lan", state: plan.state });
@@ -212,7 +244,7 @@ export default function ConnectScreen() {
                   kind: "start-failed",
                   message:
                     plan.message ??
-                    "forge serve didn't come up within 15s — check the terminal it prints to, or paste the connect url manually below.",
+                    "forge serve didn't come up within 15s — check the terminal it prints to, or use other ways to connect.",
                 },
           );
       }
@@ -227,7 +259,7 @@ export default function ConnectScreen() {
     // Hand off to the same test/add/navigate flow the manual field and QR scan use — the card's
     // own job ends here, the status banner below takes over.
     setDesktopState({ kind: "idle" });
-    void attemptConnect(desktopState.state.base_url);
+    void attemptConnect(desktopConnectUrl(desktopState.state));
   }, [desktopState, attemptConnect]);
 
   const onStartServerPress = useCallback(async () => {
@@ -243,23 +275,27 @@ export default function ConnectScreen() {
       setDesktopState({
         kind: "start-failed",
         message:
-          "forge serve didn't come up within 15s — check the terminal it prints to, or paste the connect url manually below.",
+          "forge serve didn't come up within 15s — check the terminal it prints to, or use other ways to connect.",
       });
       return;
     }
     setDesktopState({ kind: "idle" });
-    void attemptConnect(found.base_url);
+    void attemptConnect(desktopConnectUrl(found));
   }, [attemptConnect]);
 
-  const onScanned = useCallback(
-    (data: string) => {
-      setUrl(data);
-      attemptConnect(data);
-    },
-    [attemptConnect],
-  );
+  const onScanned = useCallback((data: string) => requestConnect(data), [requestConnect]);
 
-  const onConnectPress = () => attemptConnect(url);
+  const onConfirm = useCallback(() => {
+    if (!confirm) return;
+    const { candidate } = confirm;
+    setConfirm(null);
+    void attemptConnect(candidate);
+  }, [confirm, attemptConnect]);
+
+  const onCancelConfirm = useCallback(() => {
+    setConfirm(null);
+    setScanEnabled(false);
+  }, []);
 
   return (
     <Screen
@@ -314,8 +350,8 @@ export default function ConnectScreen() {
 
       {desktopState.kind === "found-lan" ? (
         <Text style={[typeScale.sub, styles.autoHint, { color: tokens.ink2 }]}>
-          forge is running on this machine over <Text style={{ fontWeight: "600" }}>--lan</Text>, but its
-          self-signed certificate isn&apos;t trusted here — restart it with{" "}
+          forge is running on this machine over <Text style={{ fontWeight: "600" }}>--lan</Text>, but this
+          app couldn&apos;t read its certificate — restart it with{" "}
           <Text style={{ fontWeight: "600" }}>forge serve --local</Text> or{" "}
           <Text style={{ fontWeight: "600" }}>forge serve --anywhere</Text> to connect from this app.
         </Text>
@@ -342,56 +378,61 @@ export default function ConnectScreen() {
         </View>
       ) : null}
 
-      <View style={[styles.qrWrap, !isCompact && styles.qrWrapWide]}>
-        {/* D/M Connect: "Scan QR code" is the primary CTA (not a text link) — the camera-off
-            privacy note ("Camera stays off until you choose to scan.") already renders inside
-            QRScan itself while `enabled` is false, so it isn't duplicated here. */}
-        <Button
-          label={scanEnabled ? "Stop scanning" : "Scan QR code"}
-          variant={scanEnabled ? "secondary" : "primary"}
-          onPress={() => setScanEnabled((enabled) => !enabled)}
-          fullWidth
-          accessibilityLabel={scanEnabled ? "Stop scanning" : "Scan QR code"}
-        />
-        <QRScan onScanned={onScanned} enabled={scanEnabled} paused={busy} />
-      </View>
+      {confirm ? (
+        <View style={[styles.qrWrap, !isCompact && styles.qrWrapWide]}>
+          <ConfirmTargetCard target={confirm.target} busy={busy} onConnect={onConfirm} onCancel={onCancelConfirm} />
+        </View>
+      ) : (
+        <View style={[styles.qrWrap, !isCompact && styles.qrWrapWide]}>
+          <Button
+            label={scanEnabled ? "Stop scanning" : "Scan pairing code"}
+            variant={scanEnabled ? "secondary" : "primary"}
+            onPress={() => setScanEnabled((enabled) => !enabled)}
+            fullWidth
+            accessibilityLabel={scanEnabled ? "Stop scanning" : "Scan pairing code"}
+          />
+          <QRScan onScanned={onScanned} enabled={scanEnabled} paused={busy} />
+          <Button
+            label="Other ways to connect"
+            variant="ghost"
+            onPress={() => setOtherOpen(true)}
+            disabled={busy}
+            fullWidth
+            accessibilityLabel="Other ways to connect"
+          />
+          {formatError ? <Banner tone="danger" message={formatError} /> : null}
+        </View>
+      )}
 
-      <View style={[styles.urlBlock, !isCompact && styles.urlBlockWide]}>
-        <Input
-          label="Connect URL"
-          mono
-          value={url}
-          onChangeText={(t) => {
-            setUrl(t.trimStart());
-            setFormatError(null);
-            setTestState("idle");
-          }}
-          placeholder="connect://host:7420/<token>"
-          autoCapitalize="none"
-          autoCorrect={false}
-          returnKeyType="go"
-          editable={!busy}
-          onSubmitEditing={onConnectPress}
-          error={formatError ?? undefined}
-        />
-        <Button
-          label={busy ? "Connecting…" : "Connect"}
-          onPress={onConnectPress}
-          loading={busy}
-          disabled={busy || url.trim().length === 0}
-          fullWidth
-          style={styles.connectButton}
-        />
-      </View>
+      <NearbyHosts
+        onPick={(host) => {
+          setPrefill({ host: host.host, port: String(host.port) });
+          setOtherOpen(true);
+        }}
+      />
 
-      <Card variant="feature" style={styles.gapCard}>
-        <Text style={[typeScale.heading, { color: tokens.ink }]}>Connect from anywhere</Text>
-        <Text style={[typeScale.sub, { color: tokens.ink2 }]}>Forge Anywhere adds managed, end-to-end encrypted access and sync. Direct, LAN, and your own tunnels remain free.</Text>
-        <Button label="Set up Forge Anywhere" variant="secondary" onPress={() => router.push("/anywhere")} fullWidth />
-      </Card>
+      <OtherWaysSheet visible={otherOpen} onClose={() => setOtherOpen(false)} onSubmit={requestConnect} prefill={prefill} />
+
+      <InstallHint />
+
+      {servers.length > 0 ? (
+        <View style={[styles.qrWrap, !isCompact && styles.qrWrapWide]}>
+          <Button
+            label="Add a machine over SSH"
+            variant="ghost"
+            onPress={() => setAddMachineOpen(true)}
+            disabled={busy}
+            fullWidth
+            accessibilityLabel="Add a machine over SSH"
+          />
+          <AddMachineSheet visible={addMachineOpen} onClose={() => setAddMachineOpen(false)} />
+        </View>
+      ) : null}
 
       {testState !== "idle" && testState !== "testing" && testState !== "ok" ? (
-        <Banner tone="danger" message={STATE_COPY[testState]} />
+        <View style={[styles.qrWrap, !isCompact && styles.qrWrapWide]}>
+          <Banner tone="danger" message={STATE_COPY[testState]} />
+        </View>
       ) : null}
 
       {testState === "ok" ? (
@@ -406,7 +447,8 @@ export default function ConnectScreen() {
       <View style={styles.anywhereSection}>
         <Text style={[typeScale.section, { color: tokens.ink4 }]}>anywhere</Text>
         <Text style={[typeScale.sub, styles.anywhereDescription, { color: tokens.ink2 }]}>
-          Optional managed encrypted relay. Leave your desk without leaving your session.
+          Optional managed encrypted relay. Leave your desk without leaving your session; Direct, LAN,
+          and your own tunnels stay free.
         </Text>
 
         {anywhereSignedIn && anywhereAccount ? (
@@ -494,10 +536,6 @@ const styles = StyleSheet.create({
   autoBlock: { gap: space.space8, maxWidth: 480, width: "100%" },
   qrWrap: { alignItems: "center", gap: space.space12, width: "100%" },
   qrWrapWide: { maxWidth: 480 },
-  urlBlock: { gap: space.space4, width: "100%" },
-  urlBlockWide: { maxWidth: 480 },
-  connectButton: { marginTop: space.space8 },
-  gapCard: { maxWidth: 480, width: "100%" },
   successText: { textAlign: "center" },
   anywhereSection: { gap: space.space4, maxWidth: 480, width: "100%" },
   anywhereDescription: { marginBottom: space.space4 },

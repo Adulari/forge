@@ -4,7 +4,9 @@ name: release-cache-keepalive
 # further apart than that, so the hosted release legs (the critical path of release.yml) kept
 # starting from nothing: with a warm cache Windows builds in ~13 min and x86_64 macOS in ~6, cold
 # they take ~20 and ~15. This restores the three caches every few days, restore-only, so release.yml
-# always finds them. It uses the exact rust-cache inputs release.yml uses; keep the two in step.
+# always finds them. It uses the exact rust-cache inputs release.yml uses; keep the two in step. On
+# a dependency change the exact key misses and the newest entry is restored as a prefix fallback,
+# which still counts as an access, so the entry survives until release.yml saves a fresh one.
 on:
   schedule:
     - cron: "23 5 */3 * *"
@@ -42,9 +44,8 @@ jobs:
           toolchain: ${{ steps.toolchain.outputs.channel }}
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266
         with:
           key: ${{ matrix.target }}-${{ steps.toolchain.outputs.channel }}
           add-job-id-key: false
-          add-rust-environment-hash-key: false
           save-if: false

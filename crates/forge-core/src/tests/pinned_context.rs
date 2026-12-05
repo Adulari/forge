@@ -17,16 +17,16 @@ fn summary() -> String {
 /// Records every main-loop request. Answers the summarizer with a well-formed summary, and a
 /// scripted first reply with tool calls when `first_calls` is set.
 #[derive(Default)]
-struct Recorder {
-    requests: Mutex<Vec<Vec<Message>>>,
-    first_calls: Mutex<Vec<forge_types::ToolCall>>,
+pub(super) struct Recorder {
+    pub(super) requests: Mutex<Vec<Vec<Message>>>,
+    pub(super) first_calls: Mutex<Vec<forge_types::ToolCall>>,
 }
 
 impl Recorder {
-    fn requests(&self) -> Vec<Vec<Message>> {
+    pub(super) fn requests(&self) -> Vec<Vec<Message>> {
         self.requests.lock().unwrap().clone()
     }
-    fn last(&self) -> Vec<Message> {
+    pub(super) fn last(&self) -> Vec<Message> {
         self.requests().pop().expect("a request was made")
     }
 }
@@ -87,7 +87,7 @@ impl Provider for Recorder {
     }
 }
 
-fn workspace(agents_md: Option<&str>) -> std::path::PathBuf {
+pub(super) fn workspace(agents_md: Option<&str>) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("forge-pinned-{}", forge_types::new_id()));
     std::fs::create_dir_all(&dir).unwrap();
     if let Some(body) = agents_md {
@@ -96,7 +96,7 @@ fn workspace(agents_md: Option<&str>) -> std::path::PathBuf {
     dir
 }
 
-fn quiet_config() -> Config {
+pub(super) fn quiet_config() -> Config {
     let mut config = Config::default();
     config.mesh.rate_limit_wait_secs = 0;
     config.mesh.auto_memory = false;
@@ -113,7 +113,7 @@ fn router() -> Arc<FixedRouter> {
     })
 }
 
-fn start(
+pub(super) fn start(
     store: &Arc<Store>,
     dir: &std::path::Path,
     provider: &Arc<Recorder>,
@@ -664,6 +664,40 @@ async fn a_stored_memory_message_keeps_the_recalled_memories_out_of_the_block() 
         session.pinned_context_message(None).is_none(),
         "the session already carries its memories as a stored message"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn the_recall_embedding_starts_before_routing_only_when_there_is_something_to_recall() {
+    let dir = workspace(None);
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let provider = Arc::new(Recorder::default());
+    let mut config = quiet_config();
+    config.mesh.auto_memory = true;
+    config.lattice.embeddings.enabled = false;
+    let mut session = start(&store, &dir, &provider, config);
+    session.prefetch_recall_embedding("how do we deploy?");
+    assert!(
+        session.pinned.recall_prefetch.is_none(),
+        "an empty memory store has nothing to recall, so nothing is embedded"
+    );
+
+    store
+        .add_memory(
+            &memory_scope_at(session.workspace.root()),
+            "fact",
+            "DEPLOYFACT deploys go through the blue cluster",
+            "s0",
+        )
+        .unwrap();
+    session.prefetch_recall_embedding("how do we deploy?");
+    assert!(session.pinned.recall_prefetch.is_some());
+    session.run_turn("how do we deploy?").await.unwrap();
+    assert!(
+        session.pinned.recall_prefetch.is_none(),
+        "the recall consumed the embedding started before routing"
+    );
+    assert_eq!(holding(&provider.last(), "DEPLOYFACT"), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

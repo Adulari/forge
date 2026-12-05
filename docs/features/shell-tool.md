@@ -112,7 +112,9 @@ When a background job exits, the model is told through a user-role message
 turn and the model must see it (`crates/forge-core/src/job_wake.rs`). That message is not the
 person's; every surface recognises it with `forge_types::parse_job_notices` and shows a harness
 notice instead of a "you" row: in the TUI (live, mid-turn, resume) one `⚙ job 3429249 ✓ exited 0 ·
-<cmd>` line per job (`✗` for a non-zero exit) with the last four log lines dim underneath; headless
+<cmd>` line per job (`✗` for a non-zero exit; the command without a leading `exec` and with the
+home directory as `~`) with the last four log lines underneath, a step fainter than the notice so
+they are not read as the assistant's text; headless
 prints the same lines; the remote history API tags the row `kind: "job_notice"` (the stored role
 stays `user`) and live remote rows carry `kind: "job_notice"` with `meta` `ok`/`failed`/`tail`;
 the web app and mobile render it as dim system output. A prompt that merely mentions a notice
@@ -399,8 +401,12 @@ full output in scrollback independent of the model budget.
   2. **A log file and on-disk records, not an in-memory `JobRegistry` with a ring buffer.** The
      point of a background job is that a LATER call finds it, and the failure mode being fixed was
      precisely that nothing survived the call. In-memory state dies with Forge; a ring buffer
-     silently drops the output you needed. A file under `.forge/jobs/` survives a restart, holds
-     the whole log, and can be `tail -f`'d by the human sitting next to the agent.
+     silently drops the output you needed. A file under the workspace's `jobs/` state folder (see
+     [workspace-state.md](workspace-state.md); it was `.forge/jobs/` in the project until the state
+     moved out of the user's tree) survives a restart, holds the whole log, and can be `tail -f`'d
+     by the human sitting next to the agent. `read_file` may read this workspace's job logs even
+     though they sit outside the project; jobs recorded under the old `.forge/jobs/` are still
+     listed, tailed and stopped.
   3. **Jobs are NOT killed on shutdown** (the checklist below said they would be). An emulator that
      took two minutes to boot must not die because a turn ended; that is the entire use case.
      `shell_job stop` is how a job ends, and `list` is how a later session finds one to stop.
@@ -608,7 +614,7 @@ in `forge_tools::tunnel` (`crates/forge-tools/src/tunnel.rs`); forge-cli's `remo
 - **Kill switch.** `[preview] enabled = false` refuses the action outright. It defaults to `true`
   because every expose is already approval-gated.
 - **The result warns.** The tool result says the URL is public and unauthenticated.
-- **Lifetime.** The tunnel is detached (own session, output on `.forge/jobs/<id>.tunnel.log`) so it
+- **Lifetime.** The tunnel is detached (own session, output on `<state>/jobs/<id>.tunnel.log`) so it
   survives the turn like the dev server does. Its pid, start time, port and URL are recorded under
   `"tunnel"` in the job's `<id>.json`. It is stopped when:
   - `shell_job stop` stops the job, or the job exits while the Forge that started it is running;
@@ -666,4 +672,14 @@ parallel calls for independent read-only probes, and a script file for long or r
 - Provider API keys that Forge itself injected into its process from the secret store are removed from every command the shell tool starts (plain, poll, background and PTY). Variables you exported yourself are untouched.
 - Captured output over 1 MiB keeps the first half and the last half, so the final lines of a long run survive; the middle is marked as omitted.
 - RTK output rewriting only applies where a person reads the result. A pipeline into a data consumer (`wc`, `grep -c`, `sort`, ...), a redirect, or machine-readable `git status` flags (`--porcelain`, `-s`, `-z`) run unrewritten; `| tail` and `| head` still use RTK.
-- Contradictory arguments (`command` with `commands`, `background` with `poll_until_exit_zero` or `pty`) are errors, not silently resolved.
+- A poll (`poll_until_exit_zero`) that is waiting on a background job, because its command names the job's log path or pid or the job is the only one running, stops as soon as that job ends and says how (exit code, or killed by a signal) with the last lines of its log, instead of waiting out its budget on a condition that can no longer come true.
+- Contradictory arguments (`command` with a different `commands`, `background` with `poll_until_exit_zero` or `pty`) are errors, not silently resolved. A placeholder is not a second request: `commands: []` or `null` next to `command`, a blank `command` next to a non-empty `commands`, and a one-entry `commands` that repeats `command` each mean the one command that was given. A model that has to fill in every property sends exactly those (117 `shell` calls in 52 benchmark runs on `codex-oauth::gpt-6-luna` were rejected as "both"); see [tool-argument-placeholders.md](tool-argument-placeholders.md).
+
+## Commands you type (`!command`)
+
+A composer line that starts with `!` runs through this same tool without a model call or an
+approval prompt: the workspace, sandbox, timeout and output budget are the model's, and the
+structural safety floor (`sudo`/`su`/`pkexec`, catastrophic deletes) still refuses. The output joins
+the conversation as a user message and the model responds (`[tui] respond_to_bash`). See
+[tui-interaction.md](tui-interaction.md#shell-mode-command). Code: `Session::run_user_shell` in
+`crates/forge-core/src/user_shell.rs`.

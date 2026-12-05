@@ -79,14 +79,51 @@ fn previous_message_jump_walks_user_messages_upward() {
         !app.transcript_to_prev_user(),
         "nothing above the first prompt"
     );
-    // The bar is drawn only while there is somewhere to go.
+    // At the bottom neither pill is drawn: there is nowhere to jump to, and a pill there would
+    // only cover the newest rows.
     app.transcript_to_bottom();
     let screen = screen_wh(&app, 80, 13);
-    assert!(screen.contains("Previous message"), "{screen}");
+    assert!(
+        !screen.contains("Ctrl+Home") && !screen.contains("Jump to bottom"),
+        "{screen}"
+    );
+    assert!(!app.prev_bar_hit(79 - 10, 1) && !app.jump_bar_hit(40, 7));
+    // Scrolled up, both are drawn, name their chords, and take a click.
+    app.transcript_scroll_up(2);
+    let screen = screen_wh(&app, 80, 13);
+    // The top pill quotes the message it goes to.
+    assert!(screen.contains("↑ prompt 1 · Ctrl+Home"), "{screen}");
+    assert!(screen.contains("Jump to bottom · Ctrl+End"), "{screen}");
     assert!(
         app.prev_bar_hit(79 - 10, 1),
         "the bar sits on the first row under the header"
     );
+    // Back at the bottom they are gone the same frame.
+    app.transcript_to_bottom();
+    let screen = screen_wh(&app, 80, 13);
+    assert!(!screen.contains("Ctrl+Home"), "{screen}");
+}
+
+#[test]
+fn the_pills_shorten_on_a_narrow_terminal_and_never_cover_the_whole_row() {
+    let mut app = App {
+        fullscreen: true,
+        ..Default::default()
+    };
+    for i in 0..4 {
+        app.submit_user(&format!("prompt {i}"));
+        app.apply(PresenterEvent::AssistantText("a b c d".into()));
+        let _ = app.drain_flush();
+    }
+    app.transcript_to_bottom();
+    let _ = screen_wh(&app, 24, 13);
+    app.transcript_scroll_up(3);
+    let screen = screen_rows(&app, 24, 13);
+    assert!(
+        screen.iter().any(|r| r.contains("↑ Ctrl+Home")),
+        "the short label: {screen:#?}"
+    );
+    assert!(!screen.iter().any(|r| r.contains("Previous message")));
 }
 
 #[test]
@@ -468,6 +505,75 @@ fn model_search_shows_one_indicator_and_clears_on_output() {
         "indicator cleared once output begins"
     );
     assert!(!screen(&app).contains("Finding a model"));
+}
+
+#[test]
+fn a_provider_outage_shows_its_times_in_the_status_bar_and_clears_on_recovery() {
+    let mut app = App {
+        busy: true,
+        ..Default::default()
+    };
+    app.apply(PresenterEvent::ProviderOutage {
+        model: "inferhub::deepseek-v4.1-flash".into(),
+        since: 1_762_420_680,
+        next_try: 1_762_422_180,
+        attempt: 3,
+        until: 1_762_449_480,
+        reason: "503 no_capacity".into(),
+    });
+    let line = app.provider_outage.as_ref().unwrap().status_line();
+    assert!(
+        line.starts_with("inferhub down since ") && line.ends_with(" · Esc stops"),
+        "{line}"
+    );
+    assert!(
+        line.contains(" · next try ") && line.contains(" · until "),
+        "{line}"
+    );
+    assert!(
+        screen(&app).contains("inferhub down since"),
+        "{}",
+        screen(&app)
+    );
+    assert_eq!(app.remote_snapshot().activity, "provider down — waiting");
+    // The core re-sends the request next, which raises the ordinary retry indicator: the outage
+    // line must stay on top of it.
+    app.apply(PresenterEvent::ModelSearch {
+        model: "inferhub::deepseek-v4.1-flash".into(),
+        retrying: true,
+    });
+    assert!(screen(&app).contains("inferhub down since"));
+
+    app.apply(PresenterEvent::ProviderRecovered {
+        model: "inferhub::deepseek-v4.1-flash".into(),
+        down_secs: 15_000,
+    });
+    assert!(app.provider_outage.is_none());
+    assert!(!screen(&app).contains("down since"));
+}
+
+#[test]
+fn an_outage_also_clears_when_the_turn_ends_or_output_arrives() {
+    for ending in [
+        PresenterEvent::AssistantDelta("hi".into()),
+        PresenterEvent::Done {
+            final_text: String::new(),
+            stop_reason: forge_types::StopReason::Interrupted,
+        },
+    ] {
+        let mut app = App::default();
+        app.apply(PresenterEvent::ProviderOutage {
+            model: "inferhub::flash".into(),
+            since: 1,
+            next_try: 2,
+            attempt: 1,
+            until: 3,
+            reason: "unreachable".into(),
+        });
+        assert!(app.provider_outage.is_some());
+        app.apply(ending);
+        assert!(app.provider_outage.is_none());
+    }
 }
 
 #[test]
@@ -952,11 +1058,11 @@ fn a_turn_has_one_label_a_rail_on_every_row_and_a_footer() {
     );
     let label = rows.iter().find(|r| r.contains("✦ forge")).unwrap();
     assert!(
-        label.contains("llama3.2 · trivial") && !label.contains("ollama::"),
+        label.contains("llama3.2 · simple") && !label.contains("ollama::"),
         "the routed model sits on the label: {label}"
     );
     assert!(
-        label.trim_end().ends_with("trivial"),
+        label.trim_end().ends_with("simple"),
         "right-aligned: {label}"
     );
     for r in rows.iter().skip_while(|r| !r.contains("✦ forge")) {
@@ -1068,6 +1174,21 @@ fn errors_show_a_next_step_when_a_fix_is_known() {
 }
 
 #[test]
+fn an_error_that_already_says_what_to_run_gets_no_next_line() {
+    let mut app = App::default();
+    app.apply(PresenterEvent::Error(
+        "turn failed: model 'x' isn't available (not available on this account). Run /model to pick another."
+            .into(),
+    ));
+    let rows = rows_of(&mut app).join(" ");
+    assert!(
+        !rows.contains("Next:"),
+        "the line is its own next step: {rows}"
+    );
+    assert!(rows.contains("/model to pick another."), "{rows}");
+}
+
+#[test]
 fn the_bridge_notice_prints_once_per_session() {
     let mut app = App::default();
     let msg = "CLI-bridge runs your locally-installed claude/codex; Forge never sees your login.";
@@ -1078,6 +1199,28 @@ fn the_bridge_notice_prints_once_per_session() {
     assert!(
         text.contains("· CLI bridge"),
         "information, not a warning: {text}"
+    );
+}
+
+#[test]
+fn the_bridge_notice_is_a_single_row_where_a_real_terminal_is_wide() {
+    let mut app = App {
+        fullscreen: true,
+        ..Default::default()
+    };
+    app.apply(PresenterEvent::Warning(
+        "CLI-bridge runs your locally-installed claude/codex; Forge never sees your login.".into(),
+    ));
+    let lines = app.drain_flush();
+    assert_eq!(lines.len(), 1, "one line, not a line and a path: {lines:?}");
+    let width: usize = lines[0]
+        .spans
+        .iter()
+        .map(|s| unicode_width::UnicodeWidthStr::width(s.content.as_ref()))
+        .sum();
+    assert!(
+        width <= 100,
+        "fits one row of a 100-column terminal: {width}"
     );
 }
 
@@ -1480,4 +1623,22 @@ fn a_call_still_running_when_the_turn_ends_stops_spinning() {
     });
     done(&mut app);
     assert!(app.tool_cards.is_empty());
+}
+
+#[test]
+fn a_pinned_models_answer_label_names_the_model_and_no_tier() {
+    let text = |tier: &str| -> String {
+        crate::app::lines::turn::assistant_label(Some("claude-cli::haiku"), tier)
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect()
+    };
+    assert!(
+        text("pinned").contains("claude-cli::haiku"),
+        "{}",
+        text("pinned")
+    );
+    assert!(!text("pinned").contains("your pick"), "{}", text("pinned"));
+    assert!(text("trivial").contains("simple"), "{}", text("trivial"));
 }

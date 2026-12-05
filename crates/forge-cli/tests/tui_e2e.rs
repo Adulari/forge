@@ -150,7 +150,9 @@ fn drive_pty_env(script: &[(&str, u64)], env: &[(&str, &str)]) -> (bool, String)
                     Instant::now() < deadline,
                     "timed out waiting for {marker:?}"
                 );
-                thread::sleep(Duration::from_millis(50));
+                // Tight: a step that must land the instant a marker renders (Esc as an answer
+                // ends) is lost to a 50 ms poll, which always arrives after the turn has settled.
+                thread::sleep(Duration::from_millis(2));
             }
         } else {
             send(keys);
@@ -303,7 +305,7 @@ fn tui_esc_sends_a_queued_prompt_the_turn_already_absorbed() {
     // mock then "thinks" for 3s before answering it. Esc lands inside that pause: the absorbed
     // prompt was never answered, so the interrupt must send it as the next turn. Before the fix
     // this printed "stopped responding" and the prompt was never answered.
-    let wait_steer = format!("{WAIT_FOR}steer");
+    let wait_steer = format!("{WAIT_FOR}you · follow-up");
     let (clean, plain) = drive_pty_env(
         &[
             ("hello\r", 1000),
@@ -318,21 +320,110 @@ fn tui_esc_sends_a_queued_prompt_the_turn_already_absorbed() {
     assert!(clean, "clean exit: {plain}");
     assert!(!plain.to_lowercase().contains("panic"), "no panic: {plain}");
     assert!(
-        plain.contains("queued (1 pending)"),
-        "queued mid-turn: {plain}"
+        plain.contains("1 queued"),
+        "the queue band showed the prompt mid-turn: {plain}"
+    );
+    assert!(
+        plain.contains("followup marker"),
+        "the band listed the queued text itself: {plain}"
     );
     // The notice reads `▲ interrupted — …` since the transcript re-glyphs legacy `⏹` notes.
     let first_esc = plain
         .find("interrupted — continuing")
         .expect("the first Esc interrupted the turn");
     assert!(
-        plain[..first_esc].contains("steer"),
+        plain[..first_esc].contains("you · follow-up"),
         "the turn absorbed the prompt before Esc (the case that used to stop): {plain}"
     );
     assert!(
         plain[first_esc..].starts_with("interrupted — continuing with the next queued prompt"),
         "Esc must send the absorbed prompt, not stop: {}",
         &plain[first_esc..]
+    );
+}
+
+#[test]
+#[ignore = "needs a DSR-answering pty; run locally with --ignored"]
+fn tui_esc_during_a_turn_says_what_to_do_next() {
+    // The old notice, "interrupted — stopped responding", read like a hang. After a real
+    // interrupt the person is told what happened and what comes next.
+    let (clean, plain) = drive_pty_env(
+        &[("hello\r", 1000), ("\x1b", 600), ("/quit\r", 600)],
+        &[("FORGE_MOCK_STREAM_DELAY_MS", "500")],
+    );
+    assert!(clean, "clean exit: {plain}");
+    assert!(
+        plain.contains("Interrupted. Type what to do instead."),
+        "the interrupt notice says what to do next: {plain}"
+    );
+    assert!(
+        !plain.contains("stopped responding"),
+        "no hang-sounding wording: {plain}"
+    );
+}
+
+#[test]
+#[ignore = "needs a DSR-answering pty; run locally with --ignored"]
+fn tui_esc_the_instant_an_answer_finishes_never_reports_an_interruption() {
+    // The race: the turn's last events and its done signal are still queued when Esc arrives, and
+    // the loop used to treat that Esc as an interrupt. It threw the queued events away and printed
+    // an interruption under an answer whose result row was already on screen. Esc is sent the
+    // moment the answer's last line renders, which is inside that window; a handful of rounds,
+    // because landing in it depends on scheduling.
+    //
+    // The invariant: the turn's result row (`0.4s · ↑42 ↓18`) and an interruption notice never
+    // appear together. An Esc that lands before the result event is a real interrupt (no row ever
+    // follows); one that lands after it is no interrupt at all (no notice).
+    for round in 0..6 {
+        let (clean, plain) = drive_pty_env(
+            &[
+                ("mock:code a small question\r", 0),
+                (&format!("{WAIT_FOR}That's it."), 0),
+                ("\x1b", 900),
+                ("/quit\r", 600),
+            ],
+            &[("FORGE_MOCK_STREAM_DELAY_MS", "25")],
+        );
+        assert!(clean, "round {round}: clean exit: {plain}");
+        assert!(
+            plain.contains("That's it."),
+            "round {round}: the answer finished: {plain}"
+        );
+        assert!(
+            !(plain.contains("nterrupted") && plain.contains("· ↑42")),
+            "round {round}: Esc on a finished turn must not print an interruption: {plain}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a DSR-answering pty; run locally with --ignored"]
+fn tui_quit_prints_how_to_resume_once_something_was_said() {
+    let (clean, plain) = drive_pty(&[("say hi\r", 2500), ("/quit\r", 800)]);
+    assert!(clean, "clean exit: {plain}");
+    let hint = plain
+        .lines()
+        .find(|line| line.starts_with("Resume this session: forge chat --resume "))
+        .unwrap_or_else(|| panic!("no resume line: {plain}"));
+    let id = hint
+        .trim_start_matches("Resume this session: forge chat --resume ")
+        .split_whitespace()
+        .next()
+        .unwrap();
+    assert_eq!(id.len(), 8, "{hint}");
+    assert!(id.chars().all(|c| c.is_ascii_hexdigit()), "{hint}");
+    assert!(
+        hint.contains("\"say hi\""),
+        "the session's name follows the command: {hint}"
+    );
+    assert_eq!(plain.matches("Resume this session").count(), 1, "{plain}");
+
+    // A session where nothing was said has nothing to resume.
+    let (clean, plain) = drive_pty(&[("/quit\r", 800)]);
+    assert!(clean, "clean exit: {plain}");
+    assert!(
+        !plain.contains("Resume this session"),
+        "an empty session is not offered back: {plain}"
     );
 }
 
@@ -360,8 +451,43 @@ fn tui_btw_runs_and_compact_queues_while_a_turn_is_running() {
         "neither command was refused: {plain}"
     );
     assert!(
-        plain.contains("queued /compact"),
-        "/compact waited in the queue: {plain}"
+        plain.contains("1 queued") && plain.contains("/compact"),
+        "/compact waited in the queue, listed in the band: {plain}"
+    );
+}
+
+#[test]
+#[ignore = "needs a DSR-answering pty; run locally with --ignored"]
+fn tui_unknown_command_and_rename_mid_turn_leave_the_ui_responsive() {
+    // Paced mock so "hello" is still running when the lines are typed. A `/name` that is not a
+    // built-in used to await the session lock the running turn holds: the render loop stopped
+    // drawing and reading keys (not even Esc) until the turn ended, and for good once the turn
+    // asked the UI something. Esc must still interrupt the turn afterwards, and `/rename` must
+    // report its result while the turn is running, not when it ends.
+    let (clean, plain) = drive_pty_env(
+        &[
+            ("hello\r", 1000),
+            ("/definitely-not-a-command\r", 400),
+            ("/rename mid turn title\r", 600),
+            ("\x1b", 800),
+            ("/quit\r", 600),
+        ],
+        &[("FORGE_MOCK_STREAM_DELAY_MS", "500")],
+    );
+    assert!(clean, "clean exit: {plain}");
+    assert!(!plain.to_lowercase().contains("panic"), "no panic: {plain}");
+    let unknown = plain
+        .find("unknown command: /definitely-not-a-command")
+        .unwrap_or_else(|| panic!("the unknown command was answered: {plain}"));
+    let renamed = plain
+        .find("session renamed to “mid turn title”")
+        .unwrap_or_else(|| panic!("/rename reported its result: {plain}"));
+    let interrupted = plain
+        .find("Interrupted. Type what to do instead.")
+        .unwrap_or_else(|| panic!("Esc reached the running turn: {plain}"));
+    assert!(
+        unknown < renamed && renamed < interrupted,
+        "both lines were handled while the turn ran, before Esc stopped it: {plain}"
     );
 }
 
@@ -464,4 +590,45 @@ fn tui_ctrl_c_clears_draft_then_needs_two_presses_to_quit() {
         "draft clear noted: {plain}"
     );
     assert!(plain.contains("Ctrl+C again"), "arm hint shown: {plain}");
+}
+
+#[test]
+#[ignore = "needs a DSR-answering pty; run locally with --ignored"]
+fn tui_bang_line_runs_in_the_shell_and_the_model_responds() {
+    // `!cmd` is shell mode: the line runs through the shell tool (a `Run` card with the exit code)
+    // instead of reaching the model as text, and the model then answers the output.
+    let (clean, plain) = drive_pty(&[("!echo bang-e2e-marker\r", 3500), ("/quit\r", 600)]);
+    assert!(clean, "clean exit, no panic: {plain}");
+    assert!(!plain.to_lowercase().contains("panic"), "no panic: {plain}");
+    assert!(
+        plain.contains("exit 0"),
+        "the command ran and its card reports the exit code: {plain}"
+    );
+    assert!(
+        plain.contains("Let me inspect the project manifest"),
+        "the model responded to the shell output: {plain}"
+    );
+}
+
+#[test]
+#[ignore = "needs a DSR-answering pty; run locally with --ignored"]
+fn tui_unbound_ctrl_chords_never_type_and_ctrl_d_twice_quits() {
+    // Ctrl+X / Ctrl+B / Ctrl+Q have no meaning in the composer and used to insert `x`, `b`, `q`.
+    // Ctrl+D on an empty prompt arms a quit and a second press leaves, with no /quit needed.
+    let (clean, plain) = drive_pty(&[
+        ("abc\x18\x02\x11", 400),
+        ("\x15", 200),
+        ("\x04", 400),
+        ("\x04", 0),
+    ]);
+    assert!(clean, "Ctrl+D twice exits cleanly, no panic: {plain}");
+    assert!(!plain.to_lowercase().contains("panic"), "no panic: {plain}");
+    assert!(
+        !plain.contains("abcx") && !plain.contains("abcxb"),
+        "an unbound Ctrl chord was typed into the draft: {plain}"
+    );
+    assert!(
+        plain.contains("Ctrl+D again to quit"),
+        "the first Ctrl+D on an empty prompt arms the quit and names its chord: {plain}"
+    );
 }

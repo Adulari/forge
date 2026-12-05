@@ -103,12 +103,19 @@ const PRIORITY_PREFIXES: &[&str] = &[
     "mesh.weekly_budget_usd",
     "local.autostart",
     "local.model",
+    "chat.follow_up",
+    "power.keep_awake",
     "tui.fullscreen",
     "tui.mouse_capture",
     "tui.theme",
+    "tui.palette",
     "tui.color",
     "tui.glyphs",
     "tui.reduce_motion",
+    "tui.fold_tool_groups",
+    "tui.scroll_speed",
+    "tui.cursor",
+    "tui.show_tps",
     "project.auto_initialize",
     "recap.enabled",
     "mesh",
@@ -186,12 +193,19 @@ pub fn setting_options(path: &str) -> Option<Vec<&'static str>> {
         "mesh.credit_mode" => vec!["normal", "frugal", "strict"],
         "mesh.classifier" => vec!["heuristic", "llm"],
         "mesh.harness_profile" => vec!["guarded", "minimal"],
+        "harness.edit_mode" => vec!["replace", "hashline"],
         "mesh.default_effort" => vec!["low", "medium", "high", "xhigh", "max"],
         "lattice.embeddings.backend" => vec!["auto", "ollama", "openai", "gemini"],
+        "chat.follow_up" => vec!["steer", "queue"],
+        "power.keep_awake" => vec!["off", "while_working", "while_remote", "always"],
         "tui.theme" => vec!["auto", "dark", "light"],
+        "tui.palette" => vec!["forge", "ocean", "grove", "rose"],
         "tui.color" => vec!["auto", "truecolor", "256", "16", "none"],
         "tui.glyphs" => vec!["auto", "unicode", "ascii"],
-        _ => return None,
+        "tui.cursor" => vec!["auto", "block", "bar", "underline"],
+        "reporting.mode" => vec!["auto", "ask", "off"],
+        "worktree.root" => vec!["project", "global"],
+        _ => return crate::editor_harness::options(path),
     })
 }
 
@@ -230,13 +244,26 @@ pub fn setting_group_and_label(path: &str) -> (String, String) {
         "local.endpoint" => Some(("Local LLM", "Ollama endpoint")),
         "tui.fullscreen" => Some(("Interface", "Full-screen TUI")),
         "tui.mouse_capture" => Some(("Interface", "Mouse wheel scroll")),
+        "chat.follow_up" => Some(("Interface", "Enter while busy")),
+        "power.keep_awake" => Some(("Host", "Keep this computer awake")),
+        "host.max_active_sessions" => Some(("Host", "Max live sessions")),
+        "host.max_terminals" => Some(("Host", "Max terminals")),
+        "host.max_helpers" => Some(("Host", "Max parallel helpers")),
         "tui.theme" => Some(("Interface", "Colour theme")),
+        "tui.palette" => Some(("Interface", "Accent palette")),
         "tui.color" => Some(("Interface", "Colour depth")),
         "tui.glyphs" => Some(("Interface", "Glyph set")),
+        "tui.respond_to_bash" => Some(("Interface", "Respond to ! commands")),
         "tui.reduce_motion" => Some(("Interface", "Reduce motion")),
+        "tui.fold_tool_groups" => Some(("Interface", "Fold tool calls")),
+        "tui.scroll_speed" => Some(("Interface", "Wheel scroll speed")),
+        "tui.cursor" => Some(("Interface", "Cursor shape")),
+        "tui.show_tps" => Some(("Interface", "Show tokens per second")),
         "project.auto_initialize" => Some(("Project", "Auto-initialize projects")),
         "recap.enabled" => Some(("Interface", "Per-turn recap")),
         "update.check" => Some(("Interface", "Check for updates")),
+        "update.auto" => Some(("Interface", "Install updates automatically")),
+        "reporting.mode" => Some(("Privacy", "Error reports")),
         "shell.explain_errors" => Some(("Shell", "Explain failed commands")),
         "lattice.enabled" => Some(("Code Intelligence", "Enabled")),
         "lattice.inject" => Some(("Code Intelligence", "Auto-inject context")),
@@ -249,9 +276,18 @@ pub fn setting_group_and_label(path: &str) -> (String, String) {
         "assay.max_cost_usd" => Some(("Assay", "Max cost (USD)")),
         "git.coauthor" => Some(("Git", "Co-author commits")),
         "lsp.enabled" => Some(("Code Intelligence", "LSP diagnostics")),
+        "anywhere.account_sync.keys" => Some(("Anywhere sync", "Sync keys & tokens")),
+        "anywhere.account_sync.skills" => Some(("Anywhere sync", "Sync skills & agents")),
+        "anywhere.account_sync.settings" => Some(("Anywhere sync", "Sync settings")),
+        "anywhere.account_sync.mcp" => Some(("Anywhere sync", "Sync MCP servers")),
+        "anywhere.account_sync.instructions" => Some(("Anywhere sync", "Sync instructions")),
+        "worktree.root" => Some(("Worktrees", "Worktree location")),
+        "worktree.setup" => Some(("Worktrees", "Setup command")),
+        "worktree.cleanup" => Some(("Worktrees", "Cleanup command")),
+        "worktree.copy_ignored" => Some(("Worktrees", "Copy ignored files")),
         "mesh.auto_orchestrate" => Some(("Behaviour", "Auto-orchestrate")),
         "mesh.harness_profile" => Some(("Behaviour", "Harness profile")),
-        _ => None,
+        _ => crate::editor_harness::group_and_label(path),
     };
     if let Some((g, l)) = curated {
         return (g.to_string(), l.to_string());
@@ -459,18 +495,40 @@ pub fn setting_help(path: &str) -> Option<&'static str> {
         "mesh.editor_model" => "Model used to apply edits when architect_mode is on.",
         "mesh.self_review" => "After a write turn, have the model review its own diff before finishing.",
         "mesh.default_effort" => "Default reasoning effort for models that support it (low/medium/high/…).",
+        "anywhere.account_sync.keys" => "Share provider API keys and static MCP secrets with your other Forge Anywhere devices, end-to-end encrypted. Rotating logins (Codex, MCP OAuth) never sync; other devices just offer to sign in. Switch it on from this machine only.",
+        "anywhere.account_sync.skills" => "Share your skills, commands, agents and installed skill packs with your other Forge Anywhere devices.",
+        "anywhere.account_sync.settings" => "Share portable preferences (theme, statusline widgets, notifications, permission rules, keybindings). Anything with a path, command or host stays local.",
+        "anywhere.account_sync.mcp" => "Share MCP server definitions. Servers that run a local command only apply where that command is installed.",
+        "anywhere.account_sync.instructions" => "Share your user-level AGENTS.md with your other Forge Anywhere devices.",
+        "worktree.root" => "Where new worktrees go: project (<repo>/.forge/worktrees, next to the checkout) or global (under Forge's data directory, outside every repository). Your user config only; a project file cannot set it.",
+        "worktree.setup" => "Shell command run in a new worktree right after it is created, for example `npm install`. A failure is reported but never removes the worktree.",
+        "worktree.cleanup" => "Shell command run in a worktree just before Forge removes it.",
+        "worktree.copy_ignored" => "Git-ignored files copied from the main checkout into each new worktree, as globs relative to the repository root, for example .env* and .vscode. Tracked files are never copied.",
         "local.autostart" => "Start the local Ollama model automatically when `forge chat` launches.",
         "local.model" => "Ollama tag to auto-start (e.g. gemma4:12b). Set it via `forge local install`.",
         "local.endpoint" => "Ollama HTTP endpoint (default http://localhost:11434).",
         "tui.fullscreen" => "Full-screen TUI on the alternate screen. Off = inline in native scrollback.",
         "tui.mouse_capture" => "Wheel scrolls the transcript in full-screen mode (button, drag and wheel reporting — hold Shift for native text selection). Default on. Off disables mouse reporting entirely; scroll with PgUp/PgDn/Home/End.",
+        "chat.follow_up" => "What Enter does with a prompt typed while a turn runs. steer: queue it and also hand it to the running turn at its next step. queue: run it after the turn ends. Cmd/Ctrl+Enter in the app does the opposite.",
+        "power.keep_awake" => "When the daemon stops this computer from sleeping: off, while_working (a turn is running), while_remote (a turn is running or an app is connected) or always. The screen can still lock, and closing a laptop lid may still suspend it.",
+        "host.max_active_sessions" => "Live sessions this daemon will keep at once; creating more is refused. 0 = no limit.",
+        "host.max_terminals" => "Terminals open across all sessions; opening more is refused. 0 = no limit.",
+        "host.max_helpers" => "Subagent helpers running at once across all sessions; extra helpers wait for a free slot. 0 = no limit.",
+        "tui.palette" => "Accent palette on truecolor terminals: forge, ocean, grove or rose. /theme switches it live. Per-role overrides go in [tui.colors].",
         "tui.theme" => "Colour mode: auto (detect from COLORFGBG), dark or light. FORGE_THEME overrides it.",
         "tui.color" => "Colour depth: auto (detect from NO_COLOR, COLORTERM, TERM), truecolor, 256, 16 or none. FORGE_COLOR overrides it.",
         "tui.glyphs" => "Glyph set: auto (ASCII on the Linux console, TERM=dumb and non-UTF-8 or CJK locales), unicode or ascii. FORGE_GLYPHS overrides it.",
+        "tui.respond_to_bash" => "After a !command typed in the prompt runs, have the model respond to its output. Off only adds the run to the context.",
         "tui.reduce_motion" => "Turn off spinner colour cycling, rail cooling and flashes. FORGE_REDUCE_MOTION or NO_COLOR also turn it off.",
+        "tui.fold_tool_groups" => "Fold each run of tool calls into one summary row in the full-screen transcript (Read 3 files, ran 2 shell commands). Click it, or Alt+↑/↓ then Enter, to open it; Alt+O opens every group. Off shows every call as its own card.",
+        "tui.scroll_speed" => "Transcript lines one mouse-wheel notch scrolls, 1 to 20. Default 3. Takes effect the next time `forge chat` starts.",
+        "tui.cursor" => "Terminal cursor shape: auto leaves your terminal's own, or block, bar, underline. Takes effect the next time `forge chat` starts.",
+        "tui.show_tps" => "Show the live tokens-per-second rate in the status line while a reply streams.",
         "project.auto_initialize" => "Run a model-backed, tailored Forge setup once when opening an uninitialized project.",
         "recap.enabled" => "Show a one-line AI recap after each completed turn.",
-        "update.check" => "Check GitHub for a newer Forge release on startup (throttled to once a day).",
+        "reporting.mode" => "Report Forge's own crashes and internal errors to the maintainers: auto sends a scrubbed, content-free report in the background, ask shows exactly what would be sent first, off sends nothing. FORGE_NO_REPORTS=1 forces off. Run `forge report --show-last` to see the last report.",
+        "update.check" => "Check GitHub for a newer Forge release on startup (checked at most every 6 hours).",
+        "update.auto" => "Install a newer Forge release automatically on launch (standalone installs swap before the TUI opens; Homebrew/Scoop upgrade in the background). FORGE_NO_AUTO_UPDATE=1 also disables it.",
         "shell.explain_errors" => "When a shell command fails, the AI explains the likely cause + a fix.",
         "lattice.enabled" => "Build/maintain the code-intelligence graph (`forge lattice`).",
         "lattice.inject" => "Auto-inject relevant code into each turn before the model call.",
@@ -484,7 +542,7 @@ pub fn setting_help(path: &str) -> Option<&'static str> {
         "lsp.enabled" => "Feed language-server diagnostics back into the turn after edits.",
         "mesh.auto_orchestrate" => "Inject the orchestration framework every session: skills first, highest-level tool, subagents/MCP/web/Lattice — no need to /orchestrate manually.",
         "mesh.harness_profile" => "guarded keeps every advisory nudge; minimal drops them (progress asks, stall nudges, commit reminders, continue nudges) and keeps only the safety guards. Per-model globs go in [mesh.harness_profiles].",
-        _ => return None,
+        _ => return crate::editor_harness::help(path),
     })
 }
 
@@ -579,6 +637,29 @@ pub(crate) fn set_model_disabled_at(
     entry: &str,
     disabled: bool,
 ) -> Result<bool, ConfigError> {
+    set_mesh_list_at(file, "disabled", entry, disabled)
+}
+
+/// Add or remove one entry in `[mesh] favorites`, the model ids a picker pins to the top.
+pub fn set_model_favorite(
+    scope: ConfigScope,
+    entry: &str,
+    favorite: bool,
+) -> Result<bool, ConfigError> {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return Err(ConfigError::Write("a model id is required".into()));
+    }
+    set_mesh_list_at(&scope_path(scope)?, "favorites", entry, favorite)
+}
+
+fn set_mesh_list_at(
+    file: &std::path::Path,
+    key: &str,
+    entry: &str,
+    on: bool,
+) -> Result<bool, ConfigError> {
+    let disabled = on;
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent).map_err(|e| ConfigError::Write(e.to_string()))?;
     }
@@ -586,7 +667,7 @@ pub(crate) fn set_model_disabled_at(
 
     let mut entries: Vec<String> = doc
         .get("mesh")
-        .and_then(|mesh| mesh.get("disabled"))
+        .and_then(|mesh| mesh.get(key))
         .and_then(|value| value.as_array())
         .map(|array| {
             array
@@ -606,16 +687,14 @@ pub(crate) fn set_model_disabled_at(
 
     crate::toml_write::set_dotted(
         &mut doc,
-        "mesh.disabled",
+        &format!("mesh.{key}"),
         &toml::Value::Array(entries.into_iter().map(toml::Value::String).collect()),
     );
 
     Figment::from(Serialized::defaults(Config::default()))
         .merge(Toml::string(&doc.to_string()))
         .extract::<Config>()
-        .map_err(|e| {
-            ConfigError::Write(format!("invalid config after editing mesh.disabled: {e}"))
-        })?;
+        .map_err(|e| ConfigError::Write(format!("invalid config after editing mesh.{key}: {e}")))?;
 
     crate::toml_write::save_doc(file, &doc)?;
     Ok(true)
@@ -780,6 +859,50 @@ mod tests {
     }
 
     #[test]
+    fn eval_kernel_is_off_by_default_and_has_a_curated_row() {
+        let empty: Config = Figment::from(Serialized::defaults(Config::default()))
+            .merge(Toml::string("[harness]\n"))
+            .extract()
+            .unwrap();
+        assert!(!empty.harness.eval_kernel);
+        assert_eq!(
+            setting_group_and_label("harness.eval_kernel"),
+            (
+                "Behaviour".to_string(),
+                "Persistent Python kernel".to_string()
+            )
+        );
+        assert!(setting_help("harness.eval_kernel").is_some_and(|h| h.contains("`python` tool")));
+    }
+
+    #[test]
+    fn task_list_switches_default_to_todays_behaviour_and_parse_from_text() {
+        let load = |toml: &str| -> Config {
+            Figment::from(Serialized::defaults(Config::default()))
+                .merge(Toml::string(toml))
+                .extract()
+                .unwrap()
+        };
+        let empty = load("[harness]\n");
+        assert!(empty.harness.task_tool);
+        assert_eq!(empty.harness.task_nudges, None);
+        let off = load("[harness]\ntask_tool = false\ntask_nudges = false\n");
+        assert!(!off.harness.task_tool);
+        assert_eq!(off.harness.task_nudges, Some(false));
+        // The editor writes an optional as text, and an environment variable is text too.
+        let typed = load("[harness]\ntask_nudges = \"true\"\n");
+        assert_eq!(typed.harness.task_nudges, Some(true));
+        for path in ["harness.task_tool", "harness.task_nudges"] {
+            assert_ne!(
+                setting_group_and_label(path).0,
+                "Harness",
+                "{path} needs a curated row"
+            );
+            assert!(setting_help(path).is_some(), "{path} needs help text");
+        }
+    }
+
+    #[test]
     fn missing_edit_file_starts_with_an_empty_table() {
         let dir = tempfile::tempdir().unwrap();
         let table = read_edit_table(&dir.path().join("missing.toml")).unwrap();
@@ -889,5 +1012,25 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("cannot parse config"));
         assert!(message.contains("config.toml"));
+    }
+}
+
+#[cfg(test)]
+mod favorite_tests {
+    use super::*;
+
+    #[test]
+    fn favorites_and_disabled_lists_are_independent_and_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert!(set_mesh_list_at(&path, "favorites", "a::m", true).unwrap());
+        assert!(!set_mesh_list_at(&path, "favorites", "a::m", true).unwrap());
+        assert!(set_model_disabled_at(&path, "b::n", true).unwrap());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("favorites") && text.contains("a::m"));
+        assert!(text.contains("disabled") && text.contains("b::n"));
+        assert!(set_mesh_list_at(&path, "favorites", "a::m", false).unwrap());
+        assert!(!set_mesh_list_at(&path, "favorites", "a::m", false).unwrap());
+        assert!(std::fs::read_to_string(&path).unwrap().contains("b::n"));
     }
 }

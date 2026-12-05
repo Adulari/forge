@@ -32,6 +32,18 @@ pub(crate) fn open_resume_choice_picker(app: &mut forge_tui::App) {
     );
 }
 
+/// Archive a session, or bring it back if it is archived. The row's own state decides, not the
+/// view: a row is only un-archived if it is archived.
+pub(crate) fn toggle_session_archive(id: &str) -> Result<()> {
+    let store = open_store()?;
+    if store.session_archived(id)? {
+        store.unarchive_session(id)?;
+    } else {
+        store.archive_session(id)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn open_sessions_picker(app: &mut forge_tui::App, query: &str) -> Result<()> {
     let store = open_store()?;
     // Tab flips between the live list and the archived-only list; resuming from the archived
@@ -106,9 +118,9 @@ pub(crate) fn open_sessions_picker(app: &mut forge_tui::App, query: &str) -> Res
     app.picker.open_with(
         forge_tui::PickerKind::Sessions,
         if app.show_archived {
-            "resume a session · Tab active · Del archive/unarchive"
+            "resume a session · Tab active · Del archive/unarchive · Ctrl+W delete"
         } else {
-            "resume a session · Tab archived · Del archive · type to search titles and messages"
+            "resume a session · Tab archived · Del archive · Ctrl+W delete · type to search titles and messages"
         },
         rows,
     );
@@ -222,37 +234,6 @@ pub(crate) fn checkpoint_rows(cps: &[forge_store::CheckpointRow]) -> Vec<forge_t
                 .clone()
                 .unwrap_or_else(|| format!("turn @ {}", c.seq)),
             subtitle: format!("#{} · {}", c.seq, fmt_age(c.created_at)),
-        })
-        .collect()
-}
-
-/// Build picker rows for a finished `/duel` report (docs/features/duel.md): one row per
-/// candidate, `id` = its worktree branch (what the Duel picker's Enter handling merges back),
-/// title = ok/fail badge + model, subtitle = diffstat / test badge / duration / cost / summary.
-pub(crate) fn duel_picker_rows(report: &forge_core::duel::DuelReport) -> Vec<forge_tui::PickerRow> {
-    report
-        .candidates
-        .iter()
-        .map(|c| {
-            let badge = if c.ok { "✓" } else { "✗" };
-            let tests = match c.tests_passed {
-                Some(true) => "tests ✓",
-                Some(false) => "tests ✗",
-                None => "tests –",
-            };
-            forge_tui::PickerRow {
-                id: c.branch.clone(),
-                title: format!("{badge} {}", c.model),
-                subtitle: format!(
-                    "{} files +{} -{} · {tests} · {:.1}s · ${:.4} · {}",
-                    c.files_changed,
-                    c.added,
-                    c.removed,
-                    c.duration_ms as f64 / 1000.0,
-                    c.cost_usd,
-                    c.summary,
-                ),
-            }
         })
         .collect()
 }
@@ -598,7 +579,26 @@ pub(crate) async fn open_models_provider(
         s.catalog()
             .map(|c| models_for_provider(c, s.pricing(), &benched, &ctx, provider))
     };
-    if let Some((heading, rows)) = view {
+    if let Some((heading, mut rows)) = view {
+        // How each model actually did for this user, from local counts (never message text).
+        let report =
+            crate::model_report::by_model_for_browser(store, crate::model_report::DEFAULT_DAYS)
+                .await;
+        for row in &mut rows {
+            let line = report
+                .get(&row.id)
+                .and_then(crate::model_report::compact)
+                .unwrap_or_else(|| format!("no calls in {}d", crate::model_report::DEFAULT_DAYS));
+            row.subtitle = if row.subtitle.is_empty() {
+                line
+            } else {
+                format!("{}  ·  {line}", row.subtitle)
+            };
+        }
+        let heading = format!(
+            "{heading}  ·  last {}d: completion, calls, failures, median latency/cost, tool errors",
+            crate::model_report::DEFAULT_DAYS
+        );
         app.models_drilled = Some(provider.to_string());
         app.picker
             .open_with(forge_tui::PickerKind::Models, &heading, rows);
@@ -606,17 +606,17 @@ pub(crate) async fn open_models_provider(
     Ok(())
 }
 
-/// Act on the picker's selected row: resume the chosen session, or rewind to the chosen
-/// checkpoint — then redraw the surviving transcript into scrollback. `tui` is `None` only in
-/// tests (there is no real terminal there); the arms that repaint the screen skip the repaint
-/// then, everything else behaves identically.
+/// Act on the picker's selected row: resume the chosen session, open the rewind actions for the
+/// chosen checkpoint, apply one — then redraw the surviving transcript into scrollback. `tui` is
+/// `None` only in tests (there is no real terminal there); the arms that repaint the screen skip
+/// the repaint then. A "summarize from here" comes back for the loop to spawn.
 pub(crate) async fn picker_accept(
     kind: forge_tui::PickerKind,
     row: &forge_tui::PickerRow,
     session: &Arc<tokio::sync::Mutex<Session>>,
     tui: Option<&mut forge_tui::Tui>,
     app: &mut forge_tui::App,
-) -> Result<()> {
+) -> Result<Option<SummarizeRequest>> {
     match kind {
         forge_tui::PickerKind::Sessions => {
             let store = open_store()?;
@@ -624,7 +624,7 @@ pub(crate) async fn picker_accept(
             // taken over.
             if let Err(refusal) = super::super::replay::ensure_not_daemon_driven(&store, &row.id) {
                 app.note(&format!("⚠ {refusal}"));
-                return Ok(());
+                return Ok(None);
             }
             // Resuming is the explicit "bring it back": decided by the session's own state, not
             // by which view the picker was in.
@@ -637,7 +637,8 @@ pub(crate) async fn picker_accept(
             let (items, compacted, view) = {
                 let mut s = session.lock().await;
                 let left_behind = s.id().to_string();
-                s.reset_resumed(&row.id)
+                s.reset_resumed_hooked(&row.id)
+                    .await
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 if left_behind != row.id {
                     let _ = open_store().map(|st| st.delete_session_if_empty(&left_behind));
@@ -666,27 +667,9 @@ pub(crate) async fn picker_accept(
                 open_resume_choice_picker(app);
             }
         }
-        forge_tui::PickerKind::Checkpoints => {
-            let seq: i64 = row.id.parse().unwrap_or(0);
-            let (items, outcome) = {
-                let mut s = session.lock().await;
-                let outcome = s.rewind_to(seq).map_err(|e| anyhow::anyhow!("{e}"))?;
-                (s.replay_items(), outcome)
-            };
-            if let Some(tui) = tui {
-                tui.clear_screen();
-            }
-            app.clear_transcript();
-            app.note("● rewound to that point");
-            app.replay_history(&items);
-            note_restore(app, &outcome.restore);
-            // Put the rewound-to message back in the input box so it can be edited/resubmitted,
-            // with the cursor after it: left at its old offset, typed text landed in the middle
-            // of the restored prompt and Ctrl-U cleared nothing.
-            if let Some(prompt) = outcome.rewound_prompt {
-                app.input_cursor = prompt.len();
-                app.input = prompt;
-            }
+        forge_tui::PickerKind::Checkpoints => open_rewind_actions(session, app, row).await?,
+        forge_tui::PickerKind::RewindAction => {
+            return apply_rewind_action(row, session, tui, app).await
         }
         forge_tui::PickerKind::Tempers => {
             if let Some(mode) = forge_types::PermissionMode::from_label(&row.id) {
@@ -700,86 +683,26 @@ pub(crate) async fn picker_accept(
                 let _ = forge_config::write_permission_mode(mode);
             }
         }
+        forge_tui::PickerKind::ControlTools => super::control_menu::accept(app, row),
+        forge_tui::PickerKind::Turns => super::turns_menu::accept(app, row),
+        forge_tui::PickerKind::Contract => super::contract_menu::accept(app, row),
         // Assay's choice is handled in the render loop (it spawns a background task), never here.
         forge_tui::PickerKind::AssayChoice => {}
         // The models browser drills/steps within the render loop; Enter never resolves here.
         forge_tui::PickerKind::Models => {}
         // The copy picker resolves in the render loop (it needs the clipboard); never here.
         forge_tui::PickerKind::CopyBlocks => {}
-        // Flat model pin picker: "mesh" → clear pin, any other row → pin it.
+        // Model pin / rung pickers (bodies in `model_switch.rs`, gated by PreModelSwitch hooks).
         forge_tui::PickerKind::ModelPin => {
-            if row.id == "mesh" {
-                session.lock().await.pin_model(None);
-                app.note("⊕ model pin cleared — mesh auto-routing restored");
-            } else {
-                let model_id = forge_provider::normalize_model_id(&row.id).into_owned();
-                // Emit the pick so the status row is right immediately — see the matching comment
-                // on the `/model <full-id>` path in dispatch.rs. Selecting from the picker used to
-                // change session state and leave the statusline naming the previous model.
-                // Enter pins at the model's best-value rung; `->` opens the rung list for anyone
-                // who wants a different trade. Pinning the rung too is the point of the two-step
-                // design — a model pin that left effort unset would keep running at whatever the
-                // session ceiling happened to be.
-                let rung = {
-                    let mut s = session.lock().await;
-                    s.pin_model(Some(model_id.clone()));
-                    let ceiling = s.pinned_effort();
-                    let rung = s.catalog().and_then(|catalog| {
-                        forge_mesh::rung_cost::best_value_rung(catalog, &model_id, ceiling, false)
-                    });
-                    if let Some(level) = rung {
-                        s.set_effort(Some(level));
-                    }
-                    rung
-                };
-                if let Some(level) = rung {
-                    app.apply(forge_tui::PresenterEvent::Effort(Some(level)));
-                }
-                app.apply(forge_tui::PresenterEvent::Routing {
-                    tier: "pinned".to_string(),
-                    model: model_id.clone(),
-                    rationale: "pinned by /model".to_string(),
-                    effort: rung,
-                });
-                match rung {
-                    Some(level) => app.note(&format!(
-                        "⊕ pinned: {model_id} at {} effort (best value) — → for other rungs",
-                        forge_types::effort::wire_name(level)
-                    )),
-                    None => app.note(&format!("⊕ model pinned: {model_id} (clear with /model)")),
-                }
-            }
+            super::model_switch::accept_model_pin(session, app, row).await;
         }
         forge_tui::PickerKind::ModelRung => {
-            // Row ids are `provider::model@rung`, so the pair is pinned without carrying state
-            // between the two steps.
-            if let Some((model_id, rung)) = row.id.rsplit_once('@') {
-                let level = forge_types::EffortLevel::parse(rung);
-                let model_id = model_id.to_string();
-                {
-                    let mut s = session.lock().await;
-                    s.pin_model(Some(model_id.clone()));
-                    if let Some(level) = level {
-                        s.set_effort(Some(level));
-                    }
-                }
-                if let Some(level) = level {
-                    app.apply(forge_tui::PresenterEvent::Effort(Some(level)));
-                }
-                app.apply(forge_tui::PresenterEvent::Routing {
-                    tier: "pinned".to_string(),
-                    model: model_id.clone(),
-                    rationale: "pinned by /model".to_string(),
-                    effort: level,
-                });
-                app.note(&format!(
-                    "⊕ pinned: {model_id} at {rung} effort (clear with /model)"
-                ));
-            }
+            super::model_switch::accept_model_rung(session, app, row).await;
         }
         // /duel resolves in the render loop (it needs to merge a worktree branch + drop guards
         // that live only there), never here.
         forge_tui::PickerKind::Duel => {}
+        forge_tui::PickerKind::ErrorReport => crate::reporting::resolve_card(app, &row.id),
         forge_tui::PickerKind::ResumeMode => {
             if row.id == "full" {
                 let n = {
@@ -796,5 +719,5 @@ pub(crate) async fn picker_accept(
             }
         }
     }
-    Ok(())
+    Ok(None)
 }

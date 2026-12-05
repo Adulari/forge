@@ -25,8 +25,7 @@ use anyhow::{Context, Result};
 use forge_config::Config;
 use forge_core::hooks;
 use forge_core::permission;
-use forge_core::subagent::{self, AgentCtx};
-use forge_mesh::pricing::Pricing;
+use forge_core::subagent;
 use forge_store::Store;
 use forge_tools::ToolRegistry;
 use forge_types::{PermissionDecision, PermissionMode, PermissionRule};
@@ -45,45 +44,18 @@ use serde_json::Value;
 /// trusted parent↔child pipe); HTTP is network-reachable, so it must be behind auth.
 const MCP_SERVE_TOKEN_ENV: &str = "FORGE_MCP_SERVE_TOKEN";
 
-/// Append one JSON record to the out-of-band subagent sink the CLI bridge tails (if it gave us
-/// one via `FORGE_SUBAGENT_SINK`). Used to surface bridge-turn activity (subagents, task-list
-/// updates) in the parent Forge TUI live. Best-effort for the CALL (a sink failure must not fail
-/// the tool call it decorates), but never silent: an open/write/flush failure is reported as a
-/// diagnostic so a full or read-only disk doesn't quietly blind the parent TUI.
-fn report_to_sink(record: serde_json::Value) {
-    let Ok(path) = std::env::var(forge_provider::SUBAGENT_SINK_ENV) else {
-        return;
-    };
-    if let Err(error) = append_sink_record(&path, &record) {
-        tracing::warn!(
-            path,
-            %error,
-            "mcp-serve: failed to append bridge activity to the subagent sink; \
-             the parent session will not see this event"
-        );
-    }
-}
-
-/// One JSONL append to the sink at `path`, every I/O failure propagated.
-fn append_sink_record(path: &str, record: &serde_json::Value) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    writeln!(f, "{record}")?;
-    f.flush()
-}
-
 mod bridge_budget;
+mod bridge_records;
 mod deferred;
 mod heartbeats;
 mod push_notification;
 mod worktree;
 use bridge_budget::*;
+use bridge_records::*;
 
 mod auto_classify;
 mod permission_relay;
+mod progress;
 use hook_payload::bridge_hook_payload;
 use permission_relay::gate;
 #[cfg(test)]
@@ -94,7 +66,7 @@ mod fleet;
 mod hook_payload;
 
 mod subagents;
-use subagents::SubagentSupport;
+use subagents::LazySubagents;
 
 struct ForgeMcp {
     registry: ToolRegistry,
@@ -104,7 +76,7 @@ struct ForgeMcp {
     rules: Vec<PermissionRule>,
     config: Config,
     /// Present when subagents are enabled here (subagents on + `depth <= max_depth`).
-    subagents: Option<SubagentSupport>,
+    subagents: Option<LazySubagents>,
     /// Store used by the `update_tasks` virtual tool to persist the bridge turn's task list,
     /// keyed by the parent session id the parent's `run_turn` exported via `ENV_SESSION`.
     tasks_store: Arc<Store>,
@@ -124,46 +96,11 @@ struct ForgeMcp {
     lean: bool,
     /// `auto` temper: the classifier for Unknown shell commands (see `auto_classify.rs`).
     auto_classify: auto_classify::AutoClassify,
-}
-
-fn parse_bridge_tasks(args: &Value) -> Result<Vec<forge_types::TodoItem>, &'static str> {
-    let tasks = forge_core::parse_tasks(args);
-    let input_count = args
-        .get("tasks")
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len);
-    if input_count > 0 && tasks.is_empty() {
-        Err("error: no valid tasks found; each task needs a non-empty title, content, or description")
-    } else {
-        Ok(tasks)
-    }
-}
-
-fn persist_bridge_memory(
-    store: &Store,
-    scope: &str,
-    kind: &str,
-    text: &str,
-    session_id: &str,
-) -> std::result::Result<(), forge_store::StoreError> {
-    // A bridged model's memory is injected into later prompts: mask credentials before storing.
-    let masked = forge_core::redact::Redactor::from_environment().redact(text);
-    store
-        .add_memory(scope, kind, &masked, session_id)
-        .map(|_| ())
-}
-
-/// Merge and persist a bridge task update for its parent session. Keep the read and write in one
-/// fallible seam so an unavailable or invalid Store cannot be reported as a successful update.
-fn persist_bridge_tasks(
-    store: &Store,
-    session_id: &str,
-    tasks: Vec<forge_types::TodoItem>,
-) -> std::result::Result<Vec<forge_types::TodoItem>, forge_store::StoreError> {
-    let existing = store.tasks(session_id)?;
-    let tasks = forge_core::merge_task_update(&existing, tasks);
-    store.set_tasks(session_id, &tasks)?;
-    Ok(tasks)
+    /// The bridged turn's progress ledger (`progress.rs`): nudges a call that earns one, refuses
+    /// every call once the turn is stopped.
+    progress: std::sync::Mutex<forge_core::BridgeProgress>,
+    /// The bridged model's `consult_expert` consults (per-turn cap, budget meter).
+    expert: tokio::sync::Mutex<forge_core::BridgeExpert>,
 }
 
 /// rmcp 3's `with_all_items` leaves `ttlMs`/`cacheScope` unset, so they are omitted from the wire.
@@ -238,6 +175,9 @@ impl ForgeMcp {
         request: CallToolRequestParams,
         _ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
+        if let Some(refusal) = self.progress_refusal() {
+            return Ok(refusal);
+        }
         let name = request.name.to_string();
         let args = request.arguments.map(Value::Object).unwrap_or(Value::Null);
 
@@ -306,11 +246,27 @@ impl ForgeMcp {
                 .filter(|t| t.status == forge_types::TodoStatus::Done)
                 .count();
             report_to_sink(serde_json::json!({ "k": "tasks", "tasks": tasks }));
-            return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+            let summary = format!(
                 "task list updated: {} task(s) — {done} done\n{}",
                 tasks.len(),
                 forge_core::render_task_list(&tasks)
-            ))]));
+            );
+            let (text, ok) = self.judge_call(&name, &args, (summary, true), false, Some(done));
+            return Ok(if ok {
+                CallToolResult::success(vec![ContentBlock::text(text)])
+            } else {
+                CallToolResult::error(vec![ContentBlock::text(text)])
+            });
+        }
+
+        // Folded-history recall — read-only, scoped to the parent session (id from ENV_SESSION).
+        if name == forge_core::RECALL_TOOL {
+            let session_id = std::env::var(forge_core::snapshot::ENV_SESSION).ok();
+            return Ok(self.handle_recall(session_id.as_deref(), &args));
+        }
+        // The expert on call: answered from the parent session's stored transcript.
+        if name == forge_core::CONSULT_EXPERT_TOOL {
+            return Ok(self.handle_consult_expert(&args).await);
         }
 
         // On-demand memory write — bridge model can persist a durable fact mid-turn (parity with
@@ -372,8 +328,8 @@ impl ForgeMcp {
         if name == forge_core::fleet::MESSAGE_SESSION_TOOL {
             return Ok(self.handle_message_session(&args).await);
         }
-        if name == forge_core::fleet::LIST_SESSIONS_TOOL {
-            return Ok(self.handle_list_sessions(&args).await);
+        if Self::is_fleet_read(&name) {
+            return Ok(self.handle_fleet_read(&name, &args).await);
         }
         // Agent-created heartbeats — bridge parity with the direct path's Session::manage_heartbeats.
         // Scoped to the parent session (id from ENV_SESSION) and, like the direct path, can never
@@ -450,7 +406,7 @@ impl ForgeMcp {
 
         // PreToolUse hooks (hooks.md): fire before the permission gate so user hooks can block
         // or rewrite calls on the CLI-bridge path the same way they do on the direct path.
-        let mut args = args;
+        let mut args = forge_tools::normalize_args(&tool.schema(), &args);
         let mut note_prefix = String::new();
         if !self.config.hooks.is_empty() {
             let payload = bridge_hook_payload(&name, &args, None);
@@ -473,6 +429,9 @@ impl ForgeMcp {
                 note_prefix.push_str(&format!("[hook context] {ctx}\n"));
             }
         }
+
+        // A denied entry in a batched read withholds only itself; the rest of the batch is read.
+        let withheld = permission::narrow_read(&name, &mut args, &self.rules);
 
         // Forge's permission gate — the unoverridable denylist always applies here.
         let mode = self.effective_mode();
@@ -513,7 +472,19 @@ impl ForgeMcp {
             Ok(settled) => settled,
             Err(refusal) => return Ok(CallToolResult::error(vec![ContentBlock::text(refusal)])),
         };
-        if let Err(refusal) = gate(decision, &name, tool.side_effect(), mode).await {
+        // A write that needs the user's answer carries its diff, as the native prompt does.
+        let diff = if decision == PermissionDecision::Ask
+            && tool.side_effect() == forge_types::SideEffect::Write
+        {
+            tool.preview(&args).await
+        } else {
+            None
+        };
+        let prompt = permission_relay::Prompt {
+            args: Some(&args),
+            diff,
+        };
+        if let Err(refusal) = gate(decision, (&name, tool.side_effect(), mode), prompt).await {
             return Ok(CallToolResult::error(vec![ContentBlock::text(refusal)]));
         }
 
@@ -546,6 +517,12 @@ impl ForgeMcp {
             }
             Err(e) => (format!("error: {e}"), false),
         };
+        let out = if self.lean {
+            deferred::route_job_hint(&name, out)
+        } else {
+            out
+        };
+        let out = permission::with_withheld_note(out, withheld.as_ref(), ok);
         if ok {
             forge_core::evidence_capture::record_bridge_verification_proof(&name, &args, &out);
         }
@@ -574,6 +551,8 @@ impl ForgeMcp {
         } else {
             format!("{note_prefix}{out}")
         };
+        let mutating = tool.side_effect() == forge_types::SideEffect::Write;
+        let (result_text, ok) = self.judge_call(&name, &args, (result_text, ok), mutating, None);
         Ok(if ok {
             CallToolResult::success(vec![ContentBlock::text(result_text)])
         } else {
@@ -624,7 +603,11 @@ impl ForgeMcp {
 
         let mode = self.effective_mode();
         let decision = permission::decide(mode, side_effect, name, &effective_args, &self.rules);
-        if let Err(refusal) = gate(decision, name, side_effect, mode).await {
+        let prompt = permission_relay::Prompt {
+            args: Some(&effective_args),
+            diff: None,
+        };
+        if let Err(refusal) = gate(decision, (name, side_effect, mode), prompt).await {
             return Some(CallToolResult::error(vec![ContentBlock::text(refusal)]));
         }
         let out = m.call(name, &effective_args).await;
@@ -670,13 +653,40 @@ impl ForgeMcp {
             return tools;
         }
         let (core, deferred) = deferred::partition(tools);
-        let mut core: Vec<Tool> = core.into_iter().map(deferred::slim).collect();
+        let mut core: Vec<Tool> = core
+            .into_iter()
+            .map(|tool| deferred::route_job_tool(deferred::slim(tool)))
+            .collect();
         core.extend(deferred::meta_tools(&deferred).into_iter().flatten());
         core
     }
 
+    /// Whether the parent session has folded history to recall.
+    fn recall_available(&self, session_id: Option<&str>) -> bool {
+        session_id.is_some_and(|id| self.tasks_store.has_recallable_history(id))
+    }
+
+    fn handle_recall(&self, session_id: Option<&str>, args: &Value) -> CallToolResult {
+        let Some(session_id) = session_id else {
+            return CallToolResult::error(vec![ContentBlock::text(
+                "error: recall has no session to read",
+            )]);
+        };
+        let (text, ok) = forge_core::recall::run(&self.tasks_store, session_id, args);
+        if ok {
+            CallToolResult::success(vec![ContentBlock::text(text)])
+        } else {
+            CallToolResult::error(vec![ContentBlock::text(text)])
+        }
+    }
+
     /// Every tool this server can run, before the lean surface defers any of them.
     fn all_tools(&self) -> Vec<Tool> {
+        let session = std::env::var(forge_core::snapshot::ENV_SESSION).ok();
+        self.all_tools_for(session.as_deref())
+    }
+
+    fn all_tools_for(&self, session_id: Option<&str>) -> Vec<Tool> {
         let mut tools: Vec<Tool> = self
             .registry
             .names()
@@ -692,8 +702,8 @@ impl ForgeMcp {
             .collect();
         // Advertise the subagent virtual tools only when enabled here — spawn_agents for fresh
         // fan-out, send_to_agent for follow-ups to persisted children (persistent subagents).
-        if let Some(s) = &self.subagents {
-            let spec = subagent::spawn_agents_spec_with(s.max_agents, &s.ctx.agents);
+        if let Some(s) = self.visible_subagents() {
+            let spec = subagent::spawn_agents_spec_with(s.max_agents, &s.agents);
             let schema: JsonObject = spec.schema.as_object().cloned().unwrap_or_default();
             tools.push(Tool::new(spec.name, spec.description, Arc::new(schema)));
             let follow = subagent::send_to_agent_spec();
@@ -732,14 +742,27 @@ impl ForgeMcp {
                 .to_string(),
             Arc::new(ts_schema),
         ));
+        // The expert on call, only while one is configured and the model may ask for it.
+        if forge_core::expert_tool_configured(&self.config) {
+            let es = forge_core::consult_expert_spec();
+            let es_schema: JsonObject = es.schema.as_object().cloned().unwrap_or_default();
+            tools.push(Tool::new(es.name, es.description, Arc::new(es_schema)));
+        }
         // Always advertise the on-demand memory tool so a bridge model can persist facts mid-turn.
         let rs = forge_core::remember_spec();
         let rs_schema: JsonObject = rs.schema.as_object().cloned().unwrap_or_default();
         tools.push(Tool::new(rs.name, rs.description, Arc::new(rs_schema)));
+        // The folded-history reader, once the parent session has a compaction (the bridge process
+        // is respawned after one, so the list it serves is current).
+        if self.recall_available(session_id) {
+            let spec = forge_core::recall_spec();
+            let schema: JsonObject = spec.schema.as_object().cloned().unwrap_or_default();
+            tools.push(Tool::new(spec.name, spec.description, Arc::new(schema)));
+        }
         // Fleet agent-to-agent messaging — always advertised (unlike subagents, it needs no local
         // setup: a call simply fails with a clear error if no `forge serve` daemon is reachable).
         tools.push(self.message_session_tool());
-        tools.push(self.list_sessions_tool());
+        tools.extend(self.list_sessions_tools());
         // Advertise agent-created heartbeats — bridge parity with the direct path. Always on
         // (like update_tasks/remember): the parent session id is resolved lazily at call time.
         tools.extend(bridge_budget::heartbeat_tools());
@@ -794,9 +817,18 @@ fn enter_bridge_workspace() {
 /// (the CLI-bridge default); `http=true` serves the SAME tool surface over streamable-HTTP on
 /// `bind`, behind a bearer token (`FORGE_MCP_SERVE_TOKEN`) for remote/multi-machine orchestration.
 pub async fn run(http: bool, bind: String) -> Result<()> {
+    let mut clock = crate::cli::commands::run::session::StartupClock::start();
     enter_bridge_workspace();
-    forge_config::inject_provider_keys();
+    match std::env::var(forge_provider::BRIDGE_PROVIDER_KEYS_ENV) {
+        Ok(names) => forge_config::adopt_parent_provider_keys(&names),
+        Err(_) => forge_config::inject_provider_keys(),
+    }
+    // The bridged claude hands this process its environment, including the bridge's OAuth token;
+    // the shell tool must not pass it on to the commands it runs.
+    forge_types::child_env::scrub("CLAUDE_CODE_OAUTH_TOKEN");
+    clock.mark("mcp-serve: provider keys");
     let mut config = forge_config::load().unwrap_or_else(|_| Config::default());
+    clock.mark("mcp-serve: config load");
     // The parent hands us its CURRENT runtime temper in OUR env, set explicitly on this child's
     // `Command` at the bridge spawn site (`CompletionOptions::checkpoint` → `bridge_mcp_env`).
     // Honor it over the on-disk config mode so the permission gate matches the UI: after the user
@@ -824,62 +856,12 @@ pub async fn run(http: bool, bind: String) -> Result<()> {
     // (the same hazard class the explicit `CheckpointContext` threading removed for
     // FORGE_CHECKPOINT_*).
     std::env::set_var(crate::FORGE_SUBAGENT_DEPTH_ENV, (depth + 1).to_string());
-    let subagents = if config.mesh.subagents.enabled && depth <= config.mesh.subagents.max_depth {
-        // Same global store the parent uses — NOT a relative `.forge/forge.db`, which is a DIFFERENT
-        // file (the parent's store lives in the per-user data dir). The divergence created spurious
-        // empty sessions and broke the bridge task round-trip (the parent reloaded tasks from the
-        // global db but mcp-serve wrote them to the project-local one).
-        let store = Arc::new(crate::open_store()?);
-        let repo_key = std::env::current_dir()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
-        let repo_boosts = store.duel_boosts(&repo_key).unwrap_or_default();
-        let (provider, router) = crate::build_provider_and_router(
-            &config,
-            false,
-            None,
-            None,
-            Default::default(),
-            repo_boosts,
-        );
-        let parent_id = store.create_session(".", &format!("{:?}", config.permission_mode))?;
-        let agents = Arc::new(forge_config::load_agents_layered(
-            &std::env::current_dir().unwrap_or_default(),
-            &config.mesh.subagents.agents_dir,
-        ));
-        let ctx = AgentCtx {
-            provider,
-            router,
-            store,
-            config: config.clone(),
-            pricing: Pricing::from_config(&config),
-            mode: config.permission_mode,
-            rules: config.permission_rules(),
-            depth,
-            max_depth: config.mesh.subagents.max_depth,
-            agents,
-            worktree_root: None,
-            repo_root: std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
-            effective_pin: None,
-            inherit_pin: config.mesh.subagents.inherit_pin,
-        };
-        Some(SubagentSupport {
-            ctx,
-            parent_id,
-            max_agents: config.mesh.subagents.max_agents,
-            max_concurrency: config.mesh.subagents.max_concurrency,
-            detached_registry: subagent::DetachedRegistry::new(),
-        })
-    } else {
-        None
-    };
-
-    // Reuse the subagent store if present, else open the SAME global store the parent uses, so the
-    // bridge turn's `update_tasks` persists where the parent's post-turn reload reads it.
-    let tasks_store = match &subagents {
-        Some(s) => Arc::clone(&s.ctx.store),
-        None => Arc::new(crate::open_store()?),
-    };
+    // The store every bridge tool writes through (`update_tasks`, memory, subagents): the SAME
+    // global store the parent uses, so the parent's post-turn reload reads what this child wrote.
+    let tasks_store = Arc::new(crate::open_store()?);
+    crate::cli::commands::run::session_mcp_off::apply_bridge(&mut config.mcp, &tasks_store);
+    let subagents = LazySubagents::new(&config, depth, Arc::clone(&tasks_store));
+    clock.mark("mcp-serve: store");
     // External project MCP servers (dual-graph/token-counter/helm/…) are ON on the bridge by
     // default. Each connects concurrently in the background under a bounded handshake/discovery
     // timeout, so a slow/auth-gated server is skipped without wedging the tool-using turn. Set
@@ -911,7 +893,9 @@ pub async fn run(http: bool, bind: String) -> Result<()> {
         } else {
             None
         };
+    clock.mark("mcp-serve: external mcp");
     let skills = Arc::new(forge_skills::Catalog::load(&forge_config::command_sources()));
+    clock.mark("mcp-serve: skills");
     let lean = bridge_budget::bridge_lean_enabled(config.mesh.bridge_lean);
     let workspace = std::env::current_dir()
         .and_then(|cwd| cwd.canonicalize())
@@ -926,6 +910,8 @@ pub async fn run(http: bool, bind: String) -> Result<()> {
         registry.register(Box::new(shell_tool));
     }
     let _ = registry.bind_extra_roots(crate::cli::commands::run::resolve_extra_tool_roots(&config));
+    let progress =
+        std::sync::Mutex::new(forge_core::BridgeProgress::new(config.mesh.progress_guard));
     let server = ForgeMcp {
         registry,
         trust_project: config.commands.trust_project,
@@ -938,12 +924,21 @@ pub async fn run(http: bool, bind: String) -> Result<()> {
         skills,
         lean,
         auto_classify: Default::default(),
+        progress,
+        expert: Default::default(),
     };
+    clock.mark("mcp-serve: registry");
     if http {
         return serve_http(server, &bind).await;
     }
+    let exit = server.subagents.as_ref().map(LazySubagents::exit_handle);
     let service = server.serve(stdio()).await?;
-    service.waiting().await?;
+    clock.mark("mcp-serve: handshake");
+    let served = service.waiting().await;
+    if let Some(exit) = exit {
+        subagents::interrupt_running(exit);
+    }
+    served?;
     Ok(())
 }
 
@@ -1077,7 +1072,41 @@ mod tests {
             )),
             lean: false,
             auto_classify: Default::default(),
+            progress: Default::default(),
+            expert: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_bridged_turn_that_repeats_one_call_is_nudged_then_stopped_and_refused() {
+        let server = test_server(false);
+        let args = serde_json::json!({"path": "a.rs"});
+        let result = |server: &ForgeMcp| {
+            server.judge_call(
+                "read_file",
+                &args,
+                ("fn a() {}\nfn b() {}\nfn c() {}".to_string(), true),
+                false,
+                None,
+            )
+        };
+        let results: Vec<(String, bool)> = (0..6).map(|_| result(&server)).collect();
+        assert_eq!(
+            results[1].0, "fn a() {}\nfn b() {}\nfn c() {}",
+            "{results:?}"
+        );
+        assert!(
+            results[2].0.starts_with("Progress check from Forge")
+                && results[2].0.ends_with("fn c() {}"),
+            "the third identical call carries the nudge in front of its result: {:?}",
+            results[2]
+        );
+        assert!(results[2].1);
+        let (stop, ok) = &results[4];
+        assert!(!ok);
+        assert!(stop.contains("Make no more tool calls"), "{stop}");
+        let refusal = server.progress_refusal().expect("later calls are refused");
+        assert_eq!(refusal.is_error, Some(true));
     }
 
     #[test]
@@ -1225,6 +1254,74 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ask_decides_read_only_shell_on_the_bridge_exactly_as_the_native_loop_does() {
+        use PermissionDecision::{Allow, Ask, Deny};
+        let mut server = test_server_with_mode(PermissionMode::Default);
+        server.rules = Config::default().permission_rules();
+        let effect = server
+            .registry
+            .get("shell")
+            .expect("shell is a core tool")
+            .side_effect();
+        let cwd = std::env::current_dir().unwrap();
+        // No git here: it is judged by whether the user trusted the project and by the
+        // repository's own config, neither of which a checkout's is ours to fix. `ask_shell`'s
+        // tests cover it against a repository they build.
+        for (command, expected) in [
+            ("cat Cargo.toml", Allow),
+            ("wc -l Cargo.toml", Allow),
+            ("ls -la", Allow),
+            ("grep -rn fn src | head", Allow),
+            ("touch bridge_probe.txt", Ask),
+            ("ls; touch bridge_probe.txt", Ask),
+            ("git commit -m x", Ask),
+            ("cat .env", Deny),
+            ("wc -c .env", Ask),
+        ] {
+            let args = serde_json::json!({ "command": command });
+            // The bridge calls the broker with no workspace; a native session passes its own.
+            let bridged = permission::decide_in_auto(
+                PermissionMode::Default,
+                effect,
+                "shell",
+                &args,
+                &server.rules,
+                None,
+            );
+            let native = permission::decide_in_auto(
+                PermissionMode::Default,
+                effect,
+                "shell",
+                &args,
+                &server.rules,
+                Some(&cwd),
+            );
+            assert_eq!(bridged.0, native.0, "{command}");
+            assert_eq!(bridged.0, expected, "{command}");
+            // An allowed call is dispatched; an Ask with no prompt to relay to is refused.
+            let gated = gate_decision(bridged.0, "shell", PermissionMode::Default);
+            assert_eq!(gated.is_ok(), expected == Allow, "{command}");
+        }
+        server.rules = Config {
+            permissions: forge_config::PermissionsConfig {
+                auto_allow_read_only_shell: false,
+                ..Default::default()
+            },
+            ..Config::default()
+        }
+        .permission_rules();
+        let off = permission::decide_in_auto(
+            PermissionMode::Default,
+            effect,
+            "shell",
+            &serde_json::json!({ "command": "cat Cargo.toml" }),
+            &server.rules,
+            None,
+        );
+        assert_eq!(off.0, Ask);
+    }
+
     /// Like [`test_server`] but lets a test inject an [`McpManager`] to exercise the external-MCP
     /// surface (meta-tools) the same way `run()`'s gate would when opted in.
     fn test_server_with_mcp(lean: bool, mcp: Option<Arc<forge_mcp::McpManager>>) -> ForgeMcp {
@@ -1243,7 +1340,37 @@ mod tests {
             )),
             lean,
             auto_classify: Default::default(),
+            progress: Default::default(),
+            expert: Default::default(),
         }
+    }
+
+    #[test]
+    fn consult_expert_is_advertised_to_a_bridge_only_when_an_expert_is_configured() {
+        let names = |server: &ForgeMcp| -> Vec<String> {
+            server
+                .tool_list()
+                .into_iter()
+                .map(|t| t.name.to_string())
+                .collect()
+        };
+        let mut off = test_server(true);
+        assert!(!names(&off).contains(&forge_core::CONSULT_EXPERT_TOOL.to_string()));
+        off.config.harness.expert.model = "anthropic::sonnet".into();
+        assert!(
+            names(&off).contains(&forge_core::CONSULT_EXPERT_TOOL.to_string()),
+            "core on the lean surface"
+        );
+        off.config.harness.expert.triggers.tool = false;
+        assert!(!names(&off).contains(&forge_core::CONSULT_EXPERT_TOOL.to_string()));
+        off.config.harness.expert.triggers.tool = true;
+        off.config.harness.expert.model = "codex-oauth::gpt-5.6-sol".into();
+        assert!(
+            !names(&off).contains(&forge_core::CONSULT_EXPERT_TOOL.to_string()),
+            "a subscription expert without a budget stays hidden"
+        );
+        off.config.harness.expert.budget = "codex:5%w".into();
+        assert!(names(&off).contains(&forge_core::CONSULT_EXPERT_TOOL.to_string()));
     }
 
     /// An `McpConfig` with one active (never-actually-connected) stdio server, enough for
@@ -1253,6 +1380,7 @@ mod tests {
         use std::collections::HashMap;
         forge_config::McpConfig {
             servers: vec![forge_config::McpServerConfig {
+                disabled_tools: Vec::new(),
                 name: "demo".to_string(),
                 transport: forge_config::McpTransport::Stdio {
                     command: "true".to_string(),
@@ -1321,14 +1449,9 @@ mod tests {
         command: &str,
     ) -> forge_config::HookConfig {
         forge_config::HookConfig {
-            event,
-            kind: Default::default(),
             matcher: Some(matcher.to_string()),
-            command: command.to_string(),
-            prompt: None,
-            model: None,
             timeout_secs: 10,
-            cc_compat: false,
+            ..forge_config::HookConfig::new(event, command)
         }
     }
 
@@ -1433,6 +1556,61 @@ mod tests {
     }
 
     #[test]
+    fn recall_is_advertised_and_served_only_for_a_session_with_folded_history() {
+        let server = test_server(false);
+        let sid = server.tasks_store.create_session("/x", "default").unwrap();
+        for (seq, text) in [
+            "decide the upload retry policy",
+            "settled on exponential backoff",
+            "b",
+            "c",
+            "d",
+            "e",
+        ]
+        .iter()
+        .enumerate()
+        {
+            server
+                .tasks_store
+                .add_message(&sid, seq as i64, forge_types::Role::User, text, None)
+                .unwrap();
+        }
+        let names = |s: Option<&str>| -> Vec<String> {
+            server
+                .all_tools_for(s)
+                .into_iter()
+                .map(|t| t.name.to_string())
+                .collect()
+        };
+        assert!(!names(Some(&sid)).contains(&"recall".to_string()));
+        assert!(!names(None).contains(&"recall".to_string()));
+
+        server
+            .tasks_store
+            .compact_session_store(&sid, "S", 2)
+            .unwrap();
+        assert!(names(Some(&sid)).contains(&"recall".to_string()));
+        assert!(!names(None).contains(&"recall".to_string()));
+
+        let found = server.handle_recall(
+            Some(&sid),
+            &serde_json::json!({"action": "search", "query": "exponential backoff"}),
+        );
+        assert_ne!(found.is_error, Some(true));
+        assert!(format!("{found:?}").contains("seq 1 [user]"), "{found:?}");
+        let other = server.tasks_store.create_session("/y", "default").unwrap();
+        let isolated = server.handle_recall(
+            Some(&other),
+            &serde_json::json!({"action": "search", "query": "exponential backoff"}),
+        );
+        assert_eq!(
+            isolated.is_error,
+            Some(true),
+            "another session folded nothing"
+        );
+    }
+
+    #[test]
     fn full_surface_advertises_web_and_ritual_tools() {
         let names: Vec<String> = test_server(false)
             .tool_list()
@@ -1525,6 +1703,95 @@ mod tests {
             bytes(&lean),
             bytes(&full)
         );
+    }
+
+    /// The codex preamble spells out the core tools' arguments so the model need not dump the tool
+    /// list first. Every name it spells must be an argument the served schema really has, and
+    /// every tool it spells must be on the lean surface.
+    #[test]
+    fn the_codex_preamble_signatures_match_the_served_tools() {
+        fn properties(schema: &Value, out: &mut std::collections::HashSet<String>) {
+            match schema {
+                Value::Object(map) => {
+                    if let Some(Value::Object(props)) = map.get("properties") {
+                        out.extend(props.keys().cloned());
+                    }
+                    map.values().for_each(|v| properties(v, out));
+                }
+                Value::Array(items) => items.iter().for_each(|v| properties(v, out)),
+                _ => {}
+            }
+        }
+        let preamble = forge_provider::codex_harness_preamble();
+        let tools = test_server(true).tool_list();
+        for name in [
+            "shell",
+            "read_file",
+            "search",
+            "glob",
+            "list_dir",
+            "edit_file",
+            "multi_edit",
+            "write_file",
+            "append_file",
+            "delete_file",
+            "apply_patch",
+            "update_tasks",
+        ] {
+            assert!(deferred::is_core(name), "{name} is not on the lean surface");
+            let tool = tools
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("{name} is not served"));
+            let mut served = std::collections::HashSet::new();
+            properties(&Value::Object((*tool.input_schema).clone()), &mut served);
+            let open = format!("{name}({{");
+            let start = preamble
+                .find(&open)
+                .unwrap_or_else(|| panic!("the preamble does not spell {name}"));
+            let mut depth = 0usize;
+            let mut end = start + open.len() - 1;
+            for (i, c) in preamble[start + open.len() - 1..].char_indices() {
+                match c {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = start + open.len() - 1 + i;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let signature = &preamble[start + open.len()..end];
+            let words = signature
+                .split(|c: char| !(c.is_ascii_lowercase() || c == '_'))
+                .filter(|w| !w.is_empty() && !matches!(*w, "pending" | "in_progress" | "done"));
+            for word in words {
+                assert!(
+                    served.contains(word),
+                    "the preamble gives {name} an argument `{word}` its schema does not have"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_lean_shell_tool_does_not_send_the_model_to_an_unlisted_shell_job() {
+        let shell_description = |lean: bool| {
+            test_server(lean)
+                .tool_list()
+                .into_iter()
+                .find(|t| t.name == "shell")
+                .and_then(|t| t.description)
+                .unwrap()
+                .to_string()
+        };
+        assert!(shell_description(false).contains("the `shell_job` tool"));
+        let lean = shell_description(true);
+        assert!(!lean.contains("the `shell_job` tool"), "{lean}");
+        assert!(lean.contains("tool_call"), "{lean}");
     }
 
     #[test]

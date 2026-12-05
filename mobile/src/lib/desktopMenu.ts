@@ -16,16 +16,32 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import { router } from "expo-router";
 import { useEffect, useRef } from "react";
 
+import { isAppLockEngaged } from "../components/AppLock";
+import { answer as answerPermission } from "./api";
 import { useAuth } from "./auth";
+import { routeForDeepLink } from "./deepLinkCore";
 import { decisionCopy, isContentLocked, redactTrayTitle } from "./desktopNotifyCore";
 import { isTauri } from "./platform";
-import { useSessions } from "./queries";
+import { useDiagnostics, useSessions } from "./queries";
+import {
+  answerTrayDecision,
+  buildTrayDecision,
+  newestWaiting,
+  trayRowOrder,
+  type TrayDecisionSummary,
+  type TrayDecisionTarget,
+} from "./trayDecisionCore";
+import { useSessionSocket } from "./ws";
+import { checkDesktopUpdate } from "./updater";
 import { PROTOCOL_VERSION } from "./remoteProtocol";
 import { useTheme } from "../theme/ThemeProvider";
 import { formatRelativeTime } from "../theme/typography";
 
 /** Mirrors `menu::MENU_EVENT` in src-tauri/src/menu.rs. */
 const MENU_EVENT = "forge://menu";
+
+/** Mirrors `desktop_shell::DEEP_LINK_EVENT`. */
+const DEEP_LINK_EVENT = "forge://deep-link";
 
 /** Mirrors `tray::TRAY_SESSION_PREFIX`. */
 const TRAY_SESSION_PREFIX = "tray:session:";
@@ -61,9 +77,26 @@ export type DesktopMenuId =
   | "view:split-pane"
   | "view:terminal"
   | "view:usage"
-  | "view:notes"
+  | "view:tasks"
+  | "view:agents"
+  | "view:plan"
+  | "view:files"
+  | "view:pane-close"
+  | "view:pane-maximize"
+  | "view:pane-next"
+  | "view:pane-prev"
+  | "view:layout-focus"
+  | "view:layout-side-by-side"
+  | "view:layout-grid"
+  | "view:layout-review"
+  | "view:layout-reset"
   | "view:git-review"
+  | "view:ide-mode"
   | "view:browser-preview"
+  | "view:gallery"
+  | "view:actions"
+  | "view:notes"
+  | "view:ports"
   | "view:appearance:light"
   | "view:appearance:dark"
   | "view:appearance:system"
@@ -72,8 +105,10 @@ export type DesktopMenuId =
   | "help:acknowledgements"
   | "tray:open"
   | "tray:quick-composer"
+  | "tray:home-session"
   | "tray:decision:allow"
-  | "tray:decision:deny";
+  | "tray:decision:deny"
+  | "tray:decision:review";
 
 export type DesktopMenuHandler = () => void;
 
@@ -137,10 +172,13 @@ async function persistAppearance(preference: "light" | "dark" | "system"): Promi
 function runDefault(id: string): void {
   switch (id) {
     case "app:settings":
-    // Settings owns the desktop updater UI (checks on mount, renders the update card), so
-    // "Check for Updates…" is a navigation, not a second check.
-    case "app:check-updates":
       router.push("/settings");
+      return;
+    // Diagnostics & updates owns the desktop updater UI. It only checks on mount while the
+    // updater is idle, so a second "Check for Updates…" has to ask for the check itself.
+    case "app:check-updates":
+      router.push("/diagnostics");
+      void checkDesktopUpdate().catch(() => undefined);
       return;
     case "session:new":
       router.push("/new-session");
@@ -148,8 +186,6 @@ function runDefault(id: string): void {
     // The waiting decisions the design's "Approve" item acts on are exactly Inbox's contents;
     // an open session claims this id itself and answers in place.
     case "session:approve":
-    case "tray:decision:allow":
-    case "tray:decision:deny":
       router.push("/inbox");
       return;
     case "session:handoff":
@@ -193,6 +229,7 @@ function runDefault(id: string): void {
     // (unpaired, or a compact window), where the toggle has nothing to act on.
     case "session:quick-composer":
     case "tray:quick-composer":
+    case "tray:home-session":
     case "session:search":
     case "view:sidebar":
     case "view:usage":
@@ -205,19 +242,56 @@ function runDefault(id: string): void {
     case "session:share-replay":
       unwired(id, "the replay-share builder (ShareSheet)");
       return;
-    // Docked panels being built in parallel (DockHost's registry is `DockKind`-typed and
-    // currently only has "usage"). Each becomes one `useDesktopMenuAction` call in the
-    // component that owns the dock.
+    // Workbench panes, docks and layouts — claimed by `useWorkbenchCommands` inside
+    // RootNavigator, which holds the live workbench. Reaching here means that shell is not
+    // mounted (unpaired, or a compact window), where there is no workbench to act on.
     case "view:split-pane":
     case "view:terminal":
-    case "view:notes":
     case "view:git-review":
+    case "view:ide-mode":
     case "view:browser-preview":
-      unwired(id, "the split-pane/dock builder (components/shell/DockHost.tsx)");
+    case "view:gallery":
+    case "view:actions":
+    case "view:notes":
+    case "view:ports":
+    case "view:tasks":
+    case "view:agents":
+    case "view:plan":
+    case "view:files":
+    case "view:pane-close":
+    case "view:pane-maximize":
+    case "view:pane-next":
+    case "view:pane-prev":
+    case "view:layout-focus":
+    case "view:layout-side-by-side":
+    case "view:layout-grid":
+    case "view:layout-review":
+    case "view:layout-reset":
       return;
     default:
       unwired(id, "nobody");
   }
+}
+
+/** A chord pressed during a cold start arrives before RootNavigator has claimed its handler (it
+ * mounts after pairing state resolves), so wait for the claim instead of dropping the request. */
+function dispatchWhenClaimed(id: DesktopMenuId, attempts = 80): void {
+  if ((registry.get(id)?.length ?? 0) > 0 || attempts <= 0) {
+    dispatch(id);
+    return;
+  }
+  setTimeout(() => dispatchWhenClaimed(id, attempts - 1), 250);
+}
+
+function openDeepLink(link: string): void {
+  const route = routeForDeepLink(link);
+  if (route) router.push(route as never);
+}
+
+/** Run a menu action as if its menu item had been chosen — for in-app surfaces (the command
+ * palette) that offer the same action on platforms without a native menu bar. */
+export function runDesktopMenuAction(id: DesktopMenuId): void {
+  dispatch(id);
 }
 
 function dispatch(id: string): void {
@@ -246,9 +320,9 @@ export interface TraySummary {
   busy: number;
   waiting: number;
   costUsd?: number;
-  /** Pre-redacted headline of the decision at the top of the dropdown — see
-   * `desktopNotifyCore.ts`'s `decisionCopy`, which produces the generic form when locked. */
-  decision?: { title: string };
+  /** The newest waiting decision. `title` is pre-redacted (`decisionCopy`); `promptSeq` is set
+   * only when the tray may offer Allow/Deny — see `trayDecisionCore.ts`. */
+  decision?: TrayDecisionSummary;
   sessions: TraySessionSummary[];
 }
 
@@ -317,21 +391,79 @@ export function useDesktopNativeSync(): void {
   const { servers, activeServerId } = useAuth();
   const { setScheme } = useTheme();
   const { data: sessions } = useSessions();
+  const { data: diagnostics } = useDiagnostics();
   const lastPushed = useRef<string | null>(null);
 
   useDesktopMenuAction("view:appearance:light", () => setScheme("light"));
   useDesktopMenuAction("view:appearance:dark", () => setScheme("dark"));
   useDesktopMenuAction("view:appearance:system", () => setScheme("system"));
-
   const activeServer = servers.find((server) => server.id === activeServerId);
   const host = activeServer?.name;
+  // The About panel's "daemon x.y.z · host" line; without the version it showed only the host.
+  const daemonVersion = diagnostics?.host.version;
   // Anywhere-routed sessions are end-to-end encrypted; their titles must not reach the menu bar.
   const locked = isContentLocked(activeServer?.transport);
 
   useEffect(() => {
     if (!isTauri) return;
-    void pushAboutInfo({ host });
-  }, [host]);
+    void pushAboutInfo({ host, daemonVersion });
+  }, [host, daemonVersion]);
+
+  // The tray's decision rows need what the fleet list does not carry — whether the newest
+  // waiting session is asking a permission (yes/no) or a question, and its `prompt_seq` — so
+  // that one session is watched over its socket, the same short attach DecisionCard uses.
+  const newest = newestWaiting(sessions ?? []);
+  const { snapshot: decisionSnapshot } = useSessionSocket(
+    isTauri && newest ? (activeServer?.baseUrl ?? null) : null,
+    isTauri ? (newest?.id ?? null) : null,
+  );
+  const decision = newest
+    ? buildTrayDecision({
+        title: decisionCopy({ sessionTitle: newest.title, locked }).title,
+        serverId: activeServerId,
+        sessionId: newest.id,
+        snapshot: decisionSnapshot,
+        contentLocked: locked,
+      })
+    : undefined;
+
+  const live = useRef({ servers, activeServerId, decisionSnapshot });
+  useEffect(() => {
+    live.current = { servers, activeServerId, decisionSnapshot };
+  }, [servers, activeServerId, decisionSnapshot]);
+  useEffect(() => {
+    if (!isTauri) return;
+    decisionHandler = (id, target) => {
+      const { servers: stored, activeServerId: activeId, decisionSnapshot: snap } = live.current;
+      const openTarget = () => {
+        void openMainWindow();
+        router.push(target && target.serverId === activeId ? `/session/${target.sessionId}` : "/inbox");
+      };
+      if (id === "tray:decision:review") {
+        openTarget();
+        return;
+      }
+      if (id !== "tray:decision:allow" && id !== "tray:decision:deny") return;
+      void answerTrayDecision(target, id === "tray:decision:allow", {
+        appLocked: isAppLockEngaged(),
+        currentPromptSeq: (sessionId) =>
+          target?.serverId === activeId && snap?.session_id === sessionId && snap.permission_prompt != null
+            ? snap.prompt_seq
+            : null,
+        resolveBaseUrl: (serverId) => stored.find((server) => server.id === serverId)?.baseUrl ?? null,
+        answer: answerPermission,
+      }).then((result) => {
+        if (result === "answered") return;
+        // Locked: bring the app up to its unlock gate and go nowhere. Anything else (prompt
+        // changed, server gone, daemon refused): show the user the session as it is now.
+        if (result === "locked") void openMainWindow();
+        else openTarget();
+      });
+    };
+    return () => {
+      decisionHandler = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (!isTauri) return;
@@ -341,10 +473,8 @@ export function useDesktopNativeSync(): void {
       busy: rows.filter((row) => row.busy && !row.waiting).length,
       waiting: waiting.length,
       costUsd: rows.reduce((total, row) => total + (row.cost_usd || 0), 0) || undefined,
-      decision: waiting[0]
-        ? { title: decisionCopy({ sessionTitle: waiting[0].title, locked }).title }
-        : undefined,
-      sessions: rows.slice(0, TRAY_SESSION_LIMIT).map((row) => ({
+      decision,
+      sessions: trayRowOrder(rows).slice(0, TRAY_SESSION_LIMIT).map((row) => ({
         id: row.id,
         title: redactTrayTitle(row.title, locked),
         state: row.waiting ? "waiting" : row.busy ? "busy" : "idle",
@@ -356,7 +486,20 @@ export function useDesktopNativeSync(): void {
     if (encoded === lastPushed.current) return;
     lastPushed.current = encoded;
     void pushTraySummary(summary);
-  }, [sessions, locked]);
+  }, [sessions, locked, decision]);
+}
+
+/** Tray decision rows are answered here rather than through the menu registry: they carry the
+ * exact prompt they were built for, which a plain `() => void` handler cannot receive. */
+let decisionHandler: ((id: string, target: TrayDecisionTarget | null) => void) | null = null;
+
+async function openMainWindow(): Promise<void> {
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("tray_open_main");
+  } catch {
+    // The window is already up whenever this runs from an in-app path.
+  }
 }
 
 /**
@@ -371,10 +514,31 @@ export function useDesktopMenu(): void {
 
     void (async () => {
       const { listen } = await import("@tauri-apps/api/event");
-      const stop = await listen<{ id: string }>(MENU_EVENT, (event) => dispatch(event.payload.id));
-      if (active) unlisten = stop;
-      else stop();
-    })();
+      const stop = await listen<{ id: string; decision?: TrayDecisionTarget }>(MENU_EVENT, (event) => {
+        const { id, decision } = event.payload;
+        if (id.startsWith("tray:decision:")) {
+          if (decisionHandler) decisionHandler(id, decision ?? null);
+          else router.push("/inbox");
+          return;
+        }
+        dispatch(id);
+      });
+      const stopLinks = await listen<string>(DEEP_LINK_EVENT, (event) => openDeepLink(event.payload));
+      if (!active) {
+        stop();
+        stopLinks();
+        return;
+      }
+      unlisten = () => {
+        stop();
+        stopLinks();
+      };
+      // Listening now: collect whatever the shell parked while this webview was still booting.
+      const { invoke } = await import("@tauri-apps/api/core");
+      const backlog = await invoke<{ quickComposer: boolean; deepLinks: string[] }>("desktop_shell_ready");
+      for (const link of backlog.deepLinks) openDeepLink(link);
+      if (backlog.quickComposer) dispatchWhenClaimed("session:quick-composer");
+    })().catch(() => undefined);
 
     // App-level About facts are context-free, so they can be pushed from here; the daemon line
     // is filled in by whoever holds the paired-server state.

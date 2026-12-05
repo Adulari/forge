@@ -20,7 +20,8 @@ import React from "react";
 import { Platform, StyleSheet } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { useSessions } from "../../lib/queries";
+import { waitingScoped } from "../../lib/allHostRows";
+import { useAllHostRows } from "../../lib/useAllHostRows";
 import { useTokens } from "../../theme/ThemeProvider";
 import { useBreakpoint } from "../../theme/useBreakpoint";
 
@@ -42,8 +43,7 @@ const SettingsTabIcon = makeTabIcon(Settings2);
 
 function IOSNativeTabs() {
   const tokens = useTokens();
-  const { data: sessions } = useSessions();
-  const waitingCount = sessions?.filter((session) => session.waiting).length ?? 0;
+  const waitingCount = waitingScoped(useAllHostRows()).length;
 
   return (
     <NativeTabs
@@ -79,17 +79,18 @@ function IOSNativeTabs() {
   );
 }
 
-function StandardTabs() {
+function StandardTabs({ barless }: { barless: boolean }) {
   const tokens = useTokens();
-  const { data: sessions } = useSessions();
-  const waitingCount = sessions?.filter((session) => session.waiting).length ?? 0;
+  const waitingCount = waitingScoped(useAllHostRows()).length;
   const insets = useSafeAreaInsets();
   const webTabBar = Platform.OS === "web" ? { height: 58 + insets.bottom, paddingBottom: insets.bottom } : null;
 
   return (
     <Tabs
+      tabBar={barless ? () => null : undefined}
       screenOptions={{
         headerShown: false,
+        freezeOnBlur: barless,
         tabBarStyle: {
           // Machined's tab-bar/footer band reads a shade darker than the card
           // background (`bg2`) — `bg0` is the closest existing token to the design's
@@ -137,7 +138,8 @@ export default function TabsLayout() {
 
   // Expanded layouts navigate by the persistent Fleet rail, not a tab bar. The swipe pager lives
   // in each tab route (see components/TabPager.tsx for why it cannot wrap the navigator).
-  if (isExpanded) return <Slot />;
-  if (Platform.OS === "ios") return <IOSNativeTabs />;
-  return <StandardTabs />;
+  if (Platform.OS === "ios") return isExpanded ? <Slot /> : <IOSNativeTabs />;
+  // One navigator for both widths: swapping a Slot (stack state) for Tabs on a window resize hands
+  // the tab view a stack state with no preloadedRouteKeys and the screen throws.
+  return <StandardTabs barless={isExpanded} />;
 }

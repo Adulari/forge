@@ -42,8 +42,11 @@ After install, verify it works:
 forge --version
 ```
 
-Running `forge` with no arguments prints a short orientation panel — the commands to set up a
-provider if you have none yet, and the handful you need day to day. `forge --help` lists everything.
+Running `forge` in a terminal for the first time opens the guided setup
+([onboarding](features/onboarding.md)): it shows what it found on your machine, connects a model
+(free tiers first, subscriptions with one sign-in), and sets the rest to sensible defaults. Press
+Enter on "Set up everything recommended" and you are done in a few keys. The steps below are the
+same things by hand. `forge setup` reopens it any time; `forge --help` lists everything.
 
 ---
 
@@ -63,10 +66,14 @@ Forge works with many providers. The easiest way to get started for free:
 
 ### Option B: Already have Claude Code or Codex CLI installed?
 
-Run Forge on top of your existing subscription — no new key needed:
+Run Forge on top of your existing subscription — no new provider key needed. The claude bridge
+authenticates with a long-lived token, not your interactive `claude` login (see
+[the claude bridge's authentication](features/persistent-bridge-transport.md#claude-bridge-authentication)):
 ```bash
+forge setup                          # one sign-in: Forge runs `claude setup-token` and keeps the token
+# by hand: claude setup-token, then forge auth claude_oauth_token (or export CLAUDE_CODE_OAUTH_TOKEN)
 forge run --model claude-cli::sonnet "hello"   # uses your Claude subscription
-forge run --model codex-cli::gpt-5.4-mini "hello"   # uses your Codex subscription
+forge run --model codex-cli::gpt-5.6-luna "hello"   # uses your Codex subscription
 ```
 
 ### Option C: Run fully offline (no key, no internet)
@@ -124,7 +131,7 @@ This opens Forge's interactive TUI. You'll see the FORGE logo, your connected pr
 - `↑ / ↓` — scroll through the transcript
 - `/model` — switch models mid-session
 - `/` — open the command palette (all slash commands)
-- `y / n / a` — allow / deny / always-allow a permission prompt
+- `y / n / a / s` — allow / deny / always-allow / allow for this session a permission prompt (`Tab` adds a note the model reads)
 
 **Prefer a simpler view?** Use inline mode — output flows in your terminal's native scrollback:
 ```bash
@@ -207,8 +214,9 @@ Forge handles this automatically (waits out the reset and retries the best model
 
 **Permission prompts blocking everything**
 In chat, answer `a` (always) to allow that tool immediately and persist a project allow rule in
-`.forge/config.toml` for future turns and sessions, or run with `--mode accept-edits` to
-auto-approve file writes while continuing to ask before shell commands.
+`.forge/config.toml` for future turns and sessions (`s` allows it for this session only and saves
+nothing), or run with `--mode accept-edits` to auto-approve file writes while continuing to ask
+before shell commands.
 
 ---
 

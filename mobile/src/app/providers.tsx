@@ -5,28 +5,29 @@ import {
   ShieldCheck,
   Trash2,
 } from "lucide-react-native";
+import { PageHeader } from "../components/ds/PageHeader";
 import React, { useEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
-  Pressable,
   RefreshControl,
   StyleSheet,
   Text,
   View,
 } from "react-native";
 
-import { BackLink } from "../components/ds/BackLink";
 import { Badge, type BadgeTone } from "../components/ds/Badge";
 import { Button } from "../components/ds/Button";
 import { ConfirmDialog } from "../components/ds/ConfirmDialog";
 import { EmptyState } from "../components/ds/EmptyState";
 import { IconButton } from "../components/ds/IconButton";
 import { Input } from "../components/ds/Input";
+import { ProviderGlyph } from "../components/ds/ProviderGlyph";
 import { Screen } from "../components/ds/Screen";
 import { SectionHeader } from "../components/ds/SectionHeader";
 import { Segmented } from "../components/ds/Segmented";
 import { Sheet } from "../components/ds/Sheet";
 import { Switch } from "../components/ds/Switch";
+import { AgentInstallsSection } from "../components/settings/AgentInstallsSection";
 import { useToast } from "../components/ds/ToastHost";
 import { DesktopDrillDown } from "../components/fleet/DesktopDrillDown";
 import {
@@ -52,10 +53,13 @@ import {
   useSwitchOAuthAccount,
 } from "../lib/queries";
 import { providerReadiness } from "../lib/modelCatalog";
+import { providerFamily } from "../lib/providerFamily";
 import { supportsDirectDaemonEndpoints } from "../lib/transport";
 import { useTokens } from "../theme/ThemeProvider";
-import { radii, space } from "../theme/tokens";
+import { radii, space, type ColorTokens } from "../theme/tokens";
 import { monoFamily, type, tabularNums } from "../theme/typography";
+import { keyVerdict, verdictDetail, verdictHeadline } from "../lib/providerVerdict";
+import { useClockSeconds } from "../components/ds/relativeClock";
 import { SettingsShell } from "./(tabs)/settings";
 import { usePullRefresh } from "../lib/usePullRefresh";
 
@@ -73,14 +77,24 @@ function errorMessage(error: unknown, fallback: string): string {
 
 function statusTone(provider: ProviderRow): BadgeTone {
   if (!provider.enabled) return "neutral";
+  if (keyVerdict(provider)) return "danger";
   if (provider.auth_status === "ready" || provider.auth_status === "configured") return "success";
   if (provider.auth_status === "expired" || provider.auth_status === "missing") return "danger";
   if (provider.auth_status === "stopped" || provider.auth_status === "unverified") return "warn";
   return "neutral";
 }
 
+function toneColor(tone: BadgeTone, tokens: ColorTokens): string {
+  if (tone === "success") return tokens.success;
+  if (tone === "danger") return tokens.danger;
+  if (tone === "warn") return tokens.warn;
+  return tokens.ink4;
+}
+
 function statusLabel(provider: ProviderRow): string {
   if (!provider.enabled) return "disabled";
+  const headline = verdictHeadline(provider);
+  if (headline) return headline;
   switch (provider.auth_status) {
     case "configured":
       return "configured";
@@ -137,6 +151,8 @@ function ProviderItem({
   onRemoveAccount: (provider: ProviderRow, account: ProviderOAuthAccount) => void;
 }) {
   const tokens = useTokens();
+  const nowSeconds = useClockSeconds();
+  const verdict = verdictDetail(provider, nowSeconds);
   const source = provider.environment_key_present
     ? `environment · ${provider.env_var}`
     : provider.stored_key_fingerprints.length > 0
@@ -158,20 +174,10 @@ function ProviderItem({
   return (
     <View style={[styles.provider, { borderBottomColor: tokens.hairline }]}>
       <View style={styles.providerHeader}>
-        <View
-          style={[
-            styles.statusDot,
-            {
-              backgroundColor: !provider.enabled
-                ? tokens.ink4
-                : provider.configured
-                  ? tokens.success
-                  : provider.auth_status === "unverified" || provider.auth_status === "stopped"
-                    ? tokens.warn
-                    : tokens.danger,
-            },
-          ]}
-        />
+        {/* Same tone as the badge beside it: keying the dot off `configured` painted an expired
+            or unverified login green next to a red EXPIRED / amber VERIFY LOGIN badge. */}
+        <View style={[styles.statusDot, { backgroundColor: toneColor(statusTone(provider), tokens) }]} />
+        <ProviderGlyph provider={providerFamily(provider.id) !== "other" ? provider.id : provider.label} size={15} color={provider.enabled ? tokens.ink2 : tokens.ink4} accessibilityLabel={null} />
         <View style={styles.providerTitle}>
           <Text style={[styles.providerName, { color: provider.enabled ? tokens.ink : tokens.ink2 }]} numberOfLines={1}>
             {provider.label}
@@ -193,6 +199,11 @@ function ProviderItem({
       {provider.kind === "api_key" || provider.kind === "custom" || provider.kind === "azure" ? (
         <Text style={[type.monoMeta, { color: tokens.ink4 }]}>{source}</Text>
       ) : null}
+      {verdict ? (
+        <Text style={[type.monoMeta, { color: tokens.danger }]} numberOfLines={3}>
+          {verdict}
+        </Text>
+      ) : null}
       {provider.endpoint ? (
         <Text style={[type.monoMeta, { color: tokens.ink4 }]} numberOfLines={2}>
           {provider.endpoint}
@@ -205,7 +216,7 @@ function ProviderItem({
         </Text>
       ) : null}
       {provider.login_command ? (
-        <Text style={[type.monoMeta, styles.command, { color: tokens.ink3 }]}>
+        <Text style={[type.monoMeta, styles.command, { color: tokens.ink3, backgroundColor: tokens.bg2 }]}>
           setup: {provider.login_command}
         </Text>
       ) : null}
@@ -259,7 +270,7 @@ function ProviderItem({
         {!provider.keyless && ["api_key", "custom", "azure"].includes(provider.kind) ? (
           <Button
             label={provider.stored_key_fingerprints.length > 0 ? "Add / replace key" : "Store key"}
-            variant="secondary"
+            variant={keyVerdict(provider) ? "primary" : "secondary"}
             icon={<KeyRound size={15} strokeWidth={1.75} color={tokens.ink2} />}
             disabled={mutationBusy}
             onPress={() => onKey(provider)}
@@ -677,32 +688,21 @@ function ProvidersScreenBody() {
       }
       contentContainerStyle={styles.content}
     >
-      <View style={styles.headerRow}>
-        <BackLink />
-        <View style={styles.flexFill} />
-        {direct ? (
+      <PageHeader
+        title="Providers & accounts"
+        subtitle="Credentials, subscription accounts, endpoints, and routing availability on this Forge host."
+        trailing={direct ? (
           <>
-            <Pressable
+            <Button
+              label={providers.some((provider) => provider.kind === "azure") ? "Azure" : "Add Azure"}
+              variant="secondary"
               onPress={() => setAzureSheet({ visible: true, provider: providers.find((provider) => provider.kind === "azure") ?? null })}
-              accessibilityRole="button"
               accessibilityLabel="Add or edit Azure OpenAI"
-            >
-              <Text style={[styles.add, { color: tokens.accent }]}>Azure</Text>
-            </Pressable>
-            <Pressable
-              onPress={() => setCustomSheet({ visible: true, provider: null })}
-              accessibilityRole="button"
-              accessibilityLabel="Add custom provider"
-            >
-              <Text style={[styles.add, { color: tokens.accent }]}>+ Endpoint</Text>
-            </Pressable>
+            />
+            <Button label="Add endpoint" variant="secondary" onPress={() => setCustomSheet({ visible: true, provider: null })} accessibilityLabel="Add custom provider" />
           </>
         ) : null}
-      </View>
-      <Text style={[type.title, { color: tokens.ink }]}>Providers &amp; accounts</Text>
-      <Text style={[type.sub, { color: tokens.ink3 }]}>
-        Credentials, subscription accounts, endpoints, and routing availability on this Forge host.
-      </Text>
+      />
 
       {!direct ? (
         <View style={[styles.directBanner, { borderColor: tokens.border, backgroundColor: tokens.bg2 }]}>
@@ -735,6 +735,7 @@ function ProvidersScreenBody() {
               </Text>
             </View>
           ) : null}
+          <AgentInstallsSection onChanged={() => void query.refetch()} />
           {sections.map((section) =>
             section.rows.length > 0 ? (
               <View key={section.key}>
@@ -848,6 +849,7 @@ const styles = StyleSheet.create({
   providerTitle: { flex: 1, minWidth: 0, gap: 2 },
   providerName: { fontSize: 14, fontFamily: monoFamily.bold },
   command: {
+    alignSelf: "flex-start",
     borderRadius: radii.radius4,
     paddingHorizontal: space.space8,
     paddingVertical: space.space4,

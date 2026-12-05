@@ -9,16 +9,21 @@ pub(crate) async fn chat(
     plain: bool,
     fullscreen: bool,
     pin: Option<String>,
+    mut first_prompt: Option<String>,
 ) -> Result<()> {
-    maybe_first_run_setup(mock)?;
+    crate::startup_trace::mark("chat entered");
+    let resuming = !matches!(resume_mode, ResumeMode::Fresh);
+    let _ = crate::onboarding::maybe_open(mock, resuming)?;
+    crate::startup_trace::mark("first-run check");
     maybe_autostart_local();
+    crate::startup_trace::mark("local autostart check");
     // Default to the interactive (animated) TUI on a real terminal.
     let dumb_term = std::env::var("TERM").is_ok_and(|t| t == "dumb");
     if !plain && !dumb_term && std::io::stdout().is_terminal() {
         // Update check happens in background inside run_chat_tui (via the UiMsg channel) so it
         // never delays TUI startup. The check has a 3s network timeout — blocking here would
         // freeze the terminal for up to 3s once per day.
-        let ran = run_chat_tui(mock, mode, resume_mode, fullscreen, pin).await;
+        let ran = run_chat_tui(mock, mode, resume_mode, fullscreen, pin, first_prompt).await;
         return match super::super::switch::take_requested() {
             Some(id) if ran.is_ok() => {
                 super::super::switch::switch_forge_session_to_claude(&id).await
@@ -27,7 +32,9 @@ pub(crate) async fn chat(
         };
     }
     // Plain path: blocking update check is fine (no TUI to corrupt).
-    update_check::maybe_notify(&forge_config::load().unwrap_or_default()).await;
+    let update_config = forge_config::load().unwrap_or_default();
+    crate::update_auto::on_launch(&update_config).await;
+    update_check::maybe_notify(&update_config).await;
 
     // Plain line mode: read prompts from stdin.
     // Picker is already ruled out by resolve_resume_mode for headless/plain.
@@ -52,41 +59,15 @@ pub(crate) async fn chat(
             )
         );
     }
-    {
-        let sid = session.session_id().to_string();
-        let hooks = session.hooks().to_vec();
-        let workspace = session.workspace_root().to_path_buf();
-        let context = forge_core::hooks::run_session_hooks_in(
-            &hooks,
-            forge_config::HookEvent::SessionStart,
-            &sid,
-            Some(&workspace),
-        )
-        .await;
-        for c in &context {
-            session.inject_hook_context(c);
-        }
-    }
-    while let Some(line) = session.read_line() {
+    session.fire_session_start(None).await;
+    // `forge chat "prompt"`: the first message comes from the command line, then stdin takes over.
+    while let Some(line) = first_prompt.take().or_else(|| session.read_line()) {
         match chat_action(&line) {
             ChatAction::Quit => break,
             ChatAction::Skip => continue,
             ChatAction::Run(task) => {
                 session.name_from_prompt(&task);
-                let hooks = session.hooks().to_vec();
-                let hook_workspace = session.workspace_root().to_path_buf();
-                let hook_runner = session.llm_hook_runner().await;
-                let task = match forge_core::hooks_llm::with_runner(
-                    hook_runner,
-                    forge_core::hooks::run_prompt_hooks_for(
-                        &hooks,
-                        &task,
-                        Some(&hook_workspace),
-                        session.id(),
-                    ),
-                )
-                .await
-                {
+                let task = match session.run_prompt_submit_hooks(&task).await {
                     Ok(t) => t,
                     Err(reason) => {
                         eprintln!(
@@ -105,17 +86,11 @@ pub(crate) async fn chat(
             }
         }
     }
-    {
-        let sid = session.session_id().to_string();
-        let hooks = session.hooks().to_vec();
-        let workspace = session.workspace_root().to_path_buf();
-        forge_core::hooks::run_session_hooks_in(
-            &hooks,
-            forge_config::HookEvent::SessionEnd,
-            &sid,
-            Some(&workspace),
-        )
-        .await;
+    session.fire_session_end("prompt_input_exit").await;
+    if std::io::stdout().is_terminal() {
+        if let Some(line) = super::exit_hint::exit_hint(&session) {
+            println!("{line}");
+        }
     }
     Ok(())
 }

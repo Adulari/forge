@@ -12,7 +12,6 @@ description = "Lattice — native tree-sitter code-intelligence graph persisted 
 name = "forge_index"
 
 [dependencies]
-forge-types = { workspace = true }
 forge-store = { workspace = true }
 forge-config = { workspace = true }
 thiserror = { workspace = true }
@@ -32,7 +31,7 @@ tree-sitter-c-sharp = "0.23.5"
 tree-sitter-php = "0.25.1"
 tree-sitter-elixir = "0.3.5"
 tree-sitter-lua = "0.5.0"
-tree-sitter-ocaml = "0.25.0"
+tree-sitter-ocaml = "0.26.0"
 tree-sitter-bash = "0.25.1"
 tree-sitter-haskell = "0.23.1"
 tree-sitter-scala = "0.26.0"

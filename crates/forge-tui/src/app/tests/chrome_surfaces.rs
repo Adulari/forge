@@ -91,7 +91,9 @@ fn inline_has_no_header_and_the_region_stays_fourteen_rows() {
 
 #[test]
 fn fullscreen_chrome_is_five_rows_at_80_by_24() {
-    let rows = screen_rows(&located(), 80, 24);
+    let mut app = located();
+    app.context_limit = Some(32_000);
+    let rows = screen_rows(&app, 80, 24);
     assert!(rows[0].contains("✦ forge"));
     // Composer (3 rows) and status line (1 row) are the last four rows.
     assert!(rows[20].starts_with('╭'), "{}", rows[20]);
@@ -121,7 +123,7 @@ fn the_composer_border_carries_the_mode_chip_and_hints() {
 }
 
 #[test]
-fn queue_and_multiline_chips_join_the_mode_chip() {
+fn the_multiline_chip_joins_the_mode_chip_and_the_queue_has_its_own_band() {
     let mut app = located();
     app.temper = "Ask".into();
     app.queued = vec!["next".into(), "after".into()];
@@ -132,7 +134,15 @@ fn queue_and_multiline_chips_join_the_mode_chip() {
         .iter()
         .find(|r| r.starts_with('╭'))
         .expect("composer top border");
-    assert!(top.contains("2 lines · 2 queued · Ask"), "{top}");
+    assert!(top.contains("2 lines · Ask"), "{top}");
+    assert!(
+        !top.contains("queued"),
+        "the queue is not stated twice: {top}"
+    );
+    assert!(
+        rows.iter().any(|r| r.contains("2 queued")),
+        "the band above the composer says it: {rows:#?}"
+    );
 }
 
 #[test]
@@ -194,6 +204,61 @@ fn a_stop_reason_moves_to_the_border_and_leads_the_hints_with_recovery() {
 }
 
 #[test]
+fn a_turn_that_failed_on_a_missing_model_points_at_model_not_at_resending() {
+    let failed = |message: &str| {
+        let mut app = routed(located());
+        app.apply(PresenterEvent::Error(message.into()));
+        app.apply(PresenterEvent::Done {
+            final_text: String::new(),
+            stop_reason: forge_types::StopReason::NoOutput,
+        });
+        screen_rows(&app, 120, 24)
+    };
+
+    let rows = failed(
+        "turn failed: model 'x' isn't available (no provider knows this id). Run /model to pick another.",
+    );
+    let top = rows.iter().find(|r| r.starts_with('╭')).unwrap();
+    assert!(
+        !top.contains("Model unavailable") && !top.contains("send the message again"),
+        "the turn error is the one statement; the border only points at /model: {top}"
+    );
+    let bottom = rows.iter().find(|r| r.starts_with('╰')).unwrap();
+    assert!(bottom.contains("/model pick another"), "{bottom}");
+    assert!(!bottom.contains("continue resume"), "{bottom}");
+
+    // Any other failed turn keeps the generic recovery.
+    let rows = failed("the provider exploded");
+    let top = rows.iter().find(|r| r.starts_with('╭')).unwrap();
+    assert!(
+        top.contains("No output, the turn failed · send the message again"),
+        "{top}"
+    );
+}
+
+#[test]
+fn the_model_hint_does_not_outlive_the_turn_it_belongs_to() {
+    let mut app = routed(located());
+    app.apply(PresenterEvent::Error(
+        "model 'x' isn't available (not available on this account). Run /model to pick another."
+            .into(),
+    ));
+    app.apply(PresenterEvent::Done {
+        final_text: String::new(),
+        stop_reason: forge_types::StopReason::NoOutput,
+    });
+    app.submit_user("try again");
+    app.apply(PresenterEvent::Error("the provider exploded".into()));
+    app.apply(PresenterEvent::Done {
+        final_text: String::new(),
+        stop_reason: forge_types::StopReason::NoOutput,
+    });
+    let rows = screen_rows(&app, 120, 24);
+    let top = rows.iter().find(|r| r.starts_with('╭')).unwrap();
+    assert!(top.contains("send the message again"), "{top}");
+}
+
+#[test]
 fn hints_drop_from_the_second_to_last_backwards_and_keep_keys_last() {
     let all = vec![
         hint("/", "commands"),
@@ -220,7 +285,7 @@ fn hints_drop_from_the_second_to_last_backwards_and_keep_keys_last() {
 }
 
 #[test]
-fn the_status_line_is_one_row_with_the_model_cost_tokens_and_gauge() {
+fn the_status_line_is_one_row_with_the_model_cost_and_gauge_and_says_nothing_twice() {
     let mut app = routed(located());
     app.cost_usd = 0.0;
     app.turn_ran = true;
@@ -231,18 +296,47 @@ fn the_status_line_is_one_row_with_the_model_cost_tokens_and_gauge() {
     assert_eq!(crate::app::render::statusline_height(&app), 1);
     let rows = screen_rows(&app, 100, 24);
     let status = rows.last().unwrap();
-    assert!(status.contains("llama3.2 · trivial"), "{status}");
-    assert!(status.contains("↑72 ↓30"), "{status}");
+    assert!(status.contains("llama3.2"), "{status}");
+    assert!(
+        !status.contains("simple") && !status.contains("trivial"),
+        "the tier is router vocabulary: {status}"
+    );
+    assert!(
+        !status.contains("↑72"),
+        "the finished turn's tokens are in its footer: {status}"
+    );
     assert!(status.contains("ctx ▱▱▱▱▱▱▱▱ 0% of 32k"), "{status}");
-    assert!(status.contains("mesh auto"), "{status}");
+    assert!(
+        !status.contains("mesh auto") && !status.contains("⟨auto⟩"),
+        "a default is not a chip: {status}"
+    );
+    app.busy = true;
+    let busy = screen_rows(&app, 100, 24).pop().unwrap();
+    assert!(busy.contains("↑72 ↓30"), "the live counter: {busy}");
+    app.busy = false;
+    app.effort = Some(forge_types::EffortLevel::High);
+    let pinned = screen_rows(&app, 100, 24).pop().unwrap();
+    assert!(pinned.contains("mesh high"), "a choice is shown: {pinned}");
+}
+
+#[test]
+fn a_status_line_with_nothing_to_report_draws_no_placeholders() {
+    let app = routed(located());
+    let status = screen_rows(&app, 100, 24).pop().unwrap();
+    assert!(
+        !status.contains("ctx") && !status.contains("untracked"),
+        "no gauge before a number, no cost cell for an unpriced model: {status}"
+    );
 }
 
 #[test]
 fn status_widgets_drop_in_priority_order_and_a_marker_counts_them() {
     let mut app = routed(located());
+    app.busy = true;
     app.turn_ran = true;
     app.turn_in = 72;
     app.turn_out = 30;
+    app.effort = Some(forge_types::EffortLevel::High);
     app.context_tokens = 1_000;
     app.context_limit = Some(32_000);
     app.mcp_count = 3;
@@ -251,18 +345,18 @@ fn status_widgets_drop_in_priority_order_and_a_marker_counts_them() {
         .push(forge_config::StatuslineWidget::McpStatus);
     let wide = screen_rows(&app, 140, 24).pop().unwrap();
     assert!(
-        wide.contains("3 mcp") && wide.contains("↑72 ↓30") && wide.contains("mesh auto"),
+        wide.contains("3 mcp") && wide.contains("↑72 ↓30") && wide.contains("mesh high"),
         "{wide}"
     );
     assert_eq!(dropped_widgets(&app, 140), 0);
     // Extras (mcp) go before tokens, tokens before mesh; the gauge and model stay.
-    let mid = screen_rows(&app, 74, 24).pop().unwrap();
+    let mid = screen_rows(&app, 65, 24).pop().unwrap();
     assert!(!mid.contains("3 mcp"), "{mid}");
     assert!(mid.contains("↑72 ↓30"), "{mid}");
-    assert_eq!(dropped_widgets(&app, 74), 1);
+    assert_eq!(dropped_widgets(&app, 65), 1);
     let tight = screen_rows(&app, 40, 24).pop().unwrap();
     assert!(!tight.contains("↑72"), "{tight}");
-    assert!(!tight.contains("mesh auto"), "{tight}");
+    assert!(!tight.contains("mesh high"), "{tight}");
     assert!(
         tight.contains("llama3.2"),
         "the model is the last widget standing: {tight}"
@@ -272,6 +366,51 @@ fn status_widgets_drop_in_priority_order_and_a_marker_counts_them() {
         tight.contains('+'),
         "a +N marker counts the dropped widgets: {tight}"
     );
+}
+
+#[test]
+fn the_anywhere_sync_widget_shows_health_and_hides_when_sync_is_off() {
+    use forge_config::account_sync::SyncBadge;
+    let mut app = routed(located());
+    app.statusline_config.left = vec![forge_config::StatuslineWidget::AnywhereSync];
+    let badge = |pending, conflicts, error| {
+        Some(SyncBadge {
+            updated_at_ms: 0,
+            pending,
+            conflicts,
+            error,
+        })
+    };
+    assert!(!screen_rows(&app, 100, 24).pop().unwrap().contains("sync"));
+    app.anywhere_sync = badge(0, 0, false);
+    assert!(screen_rows(&app, 100, 24).pop().unwrap().contains("sync ✓"));
+    app.anywhere_sync = badge(2, 0, false);
+    assert!(screen_rows(&app, 100, 24)
+        .pop()
+        .unwrap()
+        .contains("sync 2↑"));
+    app.anywhere_sync = badge(0, 1, false);
+    assert!(screen_rows(&app, 100, 24).pop().unwrap().contains("sync !"));
+}
+
+#[test]
+fn the_sync_badge_appears_by_itself_while_sync_is_on_and_can_be_hidden() {
+    use forge_config::account_sync::SyncBadge;
+    let mut app = routed(located());
+    assert!(!app
+        .statusline_config
+        .lists(&forge_config::StatuslineWidget::AnywhereSync));
+    let last = |app: &App| screen_rows(app, 100, 24).pop().unwrap();
+    assert!(!last(&app).contains("sync"), "no badge, nothing to show");
+    app.anywhere_sync = Some(SyncBadge {
+        updated_at_ms: 0,
+        pending: 0,
+        conflicts: 0,
+        error: false,
+    });
+    assert!(last(&app).contains("sync ✓"), "{}", last(&app));
+    app.statusline_config.hide_sync_badge = true;
+    assert!(!last(&app).contains("sync"), "removed by the user");
 }
 
 #[test]
@@ -671,6 +810,7 @@ fn status_fits_the_inline_region_and_wraps_long_rows_instead_of_clipping() {
         Some("/home/someone/a/very/long/path/to/a/project/checkout/worktree".into());
     app.remote_active = true;
     app.status_open = true;
+    app.context_limit = Some(32_000);
     let rows = screen_rows(&app, 80, LIVE_H);
     assert_eq!(rows.len(), 14);
     let all = rows.join("\n");

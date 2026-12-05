@@ -19,11 +19,15 @@
 >   an open turn a notice sits on the rail. forge-cli keeps its call sites: a leading legacy glyph
 >   (`⚠ ✖ ✕ ⏹ ⚙ ◈ ※ →`) is classified into the four kinds. Status text that arrives as a warning
 >   (nothing to compact, the completeness review, the CLI-bridge notice) is information, and the
->   bridge notice prints once per session. Notices that repeat with only digits changed fold into
+>   bridge notice prints once per installation and once per process, as one row
+>   (`CLI bridge: uses your local login; provider terms may limit third-party use (/help)`; `/help`
+>   keeps the full text under Notes). Notices that repeat with only digits changed fold into
 >   one `×N` row: full-screen rewrites the row, inline prints the first and, when the run ends, the
 >   final one. An error with a known fix gets a `Next:` line.
 > - Inline mode prints a finished tool card once, when its result lands (see
 >   [tui-tool-cards.md](tui-tool-cards.md)); the running call is shown in the composer border.
+>   Full-screen folds each run of calls into one summary row that opens on a click; inline does
+>   not, because a row printed to native scrollback cannot be reopened.
 > - Reasoning is one faint italic line (`▸ Thought for 12s`); `/thinking` opens it behind an inner
 >   rail. A re-answer after the completeness review starts a new segment, and an identical
 >   duplicate is dropped. The recap row appears only after a long (over twelve rows) or tool-heavy

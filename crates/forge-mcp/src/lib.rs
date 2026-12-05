@@ -38,6 +38,7 @@ use serde_json::Value;
 
 mod connect_log;
 mod content;
+pub mod elicit;
 mod handler;
 pub mod oauth;
 mod pool;
@@ -315,6 +316,8 @@ pub struct McpManager {
     /// are connected once for every manager, instead of once per manager. `None` keeps every
     /// connection private (the CLI's single session, tests).
     pool: Option<Arc<McpPool>>,
+    /// Identity of this manager's connections for elicitation routing (see [`elicit`]).
+    id: u64,
 }
 
 impl McpManager {
@@ -330,6 +333,7 @@ impl McpManager {
             connect_done,
             reconnect_locks: Mutex::new(HashMap::new()),
             pool: None,
+            id: elicit::new_owner_id(),
         }
     }
 
@@ -365,6 +369,7 @@ impl McpManager {
             roots: self.roots.clone(),
             sampling: self.sampling.clone(),
             conns: pool::CatalogLink::Manager(Arc::downgrade(&self.conns)),
+            owner: Some(self.id),
         }
     }
 
@@ -617,6 +622,26 @@ impl McpManager {
     /// dropped, which closes the stdio pipe and causes it to exit.
     pub fn disconnect(&self, name: &str) {
         self.conns.lock().remove(name);
+    }
+
+    /// The enabled, allowed servers from config, by name (what `/mcp reconnect` reconnects).
+    pub fn configured_servers(&self) -> Vec<String> {
+        self.config
+            .active_servers()
+            .map(|s| s.name.clone())
+            .collect()
+    }
+
+    /// Drop a configured server's connection and connect it again (`/mcp reconnect <name>`).
+    pub async fn reconnect_server(&self, name: &str) -> Result<(), String> {
+        let server = self
+            .config
+            .active_servers()
+            .find(|s| s.name == name)
+            .cloned()
+            .ok_or_else(|| format!("no enabled MCP server named '{name}' in the config"))?;
+        self.disconnect(name);
+        self.connect_one(&server).await
     }
 
     /// The tools advertised to the model: just the fixed meta-tools (search / call / resources /
@@ -893,13 +918,26 @@ impl McpManager {
         let arguments = args.as_object().cloned();
         let mut params = CallToolRequestParams::new(raw_name);
         params.arguments = arguments;
-        match tokio::time::timeout(self.call_timeout, peer.call_tool(params)).await {
-            Ok(Ok(result)) => {
+        let call = peer.call_tool(params);
+        tokio::pin!(call);
+        // The timeout restarts while the server is waiting on a person (elicitation).
+        let finished = loop {
+            tokio::select! {
+                result = &mut call => break Some(result),
+                () = tokio::time::sleep(self.call_timeout) => {
+                    if !elicit::user_is_answering(self.id, &server) {
+                        break None;
+                    }
+                }
+            }
+        };
+        match finished {
+            Some(Ok(result)) => {
                 self.mark(&server, ServerStatus::Connected);
                 tool_result_to_outcome(result)
             }
-            Ok(Err(e)) => self.classify_call_error(&server, e),
-            Err(_) => self.timed_out(&server),
+            Some(Err(e)) => self.classify_call_error(&server, e),
+            None => self.timed_out(&server),
         }
     }
 
@@ -1096,6 +1134,20 @@ impl McpManager {
             .unwrap_or_default()
     }
 
+    /// `(uri, name)` for every resource a connected server advertises.
+    pub fn resource_lines(&self, server: &str) -> Vec<(String, String)> {
+        let conns = self.conns.lock();
+        conns
+            .get(server)
+            .map(|c| {
+                c.resources
+                    .iter()
+                    .map(|r| (r.uri.clone(), r.name.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Close all connections (kill stdio children / close HTTP streams). Best-effort.
     pub async fn shutdown(&self) {
         let services: Vec<RunningService<RoleClient, ForgeClientHandler>> = {
@@ -1244,12 +1296,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reconnect_retries_a_configured_server_and_refuses_unknown_names() {
+        let config = McpConfig {
+            servers: vec![forge_config::McpServerConfig {
+                disabled_tools: Vec::new(),
+                name: "ghost".into(),
+                transport: forge_config::McpTransport::Stdio {
+                    command: "/nonexistent/forge-mcp-ghost".into(),
+                    args: vec![],
+                    env: Default::default(),
+                },
+                auth: None,
+                secret_env: vec![],
+                enabled: true,
+                shared: None,
+            }],
+            ..McpConfig::default()
+        };
+        let mgr = McpManager::connect_all(&config).await;
+        assert_eq!(mgr.configured_servers(), vec!["ghost".to_string()]);
+        assert!(
+            mgr.reconnect_server("ghost").await.is_err(),
+            "still cannot spawn"
+        );
+        assert_eq!(mgr.status_lines()[0].status, "failed");
+        let unknown = mgr.reconnect_server("nope").await.unwrap_err();
+        assert!(unknown.contains("no enabled MCP server named 'nope'"));
+    }
+
+    #[tokio::test]
     async fn connects_discovers_and_namespaces_tools() {
         let mgr = manager_with_test_server(McpConfig::default()).await;
         let lines = mgr.status_lines();
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].status, "connected");
-        assert_eq!(lines[0].tools, 2);
+        assert_eq!(lines[0].tools, 3);
         let tools = mgr.tool_lines("test");
         assert!(tools.iter().any(|(q, _)| q == "test__echo"));
         assert!(tools.iter().any(|(q, _)| q == "test__boom"));
@@ -1384,6 +1465,7 @@ mod tests {
         // list instantly; `connect_active` fills in the real status in the background.
         let config = McpConfig {
             servers: vec![forge_config::McpServerConfig {
+                disabled_tools: Vec::new(),
                 name: "blackhole".into(),
                 transport: forge_config::McpTransport::Http {
                     url: "http://10.255.255.1:8080/mcp".into(),
@@ -1414,6 +1496,7 @@ mod tests {
             connect_timeout_secs: 1,
             servers: vec![
                 forge_config::McpServerConfig {
+                    disabled_tools: Vec::new(),
                     name: "slow".into(),
                     transport: forge_config::McpTransport::Stdio {
                         command: "sh".into(),
@@ -1426,6 +1509,7 @@ mod tests {
                     shared: None,
                 },
                 forge_config::McpServerConfig {
+                    disabled_tools: Vec::new(),
                     name: "also-slow".into(),
                     transport: forge_config::McpTransport::Stdio {
                         command: "sh".into(),
@@ -1525,6 +1609,7 @@ mod tests {
         let config = McpConfig {
             connect_timeout_secs: 1,
             servers: vec![forge_config::McpServerConfig {
+                disabled_tools: Vec::new(),
                 name: "down".into(),
                 transport: forge_config::McpTransport::Stdio {
                     command: "sh".into(),
@@ -1736,13 +1821,13 @@ mod tests {
         // `tools/list_changed`: re-list the peer's tools (`discover_tools`) and swap them into the
         // shared connection map. Exercised here against a live in-process peer — the rmcp
         // notification *delivery* itself is the handler's trigger in production (see handler.rs).
-        let mgr = manager_with_test_server(McpConfig::default()).await; // "test": echo + boom
-        assert_eq!(mgr.tool_lines("test").len(), 2);
+        let mgr = manager_with_test_server(McpConfig::default()).await; // "test": echo + boom + ask
+        assert_eq!(mgr.tool_lines("test").len(), 3);
 
         // Re-list off the live peer (the async half of the refresh).
         let peer = mgr.peer_for("test").expect("live peer");
         let relisted = discover_tools(&peer, "test").await;
-        assert_eq!(relisted.len(), 2, "re-list sees the server's current tools");
+        assert_eq!(relisted.len(), 3, "re-list sees the server's current tools");
         assert!(relisted.iter().any(|t| t.qualified == "test__echo"));
 
         // Swap a narrowed catalog into the shared map — the same write the handler performs through

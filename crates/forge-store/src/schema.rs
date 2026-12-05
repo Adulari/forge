@@ -101,7 +101,10 @@ CREATE TABLE IF NOT EXISTS usage (
     created_at    INTEGER NOT NULL DEFAULT (strftime('%s','now')),
     -- Subsets of input_tokens / output_tokens; NULL = the provider did not report the split.
     cache_write_tokens INTEGER,
-    reasoning_tokens   INTEGER
+    reasoning_tokens   INTEGER,
+    -- Model round trips this row stands for; NULL = one. A CLI-bridge turn records its whole agent
+    -- loop as one row.
+    api_calls          INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_usage_created_at ON usage(created_at);
 -- Speeds up spend-by-model JOINs: `JOIN message m ON m.id = u.message_id`.
@@ -308,8 +311,114 @@ CREATE TABLE IF NOT EXISTS schedule (
     cron       TEXT NOT NULL,
     enabled    INTEGER NOT NULL DEFAULT 1,
     created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
-    last_run   INTEGER
+    last_run   INTEGER,
+    tz               TEXT,
+    max_runtime_secs INTEGER,
+    max_iterations   INTEGER,
+    retries          INTEGER NOT NULL DEFAULT 0,
+    backoff_secs     INTEGER NOT NULL DEFAULT 60,
+    misfire          TEXT NOT NULL DEFAULT 'run',
+    stop_on_error    INTEGER NOT NULL DEFAULT 0,
+    stop_when        TEXT
 );
+
+-- One row per tick of a `schedule` (timer, Run now, or a retry). Also created in migration_0047.
+CREATE TABLE IF NOT EXISTS schedule_run (
+    id          TEXT PRIMARY KEY,
+    schedule_id TEXT NOT NULL REFERENCES schedule(id) ON DELETE CASCADE,
+    started_at  INTEGER NOT NULL,
+    finished_at INTEGER,
+    status      TEXT NOT NULL,
+    trigger     TEXT NOT NULL DEFAULT 'timer',
+    attempt     INTEGER NOT NULL DEFAULT 1,
+    session_id  TEXT,
+    pid         INTEGER,
+    summary     TEXT,
+    error       TEXT,
+    read        INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_schedule_run_schedule ON schedule_run(schedule_id, started_at);
+
+CREATE TABLE IF NOT EXISTS anywhere_account_sync_item (
+    category     TEXT NOT NULL,
+    item_id      TEXT NOT NULL,
+    item         TEXT NOT NULL DEFAULT '',
+    label        TEXT NOT NULL DEFAULT '',
+    local_hash   TEXT NOT NULL DEFAULT '',
+    remote_clock INTEGER NOT NULL DEFAULT 0,
+    applied_at   INTEGER NOT NULL DEFAULT 0,
+    status       TEXT NOT NULL DEFAULT 'synced',
+    detail       TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (category, item_id)
+);
+
+-- Workbench Notes: one markdown scratchpad per project root plus its to-do list. Also created in
+-- migration_0050 for pre-existing DBs.
+CREATE TABLE IF NOT EXISTS project_note (
+    project    TEXT PRIMARY KEY,
+    body       TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS project_todo (
+    id         TEXT PRIMARY KEY,
+    project    TEXT NOT NULL,
+    text       TEXT NOT NULL,
+    done       INTEGER NOT NULL DEFAULT 0,
+    position   INTEGER NOT NULL DEFAULT 0,
+    session_id TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_project_todo_project ON project_todo(project, position);
+
+-- Approvals learn: every answered permission prompt, keyed by project and command shape, so a
+-- shape the person keeps allowing can be offered as a standing rule. Also created in
+-- migration_0052 for pre-existing DBs.
+CREATE TABLE IF NOT EXISTS permission_decision (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    project    TEXT NOT NULL,
+    tool       TEXT NOT NULL,
+    shape      TEXT NOT NULL DEFAULT '',
+    decision   TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_permission_decision_shape ON permission_decision(project, tool, shape, id);
+
+-- Key verdicts: a provider whose credential the provider itself refused (expired, revoked,
+-- out of quota), kept until a discovery or a call succeeds. Also created in migration_0054.
+CREATE TABLE IF NOT EXISTS provider_verdict (
+    provider   TEXT PRIMARY KEY,
+    status     TEXT NOT NULL,
+    reason     TEXT NOT NULL DEFAULT '',
+    first_seen INTEGER NOT NULL,
+    last_seen  INTEGER NOT NULL
+);
+
+-- One row per prompt-started turn and why it ended (NULL ended_at = running, or killed by a crash
+-- until the next daemon start sweeps it). Also created in migration_0056.
+CREATE TABLE IF NOT EXISTS turn (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id      TEXT NOT NULL,
+    prompt_seq      INTEGER NOT NULL,
+    started_at      INTEGER NOT NULL,
+    ended_at        INTEGER,
+    end_reason      TEXT,
+    detail_json     TEXT,
+    last_role_shape TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_turn_session_started ON turn(session_id, started_at);
+
+-- Fresh-worker hand-offs: a goal that wedged or wore its session out continues in a new session
+-- on the same worktree. Also created in migration_0058.
+CREATE TABLE IF NOT EXISTS session_relay (
+    successor_id   TEXT PRIMARY KEY,
+    predecessor_id TEXT NOT NULL,
+    reason         TEXT NOT NULL,
+    detail         TEXT NOT NULL DEFAULT '',
+    brief          TEXT NOT NULL DEFAULT '',
+    created_at     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_session_relay_predecessor ON session_relay(predecessor_id);
 
 -- `forge queue`: overnight-autopilot task queue (feature: queue-autopilot). Each row is one
 -- queued headless task; a drain executes them in isolated worktrees and records the outcome
@@ -415,6 +524,17 @@ CREATE TABLE IF NOT EXISTS anywhere_sync_cursor (
     cursor    INTEGER NOT NULL
 );
 -- Seeded by `seed_singleton_rows` (see above).
+
+-- Account-first catch-up for a device that joins far behind the feed. No row means the worker has
+-- not yet looked at the feed; the row is written lazily so opening the store stays write-free.
+-- This is an additive base-schema table, not a migration: `user_version` is unchanged, so the
+-- previous release still opens the database and simply ignores it.
+CREATE TABLE IF NOT EXISTS anywhere_sync_account_pass (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    state     TEXT NOT NULL CHECK (state IN ('catching_up', 'complete')),
+    cursor    INTEGER NOT NULL,
+    checked   INTEGER NOT NULL DEFAULT 0
+);
 
 CREATE TABLE IF NOT EXISTS anywhere_sync_remote (
     cursor           INTEGER PRIMARY KEY,

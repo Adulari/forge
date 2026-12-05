@@ -3,7 +3,7 @@ import * as Updates from "expo-updates";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { ActivityIndicator, StyleSheet, Text, View } from "react-native";
 
-import { BackLink } from "../components/ds/BackLink";
+import { PageHeader } from "../components/ds/PageHeader";
 import { Badge, type BadgeTone } from "../components/ds/Badge";
 import { Banner } from "../components/ds/Banner";
 import { Button } from "../components/ds/Button";
@@ -16,15 +16,26 @@ import { formatBytes } from "../lib/anywhere/format";
 import { getColdStartTimings, getRelayMetrics, type RelayLatencyStats } from "../lib/anywhere/relayMetrics";
 import { ApiError } from "../lib/api";
 import { useAppVersion } from "../lib/appVersion";
+import {
+  applyDesktopOta,
+  fetchDesktopRenderLine,
+  checkDesktopOtaNow,
+  describeDesktopOta,
+  refreshDesktopOtaStatus,
+  resetDesktopOta,
+  useDesktopOtaStatus,
+} from "../lib/desktopOta";
 import { assessCompatibility, buildSupportSummary } from "../lib/diagnostics";
-import { getDesktopPerformanceSnapshot, startDesktopPerformanceMonitor, stopDesktopPerformanceMonitor, type DesktopPerformanceSnapshot } from "../lib/performance";
+import { getDesktopPerformanceSnapshot, isDesktopPerformanceMonitorRunning, startDesktopPerformanceMonitor, stopDesktopPerformanceMonitor, type DesktopPerformanceSnapshot } from "../lib/performance";
 import { isTauri } from "../lib/platform";
 import { useDiagnostics } from "../lib/queries";
 import { PROTOCOL_VERSION } from "../lib/remoteProtocol";
 import {
   checkDesktopUpdate,
+  desktopUpdateAction,
   getDesktopUpdateState,
   installDesktopUpdate,
+  openDesktopReleasePage,
   useDesktopUpdateState,
 } from "../lib/updater";
 import { useTokens } from "../theme/ThemeProvider";
@@ -77,7 +88,13 @@ export default function DiagnosticsScreen() {
   const query = useDiagnostics();
   const appVersion = useAppVersion();
   const update = useDesktopUpdateState();
+  const ota = useDesktopOtaStatus();
+  const [otaBusy, setOtaBusy] = useState(false);
   const nativeRuntimeVersion = Updates.runtimeVersion ?? null;
+  const [renderLine, setRenderLine] = useState<string | null>(null);
+  useEffect(() => {
+    void fetchDesktopRenderLine().then(setRenderLine);
+  }, []);
   const [performanceSnapshot, setPerformanceSnapshot] = useState<DesktopPerformanceSnapshot>(() => getDesktopPerformanceSnapshot());
   const [relayMetrics, setRelayMetrics] = useState(() => getRelayMetrics());
   const [coldStart, setColdStart] = useState(() => getColdStartTimings());
@@ -93,10 +110,11 @@ export default function DiagnosticsScreen() {
   );
 
   useEffect(() => {
-    // On Tauri the global monitor is already running (started in _layout.tsx) — this screen
-    // just reads it. Elsewhere nobody else starts it, so this screen owns it for the time it's
-    // on screen and stops it again on unmount rather than leaving it sampling in the background.
-    if (!isTauri) startDesktopPerformanceMonitor();
+    // The shell only samples when started with FORGE_PERF_OUT (_layout.tsx). Otherwise this screen
+    // owns the sampler for the time it's on screen and stops it again on unmount rather than
+    // leaving it sampling in the background.
+    const ownsMonitor = !isDesktopPerformanceMonitorRunning();
+    if (ownsMonitor) startDesktopPerformanceMonitor();
     const timer = setInterval(() => {
       setPerformanceSnapshot(getDesktopPerformanceSnapshot());
       setRelayMetrics(getRelayMetrics());
@@ -104,7 +122,7 @@ export default function DiagnosticsScreen() {
     }, 1000);
     return () => {
       clearInterval(timer);
-      if (!isTauri) stopDesktopPerformanceMonitor();
+      if (ownsMonitor) stopDesktopPerformanceMonitor();
     };
   }, []);
 
@@ -130,6 +148,31 @@ export default function DiagnosticsScreen() {
     });
   }, [toast]);
 
+  const updateAction = desktopUpdateAction(update);
+
+  useEffect(() => {
+    if (isTauri) void refreshDesktopOtaStatus();
+  }, []);
+
+  const runOta = useCallback(
+    (action: () => Promise<unknown>, failure: string) => {
+      setOtaBusy(true);
+      void action()
+        .catch(() => toast.show(failure, { tone: "danger" }))
+        .finally(() => {
+          setOtaBusy(false);
+          void refreshDesktopOtaStatus();
+        });
+    },
+    [toast],
+  );
+
+  const openReleasePage = useCallback(() => {
+    void openDesktopReleasePage(update.releaseUrl).catch(() => {
+      toast.show("couldn't open the release page.", { tone: "danger" });
+    });
+  }, [toast, update.releaseUrl]);
+
   const checkUpdate = useCallback(() => {
     void checkDesktopUpdate()
       .then(() => {
@@ -148,11 +191,12 @@ export default function DiagnosticsScreen() {
       PROTOCOL_VERSION,
       update,
       nativeRuntimeVersion,
+      renderLine,
     );
     void Clipboard.setStringAsync(summary)
       .then(() => toast.show("Copied sanitized support summary.", { tone: "neutral" }))
       .catch(() => toast.show("couldn't copy the support summary.", { tone: "danger" }));
-  }, [appVersion, diagnostics, nativeRuntimeVersion, toast, update]);
+  }, [appVersion, diagnostics, nativeRuntimeVersion, renderLine, toast, update]);
 
   const oldDaemon = query.error instanceof ApiError && query.error.status === 404;
 
@@ -160,16 +204,10 @@ export default function DiagnosticsScreen() {
     <DesktopDrillDown>
       <SettingsShell active="diagnostics">
         <Screen scroll contentContainerStyle={styles.content}>
-          <View style={styles.header}>
-            <BackLink />
-            <Text accessibilityRole="header" style={[type.title, { color: tokens.ink }]}>
-              Diagnostics & updates
-            </Text>
-            <Text style={[type.sub, { color: tokens.ink3 }]}>
-              A bounded operational view. Forge never includes tokens, credentials, paths, prompts,
-              environment values, or log contents here.
-            </Text>
-          </View>
+          <PageHeader
+            title="Diagnostics & updates"
+            subtitle="A bounded operational view. Forge never includes tokens, credentials, paths, prompts, environment values, or log contents here."
+          />
 
           {query.isLoading ? <ActivityIndicator color={tokens.ink3} /> : null}
           {oldDaemon ? (
@@ -219,6 +257,9 @@ export default function DiagnosticsScreen() {
                     title={nativeRuntimeVersion}
                     subtitle="Embedded native/OTA runtime fingerprint"
                   />
+                ) : null}
+                {renderLine ? (
+                  <ListRow title={renderLine} subtitle="Linux rendering workarounds applied at launch" />
                 ) : null}
                 <ListRow
                   title={`Daemon v${diagnostics.host.version}`}
@@ -346,19 +387,75 @@ export default function DiagnosticsScreen() {
                       {update.body}
                     </Text>
                   ) : null}
+                  {updateAction === "release-page" ? (
+                    <Text style={[type.sub, styles.releaseBody, { color: tokens.ink3 }]}>
+                      This install does not update itself. Download Forge {update.availableVersion} from the
+                      release page with the same package type you installed.
+                    </Text>
+                  ) : null}
                   <Button
                     label={
-                      update.phase === "available"
-                        ? "Install and relaunch"
-                        : update.phase === "installing"
-                          ? "Installing…"
-                          : "Check for update"
+                      {
+                        install: "Install and relaunch",
+                        "release-page": "Open release page",
+                        installing: "Installing…",
+                        check: "Check for update",
+                      }[updateAction]
                     }
-                    onPress={update.phase === "available" ? install : checkUpdate}
+                    onPress={
+                      updateAction === "install"
+                        ? install
+                        : updateAction === "release-page"
+                          ? openReleasePage
+                          : checkUpdate
+                    }
                     loading={update.phase === "checking" || update.phase === "installing"}
                     disabled={update.phase === "checking" || update.phase === "installing"}
                     variant={update.phase === "available" ? "primary" : "secondary"}
                   />
+                </View>
+              ) : null}
+
+              {isTauri && ota ? (
+                <View>
+                  <SectionHeader>Desktop interface</SectionHeader>
+                  <ListRow
+                    title={describeDesktopOta(ota).title}
+                    subtitle={describeDesktopOta(ota).subtitle}
+                    trailing={<Badge label={describeDesktopOta(ota).badge.label} tone={describeDesktopOta(ota).badge.tone} />}
+                  />
+                  <ListRow
+                    title={`Runtime ${ota.runtimeVersion}`}
+                    subtitle="Interface updates only reach installs with this native runtime; native changes ship in a full release."
+                    showSeparator={false}
+                  />
+                  <View style={styles.actions}>
+                    {ota.enabled ? (
+                      <Button
+                        label="Check now"
+                        variant="secondary"
+                        loading={otaBusy}
+                        disabled={otaBusy}
+                        onPress={() => runOta(checkDesktopOtaNow, "couldn't check for interface updates.")}
+                      />
+                    ) : null}
+                    {ota.pending ? (
+                      <Button
+                        label="Reload to update"
+                        variant="primary"
+                        disabled={otaBusy}
+                        onPress={() => runOta(applyDesktopOta, "couldn't apply the interface update.")}
+                      />
+                    ) : null}
+                    {ota.active || ota.pending ? (
+                      <Button
+                        label="Reset to built-in"
+                        variant="ghost"
+                        disabled={otaBusy}
+                        onPress={() => runOta(resetDesktopOta, "couldn't reset the interface.")}
+                      />
+                    ) : null}
+                  </View>
                 </View>
               ) : null}
 
@@ -390,9 +487,6 @@ export default function DiagnosticsScreen() {
 
 const styles = StyleSheet.create({
   content: {
-    width: "100%",
-    maxWidth: 760,
-    alignSelf: "center",
     gap: space.space24,
     paddingHorizontal: space.space16,
     paddingTop: space.space24,

@@ -12,13 +12,24 @@ use crate::voice::VOICE_WAVEFORM_BARS;
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 
+mod child_view;
 mod chrome;
 mod chrome_surfaces;
+mod duel_picker;
 mod interaction;
+mod notice_during_stream;
 mod panels;
+mod polish;
+mod queue_band;
+mod readability;
 mod remote;
+mod session_delete;
 mod state;
 mod transcript;
+mod trust_hint;
+mod turn_stopped;
+mod update_band;
+mod welcome_narrow;
 
 /// Render the pinned live region at its natural (dynamic) live height — so the sticky task +
 /// subagent panels get their own rows, exactly as the real I/O shell sizes the viewport.

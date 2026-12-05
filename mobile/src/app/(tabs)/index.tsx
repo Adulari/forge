@@ -7,30 +7,34 @@ import { TabPager } from "../../components/TabPager";
 import { router } from "expo-router";
 import { Flame, Search } from "lucide-react-native";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { FlatList, Keyboard, Platform, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { FlatList, Keyboard, Platform, Pressable, StyleSheet, Text, View } from "react-native";
 
 import { DecisionCard } from "../../components/cards/DecisionCard";
 import { DecisionPeek } from "../../components/cards/DecisionPeek";
 import { SessionCard } from "../../components/fleet/SessionCard";
-import { HostDot } from "../../components/anywhere/HostDot";
 import { BoundedList } from "../../components/ds/BoundedList";
 import { Button } from "../../components/ds/Button";
 import { Card } from "../../components/ds/Card";
-import { Chip } from "../../components/ds/Chip";
 import { EmptyState } from "../../components/ds/EmptyState";
+import { openClaudePicker } from "../../lib/claudeHandoff";
 import { IconButton } from "../../components/ds/IconButton";
 import { Screen } from "../../components/ds/Screen";
 import { Skeleton } from "../../components/ds/Skeleton";
 import { TaskComposer } from "../../components/ds/TaskComposer";
+import { AwayCard } from "../../components/fleet/AwayCard";
+import { OfflineHosts } from "../../components/fleet/OfflineHosts";
+import { ProjectChips } from "../../components/fleet/ProjectChips";
+import { ServerScopePills } from "../../components/fleet/ServerScopePills";
 import { ApiError, type SessionRow } from "../../lib/api";
-import { useAuth } from "../../lib/auth";
-import { useAnywhere, useAnywhereHosts } from "../../lib/anywhere/store";
-import { unrepresentedAnywhereHosts } from "../../lib/serverTargets";
-import { useServerFleets, useSessions } from "../../lib/queries";
+import { ServerScope } from "../../lib/auth";
+import { filterByProject, projectChips } from "../../lib/fleetProjects";
+import { useScopedFleet } from "../../lib/useScopedFleet";
+import { useUsage } from "../../lib/queries";
 import { useTokens } from "../../theme/ThemeProvider";
-import { buildFleetDeck, type FleetDeckItem } from "../../lib/fleetRows";
+import { buildFleetDeck, DONE_LABEL_PREFIX, type FleetDeckItem } from "../../lib/fleetRows";
 import { filterSessions, isOfflineError, sessionPickerState } from "../../lib/sessionPicker";
-import { radii, space } from "../../theme/tokens";
+import { space } from "../../theme/tokens";
+import { useShortcutLabel } from "../../lib/shortcuts";
 import { formatCostSummary, monoFamily, tabularNums, type as typeScale } from "../../theme/typography";
 import { useBreakpoint } from "../../theme/useBreakpoint";
 
@@ -67,7 +71,10 @@ function FleetTitle() {
 // replaces the old boxed 3-up stat row (HANDOFF Fleet screen).
 function FleetSummary({ sessions, needsYouOnly, onToggleNeedsYou }: { sessions: SessionRow[]; needsYouOnly: boolean; onToggleNeedsYou: () => void }) {
   const tokens = useTokens();
-  const totalCost = useMemo(() => sessions.reduce((sum, s) => sum + s.cost_usd, 0), [sessions]);
+  // The daemon's own since-midnight spend: summing the listed sessions' lifetime cost labelled a
+  // multi-day total "today" and counted plan usage as dollars. An older daemon without `today`
+  // gets no figure rather than a wrong one.
+  const todayCost = useUsage().data?.today?.combined.costUsd;
   const waitingCount = useMemo(() => sessions.filter((s) => s.waiting).length, [sessions]);
   const busyCount = useMemo(() => sessions.filter((s) => s.busy).length, [sessions]);
 
@@ -80,9 +87,14 @@ function FleetSummary({ sessions, needsYouOnly, onToggleNeedsYou }: { sessions: 
       accessibilityState={{ selected: needsYouOnly }}
     >
       <Text style={[typeScale.sub, { color: waitingCount > 0 ? tokens.danger : tokens.ink3 }]}>{waitingCount} needs you</Text>
-      <Text style={[typeScale.sub, { color: tokens.ink3 }]}> · {busyCount} forging · </Text>
-      <Text style={[typeScale.monoMeta, tabularNums, { color: tokens.ink3, fontFamily: monoFamily.regular }]}>{formatCostSummary(totalCost)}</Text>
-      <Text style={[typeScale.sub, { color: tokens.ink3 }]}> today</Text>
+      <Text style={[typeScale.sub, { color: tokens.ink3 }]}> · {busyCount} forging</Text>
+      {todayCost != null ? (
+        <>
+          <Text style={[typeScale.sub, { color: tokens.ink3 }]}> · </Text>
+          <Text style={[typeScale.monoMeta, tabularNums, { color: tokens.ink3, fontFamily: monoFamily.regular }]}>{formatCostSummary(todayCost)}</Text>
+          <Text style={[typeScale.sub, { color: tokens.ink3 }]}> API today</Text>
+        </>
+      ) : null}
     </Pressable>
   );
 }
@@ -100,106 +112,10 @@ function FleetRowSkeleton() {
   );
 }
 
-// Hearth Fleet screen's server chips: a row of pill chips directly under the summary
-// line (HANDOFF "server chips"), no section label/border — same switching behavior.
-function FleetServerSwitcher() {
-  const tokens = useTokens();
-  const { servers, activeServerId, setActive } = useAuth();
-  const fleets = useServerFleets(servers);
-
-  // Hearth "server chips" (HANDOFF Fleet screen): always shown, even for a single
-  // server — a single server just renders as a single chip.
-  if (servers.length === 0) return null;
-
-  return (
-    <ScrollView
-      horizontal
-      showsHorizontalScrollIndicator={false}
-      style={styles.serverListScroll}
-      contentContainerStyle={styles.serverList}
-    >
-      {servers.map((server, index) => {
-        const fleet = fleets[index];
-        // One failed poll is a blip, not an outage: with `retry: false` a single dropped relay
-        // exchange flipped the chip red for the whole 15s backoff while the list beside it
-        // still showed live data. `failureCount` resets on the next success.
-        const reachable = fleet.isSuccess || (fleet.data !== undefined && fleet.failureCount < 2);
-        const rows: SessionRow[] = fleet.data ?? [];
-        const count = rows.filter((row) => row.waiting).length;
-        const active = server.id === activeServerId;
-        return (
-          <Pressable
-            key={server.id}
-            onPress={() => setActive(server.id)}
-            accessibilityRole="button"
-            accessibilityLabel={`${server.name}, ${reachable ? "reachable" : "unreachable"}, ${count} waiting`}
-            accessibilityState={{ selected: active }}
-            // Chip stays visually compact (28pt, matching the prototype) — hitSlop
-            // brings the actual touch target up to the 44pt minimum.
-            hitSlop={space.space8}
-            style={({ pressed }) => [
-              styles.serverChip,
-              { backgroundColor: active ? tokens.selection : tokens.bg3, opacity: pressed ? 0.72 : 1 },
-            ]}
-          >
-            <View style={[styles.serverDot, { backgroundColor: fleet.isPending ? tokens.warn : reachable ? tokens.success : tokens.danger }]} />
-            <Text style={[typeScale.meta, { color: active ? tokens.accent : tokens.ink2 }]} numberOfLines={1}>
-              {server.name}
-            </Text>
-            <Text style={[typeScale.monoMeta, tabularNums, { color: reachable ? tokens.ink3 : tokens.ink4, fontFamily: monoFamily.regular }]}>{count}</Text>
-          </Pressable>
-        );
-      })}
-    </ScrollView>
-  );
-}
-
-
-// Forge Anywhere: host filter chips — "All" plus one chip per session source (this
-// server + any signed-in Anywhere hosts), gated to ≥2 sources per the design's "no
-// second dashboard" rule (mobile.dc.html "AW Fleet", lines 476-482). Distinct from
-// FleetServerSwitcher above (which switches the *active* server) — this filters the
-// visible list. Real session data today only ever comes from the active server over
-// direct transport, so selecting any other source honestly shows zero rows until
-// relay-backed sessions land (see `hostFilteredData` in FleetScreen below).
-function FleetHostFilter({ selected, onSelect }: { selected: string | null; onSelect: (id: string | null) => void }) {
-  const tokens = useTokens();
-  const { servers, activeServerId } = useAuth();
-  const { signedIn } = useAnywhere();
-  const { hosts } = useAnywhereHosts();
-
-  const serverSources = servers.map((server) => ({
-    id: `server:${server.id}`,
-    name: server.name,
-    dot: <View style={[styles.hostFilterDot, { backgroundColor: server.id === activeServerId ? tokens.success : tokens.ink4 }]} />,
-  }));
-  const hostSources = signedIn
-    ? unrepresentedAnywhereHosts(servers, hosts).map((host) => ({ id: `host:${host.id}`, name: host.name, dot: <HostDot state={host.state} size={5} /> }))
-    : [];
-  const sources = [...serverSources, ...hostSources];
-
-  if (sources.length < 2) return null;
-
-  return (
-    <ScrollView
-      horizontal
-      showsHorizontalScrollIndicator={false}
-      style={styles.hostFilterScroll}
-      contentContainerStyle={styles.hostFilterList}
-    >
-      <Chip label="All" selected={selected === null} onPress={() => onSelect(null)} />
-      {sources.map((source) => (
-        <Chip key={source.id} label={source.name} selected={selected === source.id} onPress={() => onSelect(source.id)} icon={source.dot} />
-      ))}
-    </ScrollView>
-  );
-}
-
 export function FleetScreen() {
   const tokens = useTokens();
   const { isExpanded } = useBreakpoint();
-  const { activeServerId } = useAuth();
-  const query = useSessions();
+  const fleet = useScopedFleet();
   const listRef = React.useRef<FlatList<FleetDeckItem>>(null);
 
   // `useSessions` still has a slow recovery poll in addition to fleet events. React Query's
@@ -207,9 +123,10 @@ export function FleetScreen() {
   // here and never animate the spinner without a gesture.
   const [manualRefreshing, setManualRefreshing] = useState(false);
   const [needsYouOnly, setNeedsYouOnly] = useState(false);
-  const [hostFilter, setHostFilter] = useState<string | null>(null);
-  const [peekSessionId, setPeekSessionId] = useState<string | null>(null);
+  const [project, setProject] = useState<string | null>(null);
+  const [peek, setPeek] = useState<{ sessionId: string; serverId: string } | null>(null);
   const [composerText, setComposerText] = useState("");
+  const newSessionHint = useShortcutLabel("session.new");
   // The composer is `position: absolute`, so it never participates in layout resize — neither
   // iOS (which never resizes the window for the keyboard) nor Android (Android 15+ enforces
   // edge-to-edge, so `adjustResize` no longer shrinks the window either) lifts it for free, so
@@ -243,13 +160,14 @@ export function FleetScreen() {
       hide.remove();
     };
   }, []);
-  const { refetch } = query;
+  const { refetch } = fleet;
   const onRefresh = useCallback(() => {
     setManualRefreshing(true);
     void refetch().finally(() => setManualRefreshing(false));
   }, [refetch]);
-  const onPeek = useCallback((row: SessionRow) => setPeekSessionId(row.id), []);
-  const closePeek = useCallback(() => setPeekSessionId(null), []);
+  const serverByRowId = useMemo(() => new Map(fleet.rows.map((item) => [item.row.id, item.serverId])), [fleet.rows]);
+  const onPeek = useCallback((row: SessionRow) => setPeek({ sessionId: row.id, serverId: serverByRowId.get(row.id) ?? "" }), [serverByRowId]);
+  const closePeek = useCallback(() => setPeek(null), []);
   // Hearth core rule 6: the composer replaces the "new session" affordance everywhere —
   // it hands its typed text off to the full "Forge a task" sheet, which owns project/
   // model/permission selection.
@@ -258,45 +176,60 @@ export function FleetScreen() {
     router.push({ pathname: "/new-session", params: { title: text } });
   }, []);
 
-  const data = useMemo(() => query.data ?? [], [query.data]);
-  // Forge Anywhere: the host filter chips (FleetHostFilter above) only ever match the
-  // active server's source id — real rows have no host/server id of their own to filter
-  // on beyond "the server this fleet is currently fetched from" — so any other source
-  // selection honestly yields zero rows until relay-backed sessions carry that data.
-  const activeHostSourceId = activeServerId ? `server:${activeServerId}` : null;
-  const hostFilteredData = useMemo(
-    () => (hostFilter === null || hostFilter === activeHostSourceId ? data : []),
-    [data, hostFilter, activeHostSourceId],
+  const data = useMemo(() => fleet.rows.map((item) => item.row), [fleet.rows]);
+  const chips = useMemo(() => projectChips(data), [data]);
+  // A project whose last session went away stops filtering, instead of leaving an empty list.
+  const activeProject = project && chips.some((chip) => chip.name === project) ? project : null;
+  const filteredData = useMemo(
+    () => filterByProject(filterSessions(data, "", needsYouOnly), activeProject),
+    [data, needsYouOnly, activeProject],
   );
-  const filteredData = useMemo(() => filterSessions(hostFilteredData, "", needsYouOnly), [hostFilteredData, needsYouOnly]);
-  const deckRows = useMemo(() => buildFleetDeck(filteredData, data), [filteredData, data]);
+  const [showDone, setShowDone] = useState(false);
+  const deckRows = useMemo(() => buildFleetDeck(filteredData, data, showDone), [filteredData, data, showDone]);
   const hasData = data.length > 0;
-  const isFirstLoad = query.isLoading && !hasData;
-  // Seeded from the last-known fleet and not yet confirmed by the host.
-  const showingLastKnown = hasData && query.dataUpdatedAt === 0;
-  const pickerState = sessionPickerState({ isLoading: isFirstLoad, isError: query.isError, visibleCount: filteredData.length });
+  const isFirstLoad = fleet.isLoading && !hasData;
+  const showingLastKnown = fleet.showingLastKnown;
+  const pickerState = sessionPickerState({ isLoading: isFirstLoad, isError: fleet.isError, visibleCount: filteredData.length });
 
   const renderItem = useCallback(
     ({ item }: { item: FleetDeckItem }) => {
+      if (item.type === "label" && item.label.startsWith(DONE_LABEL_PREFIX)) {
+        return (
+          <Pressable
+            onPress={() => setShowDone((value) => !value)}
+            accessibilityRole="button"
+            accessibilityState={{ expanded: showDone }}
+            accessibilityLabel={`${item.label.replace(" · ", ", ")} sessions, ${showDone ? "collapse" : "expand"}`}
+            hitSlop={8}
+          >
+            <Text style={[typeScale.section, styles.groupLabel, { color: tokens.ink4 }]}>
+              {showDone ? "▾ " : "▸ "}
+              {item.label}
+            </Text>
+          </Pressable>
+        );
+      }
       if (item.type === "label") {
         return <Text style={[typeScale.section, styles.groupLabel, { color: tokens.ink4 }]}>{item.label}</Text>;
       }
-      return item.row.waiting ? (
+      const card = item.row.waiting ? (
         <DecisionCard row={item.row} index={item.sourceIndex} onPeek={onPeek} />
       ) : (
         <SessionCard row={item.row} index={item.sourceIndex} />
       );
+      const serverId = serverByRowId.get(item.row.id);
+      return serverId ? <ServerScope serverId={serverId}>{card}</ServerScope> : card;
     },
-    [tokens.ink4, onPeek],
+    [tokens.ink4, onPeek, serverByRowId, showDone],
   );
   const keyExtractor = useCallback((item: (typeof deckRows)[number]) => item.type === "label" ? `label:${item.label}` : item.row.id, []);
 
   const emptyComponent = useMemo(() => {
-    if (query.isError) {
+    if (fleet.isError) {
       return (
         <EmptyState
           icon={Flame}
-          message={isOfflineError(query.error) ? "Forge is offline. Check the server connection and try again." : query.error instanceof ApiError ? query.error.message : "Unable to load sessions."}
+          message={isOfflineError(fleet.error) ? "Forge is offline. Check the server connection and try again." : fleet.error instanceof ApiError ? fleet.error.message : "Unable to load sessions."}
           action={<Button label="Retry" variant="secondary" onPress={() => void refetch()} accessibilityLabel="Retry loading sessions" />}
         />
       );
@@ -309,11 +242,16 @@ export function FleetScreen() {
         <EmptyState
           icon={Flame}
           message="No sessions yet. Start with a working directory."
-          action={<Button label="Create your first session" variant="primary" onPress={() => router.push("/new-session")} accessibilityLabel="Create your first session" />}
+          action={
+            <View style={styles.emptyActions}>
+              <Button label="Create your first session" variant="primary" onPress={() => router.push("/new-session")} accessibilityLabel="Create your first session" />
+              <Button label="Continue a Claude Code session" variant="ghost" onPress={() => openClaudePicker()} accessibilityLabel="Continue a Claude Code session" />
+            </View>
+          }
         />
       </View>
     );
-  }, [query.isError, query.error, refetch, tokens.ink4]);
+  }, [fleet.isError, fleet.error, refetch, tokens.ink4]);
 
   // Hearth "Fleet" (web.dc.html:82-93): the expanded detail pane's empty state when no
   // session is selected — centered flame + copy + a composer pill (⌘N hint), not the old
@@ -323,6 +261,9 @@ export function FleetScreen() {
     return (
       <Screen scroll={false}>
         <View style={styles.expandedEmpty}>
+          <View style={styles.expandedAway}>
+            <AwayCard />
+          </View>
           <Flame size={34} color={tokens.borderStrong} strokeWidth={1.5} />
           <Text style={[styles.expandedEmptyMessage, { color: tokens.ink3 }]}>
             Pick a session from the fleet — or forge a new one
@@ -335,9 +276,10 @@ export function FleetScreen() {
               testID="fleet-empty-composer"
             />
             <View style={styles.expandedComposerHintWrap} pointerEvents="none">
-              <Text style={[typeScale.monoMeta, tabularNums, { color: tokens.ink4, fontFamily: monoFamily.regular }]}>⌘N</Text>
+              <Text style={[typeScale.monoMeta, tabularNums, { color: tokens.ink4, fontFamily: monoFamily.regular }]}>{newSessionHint}</Text>
             </View>
           </View>
+          <Button label="Continue a Claude Code session" variant="ghost" onPress={() => openClaudePicker()} accessibilityLabel="Continue a Claude Code session" />
         </View>
       </Screen>
     );
@@ -347,11 +289,12 @@ export function FleetScreen() {
     <Screen scroll={false} contentContainerStyle={styles.screen}>
       <FleetTitle />
       {pickerState === "ready" ? <FleetSummary sessions={data} needsYouOnly={needsYouOnly} onToggleNeedsYou={() => setNeedsYouOnly((value) => !value)} /> : null}
-      <FleetServerSwitcher />
-      <FleetHostFilter selected={hostFilter} onSelect={setHostFilter} />
+      <AwayCard />
+      <ServerScopePills />
+      <ProjectChips chips={chips} selected={activeProject} onSelect={setProject} />
       {showingLastKnown ? (
         <Text style={[typeScale.monoMeta, styles.lastKnown, { color: tokens.ink4 }]} accessibilityLiveRegion="polite">
-          {query.isError ? "Last known fleet — host not reachable" : "Last known fleet — updating…"}
+          {fleet.isError ? "Last known fleet — host not reachable" : "Last known fleet — updating…"}
         </Text>
       ) : null}
       {isFirstLoad ? (
@@ -367,6 +310,7 @@ export function FleetScreen() {
           keyExtractor={keyExtractor}
           renderItem={renderItem}
           ListEmptyComponent={emptyComponent}
+          ListFooterComponent={<OfflineHosts />}
           refreshing={manualRefreshing}
           onRefresh={onRefresh}
           contentContainerStyle={styles.listContent}
@@ -388,7 +332,9 @@ export function FleetScreen() {
         testID="fleet-composer"
       />
 
-      <DecisionPeek sessionId={peekSessionId} visible={peekSessionId != null} onClose={closePeek} />
+      <ServerScope serverId={peek?.serverId ?? ""}>
+        <DecisionPeek sessionId={peek?.sessionId ?? null} visible={peek != null} onClose={closePeek} />
+      </ServerScope>
     </Screen>
   );
 }
@@ -400,14 +346,6 @@ const styles = StyleSheet.create({
   // The header rows below (title/summary/chip strips) carry the single 16pt gutter directly
   // instead, so they land flush with the cards rather than the old extra 16pt step.
   screen: { paddingHorizontal: 0 },
-  // Horizontal ScrollViews stretch on their cross-axis in a flex column on web; pin to content.
-  serverListScroll: { flexGrow: 0, flexShrink: 0 },
-  serverList: { gap: space.space8, paddingTop: space.space12, paddingHorizontal: space.space16 },
-  serverChip: { minHeight: 28, maxWidth: 220, flexDirection: "row", alignItems: "center", gap: space.space4, paddingHorizontal: space.space12, borderRadius: radii.radiusPill },
-  serverDot: { width: 6, height: 6, borderRadius: 3 },
-  hostFilterScroll: { flexGrow: 0, flexShrink: 0 },
-  hostFilterList: { gap: space.space8, paddingTop: space.space8, paddingHorizontal: space.space16 },
-  hostFilterDot: { width: 5, height: 5, borderRadius: 2.5 },
   titleRow: { flexDirection: "row", alignItems: "center", paddingTop: space.space12, paddingHorizontal: space.space16 },
   titleText: { letterSpacing: -0.4 },
   mark: { fontSize: 14, marginLeft: space.space8, padding: space.space4 },
@@ -417,6 +355,7 @@ const styles = StyleSheet.create({
   listContent: { paddingTop: space.space12, paddingBottom: 96 },
   summary: { flexDirection: "row", flexWrap: "wrap", marginTop: space.space2, paddingHorizontal: space.space16 },
   emptyWrap: { flex: 1 },
+  emptyActions: { alignItems: "center", gap: 8 },
   emptyAsh: { flexDirection: "row", justifyContent: "center", gap: space.space8, paddingTop: space.space24 },
   ashCoal: { width: 6, height: 6, borderRadius: 3 },
   groupLabel: { paddingTop: space.space16, paddingHorizontal: space.space16 },
@@ -428,6 +367,7 @@ const styles = StyleSheet.create({
   composer: { position: "absolute", left: space.space16, right: space.space16 },
   keyboardAnchor: { position: "absolute", left: 0, right: 0, bottom: 0, height: 0 },
   expandedEmpty: { flex: 1, alignItems: "center", justifyContent: "center", gap: space.space16, paddingHorizontal: space.space24 },
+  expandedAway: { width: 560, maxWidth: "100%" },
   expandedEmptyMessage: { fontSize: 14, lineHeight: 20, textAlign: "center" },
   expandedComposerWrap: { position: "relative", width: 560, maxWidth: "100%" },
   expandedComposerHintWrap: { position: "absolute", right: 54, top: 0, bottom: 0, alignItems: "center", justifyContent: "center" },

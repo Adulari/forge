@@ -26,14 +26,79 @@ pub const COMMANDS: &[Command] = &[
         usage: "/status",
     },
     Command {
+        name: "context",
+        desc: "what fills the context window: prompt, tools, instructions, conversation, free space",
+        usage: "/context",
+    },
+    Command {
+        name: "diff",
+        desc: "the working tree's uncommitted changes (git diff, untracked files listed)",
+        usage: "/diff [path]",
+    },
+    Command {
+        name: "strip",
+        desc: "show or hide the one-line strip of your other sessions (Alt+1-9 switches)",
+        usage: "/strip [on|off]",
+    },
+    Command {
+        name: "sidebar",
+        desc: "show or hide the right sidebar: context, spend, MCP health, tasks (Ctrl+B)",
+        usage: "/sidebar [on|off]",
+    },
+    Command {
+        name: "history",
+        desc: "search this session's whole history, including messages folded out of context",
+        usage: "/history <words>",
+    },
+    Command {
+        name: "jobs",
+        desc: "background shells of this workspace: view their logs, stop them",
+        usage: "/jobs",
+    },
+    Command {
+        name: "turns",
+        desc: "why turns stopped short, and what to do about it",
+        usage: "/turns",
+    },
+    Command {
+        name: "contract",
+        desc: "the goal's validation contract: each assertion, pass or fail, and its proof",
+        usage: "/contract",
+    },
+    Command {
         name: "sessions",
         desc: "browse & resume past sessions",
         usage: "/sessions",
     },
     Command {
+        name: "worktree",
+        desc: "git worktrees: browse, switch, create (carry changes), remove, pull",
+        usage: "/worktree [new [name] [--carry]|list|enter <name>|exit|remove <name>|pull]",
+    },
+    Command {
+        name: "project",
+        desc: "Home, clone a repository, git init, rename or hide this project",
+        usage: "/project",
+    },
+    Command {
+        name: "clone",
+        desc: "clone a repository, then switch this session to it",
+        usage: "/clone <url>",
+    },
+    Command {
+        name: "home",
+        desc: "work in the Home folder, no project",
+        usage: "/home",
+    },
+    Command {
         name: "board",
         desc: "the live project board — runs in its own terminal (forge board)",
         usage: "/board",
+    },
+    Command {
+        name: "ide",
+        desc: "IDE mode: review agent changes, edit, comment, run checks, open a terminal (F2)",
+        usage: "/ide",
     },
     Command {
         name: "dispatch",
@@ -43,7 +108,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "replay",
         desc:
-            "show a session transcript inline (/replay <id>) or diff two sessions (/replay <a> <b>)",
+            "show a session transcript inline, or diff two sessions (/replay <a> <b>)",
         usage: "/replay <id> [<id2>]",
     },
     Command {
@@ -53,8 +118,28 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "export",
-        desc: "export this session's transcript as one self-contained HTML file",
-        usage: "/export [path]",
+        desc: "export this session's transcript as one self-contained HTML file (--json for JSON)",
+        usage: "/export [--json] [path]",
+    },
+    Command {
+        name: "star",
+        desc: "star or unstar this session; starred sessions float and skip auto-archive",
+        usage: "/star",
+    },
+    Command {
+        name: "done",
+        desc: "mark this session done, or reopen it",
+        usage: "/done",
+    },
+    Command {
+        name: "delete",
+        desc: "delete this session permanently (type its id to confirm)",
+        usage: "/delete",
+    },
+    Command {
+        name: "archived",
+        desc: "list archived sessions, or restore one without resuming it",
+        usage: "/archived [restore <id>]",
     },
     Command {
         name: "resume",
@@ -79,12 +164,12 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "models",
-        desc: "browse available models by provider (counts + frontier/free)",
+        desc: "browse models by provider, with how each did for you over 30 days",
         usage: "/models",
     },
     Command {
         name: "config",
-        desc: "configure Forge — provider & search API keys, bridge plans, permission mode, credit conservation",
+        desc: "configure Forge — provider and search keys, bridge plans, permission mode",
         usage: "/config",
     },
     Command {
@@ -109,8 +194,28 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "mcp",
-        desc: "list connected MCP servers (or one server's tools: /mcp <server>)",
-        usage: "/mcp [server]",
+        desc: "list connected MCP servers, one server's tools (/mcp <server>), or reconnect them",
+        usage: "/mcp [server] | /mcp reconnect [server]",
+    },
+    Command {
+        name: "permissions",
+        desc: "list the permission rules in force; add a session rule with allow/ask/deny",
+        usage: "/permissions [allow|ask|deny <Tool(pattern)>]",
+    },
+    Command {
+        name: "add-dir",
+        desc: "let file tools work in another directory this session, like the workspace",
+        usage: "/add-dir <path>",
+    },
+    Command {
+        name: "doctor",
+        desc: "check config, providers, store and daemon without leaving the session",
+        usage: "/doctor",
+    },
+    Command {
+        name: "bug",
+        desc: "report a problem to the maintainers: shows exactly what is sent, then asks",
+        usage: "/bug <what went wrong>",
     },
     Command {
         name: "init",
@@ -124,13 +229,38 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "new",
-        desc: "start a fresh session",
+        desc: "start a fresh session (also /clear, /reset)",
         usage: "/new",
     },
     Command {
+        name: "rename",
+        desc: "name this session (shown in /sessions and the resume picker)",
+        usage: "/rename <title>",
+    },
+    Command {
         name: "rewind",
-        desc: "pick a past message to rewind to — chat, context AND file edits (alias /undo, Esc Esc)",
+        desc: "pick a past message to rewind to: chat, context and file edits (alias /undo)",
         usage: "/rewind",
+    },
+    Command {
+        name: "fork",
+        desc: "branch this session into a child at its latest message and continue there",
+        usage: "/fork [--model <id>] [message]",
+    },
+    Command {
+        name: "timeline",
+        desc: "pick a past message to jump back to (same picker as /rewind)",
+        usage: "/timeline",
+    },
+    Command {
+        name: "stash",
+        desc: "park the draft (Ctrl+X) and bring it back later: pop, list, clear",
+        usage: "/stash [push|pop|list|clear]",
+    },
+    Command {
+        name: "skills",
+        desc: "list the skills the model can load, with scope and description",
+        usage: "/skills",
     },
     Command {
         name: "checkpoint",
@@ -164,7 +294,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "refine",
-        desc: "review the trajectory and persist learned harness state (prompt notes, skills, subagent specs)",
+        desc: "review the trajectory and keep what it learned (notes, skills, subagent specs)",
         usage: "/refine [instructions] | /refine --global [instructions] | /refine rollback <id> | /refine status",
     },
     Command {
@@ -184,28 +314,58 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "goal",
-        desc: "set a session goal and break it into a tracked task plan — optionally gated on quality checks and a token/time budget",
-        usage: "/goal <objective> [--gate \"<cmd>\"]... [--max-tokens N] [--max-minutes N]",
+        desc: "set a goal and track it as a plan, or steer it: pause, resume, edit, clear",
+        usage: "/goal <objective> [--contract|--mission] [--gate \"<cmd>\"]... [--max-tokens N] [--max-minutes N] [--budget claude:20%w|$5] | budget <spec> | pause | resume | clear | status | edit <objective>",
     },
     Command {
         name: "pr",
-        desc: "turn this session's work into a branch + commit + pull request (provenance-rich body)",
+        desc: "turn this session's work into a branch, a commit and a pull request",
         usage: "/pr [title]",
     },
     Command {
+        name: "ci",
+        desc: "run the repository's own CI (from .github/workflows) locally, with its environment",
+        usage: "/ci",
+    },
+    Command {
+        name: "ship",
+        desc: "commit, push, open the pull request and let PR Watch merge it when checks pass",
+        usage: "/ship",
+    },
+    Command {
         name: "loop",
-        desc: "re-run a task each turn until the model signals it's complete — optionally gated on quality checks and a token/time budget",
+        desc: "re-run a task each turn until done, optionally gated on checks and a budget",
         usage: "/loop <task> [--gate \"<cmd>\"]... [--max-tokens N] [--max-minutes N]",
     },
     Command {
         name: "effort",
-        desc: "pin the reasoning-effort level (a ceiling the mesh optimises under), or with `exact` force the rung the provider actually runs at",
+        desc: "pin the reasoning effort (a ceiling for mesh), or `exact` to force the rung",
         usage: "/effort [low|medium|high|xhigh|whitehot] | /effort exact <level> | /effort exact off",
     },
     Command {
+        name: "theme",
+        desc: "switch the accent palette (forge, ocean, grove, rose) and save it",
+        usage: "/theme [forge|ocean|grove|rose]",
+    },
+    Command {
         name: "subagents",
-        desc: "let this session's subagents route off the active model pin (free), or bind them back to it (pinned)",
+        desc: "let subagents route off the model pin (free), or follow the pin (pinned)",
         usage: "/subagents [free|pinned]",
+    },
+    Command {
+        name: "crew",
+        desc: "list saved crews or pick the one to delegate to (@crew:name)",
+        usage: "/crew [name|off]",
+    },
+    Command {
+        name: "delegation",
+        desc: "allow or withhold subagent delegation for this thread",
+        usage: "/delegation [on|off]",
+    },
+    Command {
+        name: "agents",
+        desc: "list the subagent types spawn_agents can use (built-in plus your agent files)",
+        usage: "/agents",
     },
     Command {
         name: "remember",
@@ -219,8 +379,18 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "clear",
-        desc: "clear the screen (keep the session)",
+        desc: "start a new conversation with an empty context, as in Claude Code (same as /new)",
         usage: "/clear",
+    },
+    Command {
+        name: "cls",
+        desc: "clear the screen and keep the session",
+        usage: "/cls",
+    },
+    Command {
+        name: "stats",
+        desc: "lifetime activity poster: 52-week heatmap, streaks, busiest providers",
+        usage: "/stats [days]",
     },
     Command {
         name: "usage",
@@ -233,18 +403,58 @@ pub const COMMANDS: &[Command] = &[
         usage: "/mesh [task prompt]",
     },
     Command {
+        name: "control",
+        desc: "control tools: what agents may do to this app, and what they did",
+        usage: "/control",
+    },
+    Command {
         name: "remote",
         desc: "toggle remote control — drive this session from a phone/desktop browser",
         usage: "/remote [--lan | --local | --anywhere]",
     },
     Command {
+        name: "host",
+        desc: "machines added over SSH: list them, or forget one (add with `forge host add`)",
+        usage: "/host [remove NAME]",
+    },
+    Command {
         name: "anywhere",
-        desc: "set up and manage Forge Anywhere hosts, recovery, and device approvals",
+        desc: "Forge Anywhere menu: account, sync across machines, devices, recovery",
         usage: "/anywhere",
     },
     Command {
+        name: "notes",
+        desc: "this project's to-dos and scratchpad; any to-do can start a thread",
+        usage: "/notes",
+    },
+    Command {
+        name: "run",
+        desc: "run project actions and see listening ports (aliases: /actions, /ports)",
+        usage: "/run",
+    },
+    Command {
+        name: "import",
+        desc: "import Claude Code and Codex conversations from this computer",
+        usage: "/import",
+    },
+    Command {
+        name: "issues",
+        desc: "list this project's GitHub issues and start a session on one",
+        usage: "/issues",
+    },
+    Command {
+        name: "queue",
+        desc: "the merge queue: which PR lands next; hold, release, move to front, retry",
+        usage: "/queue",
+    },
+    Command {
+        name: "clis",
+        desc: "install and update the Claude Code, Codex and Antigravity CLIs",
+        usage: "/clis",
+    },
+    Command {
         name: "self-mcp",
-        desc: "toggle self-MCP mode: start/stop a sub-Forge MCP agent so the session can call forge_chat / forge_assay as tools",
+        desc: "toggle self-MCP mode: a sub-Forge MCP agent this session can call as tools",
         usage: "/self-mcp [enable|disable]",
     },
     Command {
@@ -254,8 +464,13 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "claude",
-        desc: "leave Forge and continue this conversation in Claude Code",
+        desc: "Continue this session in Claude Code",
         usage: "/claude",
+    },
+    Command {
+        name: "cc",
+        desc: "continue a Claude Code session here (also /continue-claude)",
+        usage: "/continue-claude [session id]",
     },
     Command {
         name: "statusline",
@@ -264,17 +479,17 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "workflow",
-        desc: "author and run a mesh-routed multi-agent workflow script for a goal, run a saved one, or list saved scripts",
+        desc: "author and run a mesh-routed workflow script, run a saved one, or list them",
         usage: "/workflow <goal> | /workflow run <name> [args] | /workflow list",
     },
     Command {
         name: "duel",
-        desc: "race 2-3 mesh models on the same task, each in its own worktree, then pick the winner",
-        usage: "/duel <task>",
+        desc: "race 2-5 models in separate worktrees; --judge ranks, then merge or PR",
+        usage: "/duel [--judge[=MODEL]] [--n N] [--models a,b,c] <task>",
     },
     Command {
         name: "voice",
-        desc: "record from the microphone and transcribe into the prompt (also Ctrl+V) — local whisper, never auto-sends",
+        desc: "transcribe the microphone into the prompt (also Ctrl+V); local, never auto-sends",
         usage: "/voice",
     },
 ];

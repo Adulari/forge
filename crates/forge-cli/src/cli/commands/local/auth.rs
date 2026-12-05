@@ -30,6 +30,9 @@ fn clear_auth_exclusion(provider: &str) {
 /// would resurrect a model that is genuinely still 429ing.
 pub(crate) fn clear_auth_exclusion_in(store: &Store, provider: &str) {
     let _ = store.clear_provider_health(provider);
+    // A replaced key invalidates the verdict about the old one; the next discovery re-sets it if
+    // the new key is refused too.
+    let _ = store.clear_provider_verdict(provider);
     let prefix = format!("{provider}::");
     for (model, _, reason) in store.current_benched_report().unwrap_or_default() {
         if model.starts_with(&prefix) && reason.contains("auth failed") {
@@ -43,11 +46,14 @@ pub(crate) fn auth(provider: &str, remove: bool, list: bool, replace: bool) -> R
     let known_search = forge_config::known_search_providers().any(|p| p == provider);
     // `artificialanalysis` is the benchmark Data API key (ADR-0011), not a model/search provider,
     // but it stores/resolves via the same keyring entry name.
-    let known_data = provider == "artificialanalysis";
+    // `claude_oauth_token` is the claude bridge's `claude setup-token` credential, same slot shape.
+    let known_data =
+        provider == "artificialanalysis" || provider == forge_config::CLAUDE_OAUTH_TOKEN_SLOT;
     if !known_provider && !known_search && !known_data {
         let mut known: Vec<_> = forge_config::known_key_providers().collect();
         known.extend(forge_config::known_search_providers());
         known.push("artificialanalysis");
+        known.push(forge_config::CLAUDE_OAUTH_TOKEN_SLOT);
         known.push("xai-oauth");
         known.push("codex-oauth");
         anyhow::bail!(
@@ -56,7 +62,8 @@ pub(crate) fn auth(provider: &str, remove: bool, list: bool, replace: bool) -> R
         );
     }
     if list {
-        println!(
+        // Diagnostic, not data: stdout stays just the key list so `--list` is scriptable.
+        eprintln!(
             "reading keys from: {}",
             forge_config::secret_store::backend().describe()
         );
@@ -554,7 +561,7 @@ pub(crate) async fn auth_codex_oauth(
     match forge_provider::probe_codex_entitlement(&tokens.access_token, probe_id).await {
         Ok(forge_provider::EntitlementStatus::Entitled) => println!(
             "signed in to ChatGPT via OAuth as '{account_id}' — API access confirmed (tokens stored in the OS keyring)\n\
-             use models with the codex-oauth:: prefix, e.g.:  forge --model codex-oauth::gpt-5.5\n\
+             use models with the codex-oauth:: prefix — `forge models` lists the ones your plan can run\n\
              note: costs show as $0 — usage is billed to your ChatGPT subscription, not metered API credits\n\
              multiple accounts: `forge auth codex-oauth --list` · switch with `--switch --account <id>`"
         ),
@@ -571,12 +578,12 @@ pub(crate) async fn auth_codex_oauth(
             "signed in as '{account_id}'; the entitlement check was rate-limited (429) — assuming access is OK."
         ),
         Ok(forge_provider::EntitlementStatus::Other(status, msg)) => println!(
-            "signed in as '{account_id}'; entitlement check returned unexpected status ({status}: {msg}) — \
-             tokens are stored, try using codex-oauth:: models directly."
+            "signed in as '{account_id}' and the tokens are stored; only the optional access check got an \
+             unexpected answer ({status}: {msg}) — try a codex-oauth:: model from `forge models` directly."
         ),
         Err(e) => println!(
-            "signed in as '{account_id}', but the entitlement check itself failed ({e}) — tokens are stored, try \
-             using codex-oauth:: models directly."
+            "signed in as '{account_id}' and the tokens are stored; only the optional access check failed \
+             ({e}) — try a codex-oauth:: model from `forge models` directly."
         ),
     }
     Ok(())

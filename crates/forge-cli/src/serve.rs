@@ -32,12 +32,13 @@
 //!   the same merge-base machinery `merge` uses, but nothing is committed); see [`crate::serve_git`]
 //! - `POST /api/dispatch`, `GET /api/dispatches[/{id}]`, `POST /api/dispatches/{id}/proposal|
 //!   approve|revise|cancel`  plan and dispatch ([`crate::serve_dispatch`])
-//! - `GET  /api/history?session=<id>&before=<seq>&limit=<n>`  scrollback pagination
+//! - `GET  /api/history?session=<id>&before=<seq>&limit=<n>`  scrollback pagination (also `q`, `role`, `around`, `integrity`)
 //! - `GET  /api/changelog?limit=<n>`  parsed "What's New" releases from the compiled-in CHANGELOG
 //! - `GET|POST /api/git/*`            the git review dock ([`crate::serve_git`]): status, per-file
 //!   diff, stage/unstage, commit — always inside the addressed session's own repository
 //! - `GET|PUT /api/workspace/*`       session-scoped file tree, search, text reads, and
 //!   conflict-safe edits ([`crate::serve_workspace`])
+//! - `GET|PUT|POST /api/notes[/todos...]`  per-project scratchpad and to-dos ([`crate::serve_notes`])
 //! - `GET|POST /api/schedules[/{id}/pause|resume|delete]`  the real `forge schedule` registry
 //!   ([`crate::serve_schedules`]) — store rows plus the same OS timers the CLI installs
 //! - `WS   /ws/terminal?session=<id>` a PTY-backed shell in the session's directory
@@ -66,7 +67,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
@@ -79,8 +80,10 @@ use crate::remote;
 const FLEET_INVALIDATION_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// How long an archive waits for the driver task to wind down before letting go.
-const ARCHIVE_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const ARCHIVE_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const DAEMON_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Time for the close frames to leave their sockets before the process exits.
+const GOING_AWAY_FLUSH: std::time::Duration = std::time::Duration::from_millis(300);
 const MAX_SESSION_SEARCH_QUERY_CHARS: usize = 256;
 const MAX_SESSION_SEARCH_RESULTS: usize = 100;
 const MAX_SESSION_TITLE_CHARS: usize = 120;
@@ -107,8 +110,11 @@ pub(crate) fn daemon_token(rotate: bool) -> Result<String> {
 /// starting the service but surprising (and disruptive to existing clients) from `forge doctor`.
 pub(crate) fn read_daemon_token() -> Result<String> {
     let dir = forge_config::config_dir().context("no config directory on this platform")?;
-    let path = dir.join(TOKEN_FILE);
-    let text = std::fs::read_to_string(&path)
+    read_daemon_token_at(&dir.join(TOKEN_FILE))
+}
+
+fn read_daemon_token_at(path: &std::path::Path) -> Result<String> {
+    let text = std::fs::read_to_string(path)
         .with_context(|| format!("reading daemon token {}", path.display()))?;
     let token = text.trim();
     if !(16..=64).contains(&token.len()) || !token.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -144,12 +150,8 @@ pub(crate) fn daemon_token_at(path: &std::path::Path, rotate: bool) -> Result<St
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating token directory {}", parent.display()))?;
     }
-    std::fs::write(path, &token).with_context(|| format!("writing {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
+    // Created 0600, never world-readable for even a moment on a shared host.
+    crate::serve_pairing::write_private(path, token.as_bytes())?;
     Ok(token)
 }
 
@@ -171,6 +173,10 @@ pub(crate) struct ServeState {
     pub(crate) base_url: String,
     pub(crate) token: String,
     pub(crate) started_at: u64,
+    /// The session store this daemon owns. Absent in files written by older daemons, which always
+    /// used the default store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) store_path: Option<String>,
 }
 
 impl ServeState {
@@ -278,8 +284,12 @@ pub(crate) struct SessionRegistry {
     sessions: Arc<tokio::sync::Mutex<std::collections::HashMap<String, Arc<SessionDriverHandle>>>>,
     fleet_tx: tokio::sync::watch::Sender<u64>,
     draining: std::sync::atomic::AtomicBool,
+    pub(crate) signals: crate::serve_fleet_ws::HostSignals,
     /// Other machines, while Forge Anywhere is on (`crate::fleet_peers`).
     pub(crate) remote_hosts: std::sync::RwLock<Option<Arc<dyn crate::fleet_peers::RemoteHosts>>>,
+    /// Where a goal relay asks the daemon to bring up its successor session
+    /// (`crate::serve_relay`); unset outside `forge serve`.
+    relay_tx: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<String>>,
 }
 
 impl SessionRegistry {
@@ -288,8 +298,22 @@ impl SessionRegistry {
             sessions: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             fleet_tx: tokio::sync::watch::channel(0).0,
             draining: std::sync::atomic::AtomicBool::new(false),
+            signals: crate::serve_fleet_ws::HostSignals::new(),
             remote_hosts: std::sync::RwLock::new(None),
+            relay_tx: std::sync::OnceLock::new(),
         }
+    }
+
+    pub(crate) fn set_relay_launcher(&self, tx: tokio::sync::mpsc::UnboundedSender<String>) {
+        let _ = self.relay_tx.set(tx);
+    }
+
+    /// Ask the daemon to host `session_id`, a fresh worker a goal was just handed to. False when
+    /// no daemon is listening (a test, a bare driver).
+    pub(crate) fn launch_relay(&self, session_id: String) -> bool {
+        self.relay_tx
+            .get()
+            .is_some_and(|tx| tx.send(session_id).is_ok())
     }
 
     pub(crate) fn notify_fleet(&self) {
@@ -429,7 +453,7 @@ pub(crate) async fn deliver_pending_fleet_messages(
             remote::RemoteInput::FollowUp { text }
         };
         if handle.input_tx.send(input).await.is_ok() {
-            match store.mark_fleet_message_delivered(&msg.id, chrono::Utc::now().timestamp()) {
+            match store.mark_fleet_message_delivered(&msg.id, jiff::Timestamp::now().as_second()) {
                 Ok(true) => {}
                 Ok(false) => tracing::warn!(
                     message_id = %msg.id,
@@ -514,6 +538,10 @@ struct SessionRow {
     last_turn_outcome: Option<String>,
     /// The precise stop reason behind `last_turn_outcome` — see [`forge_types::StopReason`].
     last_stop_reason: Option<String>,
+    /// Set while the session's turn waits out a provider outage: which provider, since when.
+    /// Additive; absent otherwise, so an older client never reads it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outage: Option<crate::remote::SnapOutage>,
     cost_usd: f64,
     /// Context-window fill (v7 fleet fields), same numbers the statusline gauge shows.
     context_tokens: u64,
@@ -532,6 +560,9 @@ struct SessionRow {
     /// `dispatch_id` / `dispatch_role` / `dispatch_index` (additive; null outside a dispatch).
     #[serde(flatten)]
     dispatch: crate::serve_dispatch::SessionDispatchFields,
+    /// `provider` / `parent_id` / `diff_added` / `diff_removed` / `branch` (additive).
+    #[serde(flatten)]
+    meta: serve_session_meta::SessionMetaFields,
 }
 
 /// Fleet ordering: waiting-on-decision first (they need a human NOW), then busy, then idle —
@@ -545,6 +576,7 @@ fn sort_session_rows(rows: &mut [SessionRow]) {
         a.terminal
             .cmp(&b.terminal)
             .then(b.waiting.cmp(&a.waiting))
+            .then(b.outage.is_some().cmp(&a.outage.is_some()))
             .then(b.busy.cmp(&a.busy))
             .then(b.created_at.cmp(&a.created_at))
             .then_with(|| a.id.cmp(&b.id))
@@ -560,6 +592,9 @@ pub(crate) struct CreateSessionReq {
     /// Run the session in an isolated git worktree branched from HEAD of `cwd`.
     #[serde(default)]
     pub(crate) worktree: bool,
+    /// Name for the new worktree and its branch; random when absent. Implies `worktree`.
+    #[serde(default)]
+    pub(crate) branch: Option<String>,
     /// Optional display title.
     pub(crate) title: Option<String>,
     /// Optional model pin.
@@ -592,6 +627,11 @@ pub(crate) struct CreateSessionReq {
     /// dispatch scheduler sets it. See [`DriverSpec::dispatch_worker`].
     #[serde(skip)]
     pub(crate) dispatch_worker: bool,
+    #[serde(default)]
+    pub(crate) mcp_off: Vec<String>,
+    /// Reasoning effort for the new session (`low` .. `max`), applied before the first prompt.
+    #[serde(default)]
+    pub(crate) effort: Option<String>,
 }
 
 pub(crate) async fn serve_cmd(
@@ -600,19 +640,35 @@ pub(crate) async fn serve_cmd(
     port: Option<u16>,
     rotate_token: bool,
     mock: bool,
+    tailscale: bool,
 ) -> Result<()> {
     // A present but malformed config must stop startup with its parse context. Falling back to
     // defaults here silently changes the daemon's port, project roots, and feature switches while
     // leaving the service looking healthy to watchdogs and clients.
     let config = forge_config::load().context("loading Forge configuration")?;
     let port = port.unwrap_or_else(|| config.remote.serve_port());
+    // A second daemon on this config dir stops here, before it touches the token or the store.
+    let _host_lock = crate::host_lock::acquire_for_config()?;
     let token = daemon_token(rotate_token)?;
+    crate::serve_access::init_from_config(&config);
     if rotate_token {
         println!("⚒ daemon token rotated — previously installed PWAs/links are now invalid");
     }
 
     crate::preview::reap_at_daemon_start(&config);
-    let store = Arc::new(crate::open_store()?);
+
+    // Bound before the store opens: if the store will not open, this port serves the recovery
+    // surface (`serve_recovery`) instead of the daemon simply being gone.
+    let (listener, addr) = crate::serve_recovery::bind(local || anywhere, port)?;
+
+    let cert_host = (!(local || anywhere))
+        .then(|| remote::lan_display_host(config.remote.host.as_deref(), addr));
+    let lan_cert = crate::serve_pairing::lan_cert(cert_host.as_deref())?;
+    let store = Arc::new(
+        crate::serve_recovery::open_store_or_recover(&listener, &format!("/{token}"), cert_host)
+            .await?,
+    );
+    crate::serve_push_owners::spawn_sweeper(store.clone());
     let registry = Arc::new(SessionRegistry::new());
     // Other machines for session messaging; answers nothing while Forge Anywhere is off.
     registry.set_remote_hosts(Some(Arc::new(crate::anywhere::peers::AnywhereHosts)));
@@ -684,6 +740,10 @@ pub(crate) async fn serve_cmd(
         anywhere_enable,
     });
     crate::push_tool::install_daemon_sink(crate::push_tool::channels_for(&state, true));
+    crate::serve_control::install(&state);
+    crate::power::start(registry.clone());
+    crate::host_pressure::start(state.clone());
+    crate::host_caps::install_helper_limit();
     let app = daemon_router(state.clone());
 
     // Restore the fleet this daemon was hosting when it last stopped. Without this a restart comes
@@ -697,8 +757,14 @@ pub(crate) async fn serve_cmd(
     let supervised = state.clone();
     tokio::spawn(async move {
         resurrect_fleet(supervised.clone()).await;
+        tokio::spawn(crate::serve_drain::run(supervised.clone()));
         crate::serve_dispatch::run_supervisor(supervised).await;
     });
+    crate::serve_update::start_auto(&state.registry);
+    crate::serve_lifecycle::start(&state, config.sessions.clone());
+    crate::serve_relay::start(&state);
+    crate::serve_pr_watch::start(&state);
+    crate::serve_drain::init();
 
     // Forge Anywhere gets a private loopback copy of the SAME router. The public LAN/local/tunnel
     // listener below is unchanged, while the connector never needs to upload the daemon token or
@@ -706,23 +772,10 @@ pub(crate) async fn serve_cmd(
     // failures must never prevent local Forge from starting or staying available.
     let anywhere_task = tokio::spawn(anywhere_supervisor(anywhere_rx, app.clone(), token.clone()));
 
-    // Bind + expose, mirroring `/remote`: LAN = 0.0.0.0 + self-signed HTTPS; local/anywhere =
-    // loopback plain HTTP (a tunnel terminates TLS at the provider).
-    let bind_ip: std::net::IpAddr = if local || anywhere {
-        std::net::Ipv4Addr::LOCALHOST.into()
-    } else {
-        std::net::Ipv4Addr::UNSPECIFIED.into()
-    };
-    let listener = std::net::TcpListener::bind((bind_ip, port)).with_context(|| {
-        format!(
-            "binding {bind_ip}:{port} — is another forge serve running? \
-             (`[remote] port` or --port picks a different one)"
-        )
-    })?;
-    let addr = listener.local_addr()?;
-    listener.set_nonblocking(true)?;
-
+    // LAN = 0.0.0.0 + self-signed HTTPS; local/anywhere = loopback plain HTTP (a tunnel
+    // terminates TLS at the provider). The socket was bound above.
     let mut tunnel_child = None;
+    let lan_fingerprint = lan_cert.as_ref().map(|c| c.fingerprint.clone());
     let url = if anywhere {
         let kind =
             remote::resolve_tunnel_kind(&config.remote).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -745,6 +798,19 @@ pub(crate) async fn serve_cmd(
         let host = remote::lan_display_host(config.remote.host.as_deref(), addr);
         format!("https://{host}:{}/{token}", addr.port())
     };
+    let lan_base = remote::lan_display_host(config.remote.host.as_deref(), addr);
+    let connect_link = crate::serve_pairing::connect_link(
+        tailscale && !(local || anywhere),
+        addr.port(),
+        config.remote.public_url.as_deref(),
+        &format!("https://{lan_base}:{}", addr.port()),
+        &token,
+        lan_fingerprint.as_deref(),
+        &url,
+    );
+    let _advertisement = lan_fingerprint.as_deref().and_then(|fp| {
+        crate::serve_pairing::advertise(addr.port(), &crate::serve_pairing::host_id(), fp)
+    });
 
     // Discovery state for clients that can't run a shell/fs plugin (the Tauri desktop app):
     // `url` above is already exactly `base_url` for every exposure mode (local/lan/anywhere all
@@ -756,6 +822,16 @@ pub(crate) async fn serve_cmd(
     } else {
         "lan"
     };
+    crate::serve_access::access().set_exposure(crate::serve_access::Exposure {
+        mode: exposure.to_string(),
+        port: addr.port(),
+        lan_host: (exposure == "lan")
+            .then(|| remote::lan_display_host(config.remote.host.as_deref(), addr)),
+        public_url: anywhere
+            .then(|| url.trim_end_matches(&format!("/{token}")).to_string())
+            .or_else(|| config.remote.public_url.clone()),
+        tls_fingerprint: lan_fingerprint.clone(),
+    });
     let started_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -767,6 +843,11 @@ pub(crate) async fn serve_cmd(
         base_url: url.clone(),
         token: token.clone(),
         started_at,
+        store_path: Some(
+            crate::cli::commands::replay::resolved_store_path()
+                .to_string_lossy()
+                .into_owned(),
+        ),
     }) {
         eprintln!(
             "⚠ could not write serve-state.json — desktop auto-detect won't find this daemon: {e}"
@@ -778,14 +859,14 @@ pub(crate) async fn serve_cmd(
     // The token is the credential: only a terminal gets it. Under `forge service` stdout is the
     // systemd journal, which other users and log shippers can read.
     if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
-        println!("  connect: {url}");
-        if let Some(qr) = remote::qr_lines(&url) {
+        println!("  connect: {connect_link}");
+        if let Some(qr) = remote::qr_lines(&connect_link) {
             for line in qr {
                 println!("{line}");
             }
         }
     } else {
-        println!("  connect: {}", redact_token(&url, &token));
+        println!("  connect: {}", redact_token(&connect_link, &token));
         println!("  (token not printed: stdout is not a terminal; it is stored in the config dir's serve-token file)");
     }
     if anywhere {
@@ -800,16 +881,18 @@ pub(crate) async fn serve_cmd(
     let server = async {
         if local || anywhere {
             let tokio_listener = tokio::net::TcpListener::from_std(listener)?;
-            axum::serve(tokio_listener, app).await?;
+            axum::serve(
+                tokio_listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await?;
         } else {
-            let host = remote::lan_display_host(config.remote.host.as_deref(), addr);
-            let tls = remote::generate_self_signed(vec![host, "localhost".to_string()])
-                .map_err(|e| anyhow::anyhow!("self-signed cert generation failed: {e}"))?;
+            let tls = lan_cert.context("LAN TLS certificate missing")?;
             println!("  TLS fingerprint: {}", tls.fingerprint);
             let tls_config =
                 axum_server::tls_rustls::RustlsConfig::from_pem(tls.cert_pem, tls.key_pem).await?;
             axum_server::from_tcp_rustls(listener, tls_config)?
-                .serve(app.into_make_service())
+                .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>())
                 .await?;
         }
         Ok::<(), anyhow::Error>(())
@@ -828,7 +911,7 @@ pub(crate) async fn serve_cmd(
     serve_result
 }
 
-async fn shutdown_signal() {
+pub(crate) async fn shutdown_signal() {
     #[cfg(unix)]
     {
         let mut terminate =
@@ -861,6 +944,10 @@ async fn drain_sessions(registry: &SessionRegistry, timeout: std::time::Duration
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
 
+    // Told only now: finishing turns have streamed their last frame, and the drivers (whose end
+    // would close each socket without a reason) are still up.
+    registry.signals.announce_going_away();
+
     for handle in &handles {
         if handle.snapshot_rx.borrow().snapshot.busy {
             handle.shutdown_for_daemon();
@@ -871,24 +958,33 @@ async fn drain_sessions(registry: &SessionRegistry, timeout: std::time::Duration
     for handle in handles {
         handle.join(ARCHIVE_JOIN_TIMEOUT).await;
     }
+    tokio::time::sleep(GOING_AWAY_FLUSH).await;
 }
 
 /// The daemon's full route table over `state.base` — extracted from [`serve_cmd`] so tests can
 /// drive the real router (tower `oneshot`) without binding a socket.
 pub(crate) fn daemon_router(state: Arc<DaemonState>) -> Router {
+    crate::serve_access::guard(state.clone(), daemon_routes(state))
+}
+
+pub(crate) fn daemon_routes(state: Arc<DaemonState>) -> Router {
     use tower_http::cors::CorsLayer;
     let base = state.base.clone();
     Router::new()
         .route(&base, get(page))
         .route(&format!("{base}/"), get(page))
         .route(&format!("{base}/ws"), get(ws_handler))
-        .route(&format!("{base}/ws/fleet"), get(fleet_ws_handler))
+        .route(
+            &format!("{base}/ws/fleet"),
+            get(crate::serve_fleet_ws::fleet_ws_handler),
+        )
         .route(
             &format!("{base}/api/sessions"),
             get(list_sessions).post(create_session),
         )
         .route(&format!("{base}/api/projects"), get(project_catalog))
         .route(&format!("{base}/api/identity"), get(identity))
+        .merge(crate::host_reclaim::routes(&base))
         .route(
             &format!("{base}/api/diagnostics"),
             get(crate::serve_diagnostics::diagnostics),
@@ -911,7 +1007,7 @@ pub(crate) fn daemon_router(state: Arc<DaemonState>) -> Router {
         )
         .route(
             &format!("{base}/api/sessions/{{id}}/archive"),
-            post(archive_session),
+            post(crate::serve_lifecycle::archive_session),
         )
         .route(
             &format!("{base}/api/sessions/{{id}}/merge"),
@@ -941,40 +1037,25 @@ pub(crate) fn daemon_router(state: Arc<DaemonState>) -> Router {
             &format!("{base}/api/sessions/{{id}}/diff"),
             get(crate::serve_git::session_diff),
         )
+        .route(
+            &format!("{base}/api/sessions/{{id}}/ship"),
+            post(crate::serve_git::session_ship),
+        )
         .merge(crate::serve_dispatch::routes(&base))
         .merge(crate::push_tool::routes(&base))
+        .merge(crate::serve_update::routes(&base))
+        .merge(crate::serve_onboarding::routes(&base))
         .route(&format!("{base}/api/history"), get(history_page))
         .route(&format!("{base}/api/changelog"), get(changelog_page))
-        // Git review dock (serve_git.rs) — every route is session-addressed and runs git only in
-        // that session's own repository.
-        .route(
-            &format!("{base}/api/git/status"),
-            get(crate::serve_git::git_status),
-        )
-        .route(
-            &format!("{base}/api/git/branches"),
-            get(crate::serve_git::git_branches).post(crate::serve_git::git_create_branch),
-        )
-        .route(
-            &format!("{base}/api/git/switch"),
-            post(crate::serve_git::git_switch_branch),
-        )
-        .route(
-            &format!("{base}/api/git/diff"),
-            get(crate::serve_git::git_diff),
-        )
-        .route(
-            &format!("{base}/api/git/stage"),
-            post(crate::serve_git::git_stage),
-        )
-        .route(
-            &format!("{base}/api/git/unstage"),
-            post(crate::serve_git::git_unstage),
-        )
-        .route(
-            &format!("{base}/api/git/commit"),
-            post(crate::serve_git::git_commit),
-        )
+        .merge(crate::serve_git::routes(&base))
+        .merge(crate::serve_media::routes(&base))
+        .merge(crate::serve_workspace_pdf::routes(&base))
+        .merge(crate::serve_agents::routes(&base))
+        .merge(crate::serve_turns::routes(&base))
+        .merge(crate::serve_history_search::routes(&base))
+        .merge(crate::serve_agent_installs::routes(&base))
+        .merge(crate::serve_spend::routes(&base))
+        .merge(crate::serve_hosts::routes(&base))
         // Workspace inspector/editor (serve_workspace.rs). Roots come only from the live session;
         // relative paths are canonicalized and confined before any filesystem operation.
         .route(
@@ -990,24 +1071,23 @@ pub(crate) fn daemon_router(state: Arc<DaemonState>) -> Router {
             &format!("{base}/api/workspace/search"),
             get(crate::serve_workspace::workspace_search),
         )
-        // Schedule registry (serve_schedules.rs) — the same rows + OS timers `forge schedule` owns.
-        .route(
-            &format!("{base}/api/schedules"),
-            get(crate::serve_schedules::list_schedules)
-                .post(crate::serve_schedules::create_schedule),
-        )
-        .route(
-            &format!("{base}/api/schedules/{{id}}/pause"),
-            post(crate::serve_schedules::pause_schedule),
-        )
-        .route(
-            &format!("{base}/api/schedules/{{id}}/resume"),
-            post(crate::serve_schedules::resume_schedule),
-        )
-        .route(
-            &format!("{base}/api/schedules/{{id}}/delete"),
-            post(crate::serve_schedules::delete_schedule),
-        )
+        .merge(crate::serve_workspace::edit_routes(&base))
+        .merge(crate::serve_keybindings::routes(&base))
+        .merge(crate::serve_import::routes(&base))
+        .merge(crate::serve_brief::routes(&base))
+        .merge(crate::model_report::routes(&base))
+        .merge(crate::serve_claude_link::routes(&base))
+        .merge(crate::serve_crews::routes(&base))
+        .merge(crate::serve_skills::routes(&base))
+        .merge(crate::serve_account_sync::routes(&base))
+        .merge(crate::serve_access::routes(&base))
+        .merge(crate::serve_lifecycle::routes(&base))
+        .merge(crate::serve_project_ops::routes(&base))
+        .merge(crate::serve_schedules::routes(&base))
+        .merge(crate::serve_notes::routes(&base))
+        .merge(crate::serve_project_actions::routes(&base))
+        .merge(crate::serve_ports::routes(&base))
+        .merge(crate::serve_control::routes(&base))
         // Terminal dock (serve_terminal.rs): a real PTY in the session's directory, gated by the
         // same daemon token as every other route and granted no additional privilege.
         .route(
@@ -1019,17 +1099,13 @@ pub(crate) fn daemon_router(state: Arc<DaemonState>) -> Router {
             get(crate::serve_terminal::terminal_list),
         )
         .route(&format!("{base}/api/usage"), get(usage_page))
+        .route(&format!("{base}/api/usage/activity"), get(activity::page))
         .route(&format!("{base}/api/hooks"), get(hooks_page))
-        .route(&format!("{base}/api/skills"), get(skills_page))
         .route(&format!("{base}/api/workflows"), get(workflows_page))
-        .route(&format!("{base}/api/models"), get(models_page))
+        .route(&format!("{base}/api/models"), models_route())
         .route(&format!("{base}/api/plans"), get(plans_page))
-        .route(
-            &format!("{base}/api/mcp"),
-            get(mcp_page)
-                .post(create_mcp_server)
-                .patch(update_mcp_server),
-        )
+        .route(&format!("{base}/api/mcp"), serve_mcp_probe::mcp_route())
+        .merge(serve_mcp_probe::mcp_subroutes(&base))
         .route(
             &format!("{base}/api/config"),
             get(config_page).put(update_config),
@@ -1086,10 +1162,13 @@ pub(crate) fn daemon_router(state: Arc<DaemonState>) -> Router {
             )),
         )
         .route(&format!("{base}/api/push/key"), get(push_key))
-        .route(&format!("{base}/api/push/subscribe"), post(push_subscribe))
+        .route(
+            &format!("{base}/api/push/subscribe"),
+            post(crate::serve_push_routes::push_subscribe),
+        )
         .route(
             &format!("{base}/api/push/unsubscribe"),
-            post(push_unsubscribe),
+            post(crate::serve_push_routes::push_unsubscribe),
         )
         .route(&format!("{base}/api/answer"), post(answer))
         .route(
@@ -1114,13 +1193,22 @@ struct HostIdentity {
     hostname: String,
     version: &'static str,
     protocol: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    update_available: Option<String>,
+    /// Disk and memory pressure on this host; absent before the first sample or when sampling is off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pressure: Option<crate::host_pressure::Pressure>,
+    ship: crate::serve_ship_caps::ShipCapability,
 }
 
 async fn identity() -> axum::Json<HostIdentity> {
     axum::Json(HostIdentity {
+        ship: crate::serve_ship_caps::ShipCapability::current(),
         hostname: crate::anywhere::default_host_name(),
         version: env!("CARGO_PKG_VERSION"),
         protocol: crate::remote::PROTOCOL_VERSION,
+        update_available: crate::update_state::cached_offer(),
+        pressure: crate::host_pressure::current(),
     })
 }
 
@@ -1173,7 +1261,9 @@ async fn anywhere_supervisor(
                 return;
             }
         };
-        let bridge_app = app.clone();
+        let bridge_app = app.clone().layer(axum::middleware::from_fn(
+            crate::serve_account_sync::mark_bridge_origin,
+        ));
         let _bridge = AbortTask(tokio::spawn(async move {
             if let Err(error) = axum::serve(listener, bridge_app).await {
                 eprintln!(
@@ -1217,20 +1307,26 @@ mod serve_changelog;
 mod serve_config;
 mod serve_local_control;
 mod serve_mcp;
+mod serve_mcp_probe;
+mod serve_mcp_redact;
 mod serve_models;
 mod serve_projects;
 mod serve_providers;
+mod serve_registry_idle;
+pub(crate) mod serve_session_meta;
 mod serve_usage;
 mod serve_workflows;
+mod serve_ws;
 use serve_assets::*;
 use serve_changelog::*;
 use serve_config::*;
-use serve_mcp::*;
 use serve_models::*;
+pub(crate) use serve_projects::project_catalog_paths;
 use serve_projects::*;
 use serve_providers::*;
 use serve_usage::*;
 use serve_workflows::*;
+use serve_ws::ws_handler;
 
 /// `GET /api/sessions` — the fleet list, newest first. Merges the daemon's own driven sessions
 /// with terminal-local sessions a plain `forge` chat process published presence for (read-only —
@@ -1246,12 +1342,15 @@ async fn list_sessions(State(state): State<Arc<DaemonState>>) -> Response {
         rows.push(SessionRow {
             id: h.session_id.clone(),
             title: h.title(),
-            cwd: h.cwd.clone(),
+            // The live cwd: a session moved into a project (`project_move`) no longer lives where
+            // it was spawned, and the list groups sessions by it.
+            cwd: snap.cwd.clone(),
             worktree: h.worktree.clone(),
             busy: snap.busy,
             waiting: snap.permission_prompt.is_some() || snap.question.is_some(),
             last_turn_outcome: snap.last_turn_outcome.clone(),
             last_stop_reason: snap.last_stop_reason.clone(),
+            outage: snap.outage.clone(),
             cost_usd: snap.cost_usd,
             context_tokens: snap.context_tokens,
             context_limit: snap.context_limit,
@@ -1262,6 +1361,7 @@ async fn list_sessions(State(state): State<Arc<DaemonState>>) -> Response {
             read_only: false,
             terminal: false,
             dispatch: Default::default(),
+            meta: Default::default(),
         });
     }
     let store = state.store.clone();
@@ -1283,6 +1383,7 @@ async fn list_sessions(State(state): State<Arc<DaemonState>>) -> Response {
             waiting: false,
             last_turn_outcome: None,
             last_stop_reason: None,
+            outage: None,
             cost_usd: 0.0,
             context_tokens: 0,
             context_limit: None,
@@ -1297,17 +1398,27 @@ async fn list_sessions(State(state): State<Arc<DaemonState>>) -> Response {
             read_only: local.control_url.is_none(),
             terminal: true,
             dispatch: Default::default(),
+            meta: Default::default(),
         });
     }
     for row in &mut rows {
         row.dispatch = crate::serve_dispatch::session_dispatch_fields(&state.store, &row.id);
     }
+    serve_session_meta::annotate(&state.store, &mut rows).await;
     sort_session_rows(&mut rows);
     json_response(&rows)
 }
 
+async fn host_pressure_gate(repo: &std::path::Path) -> Option<crate::host_pressure::Gate> {
+    let repo = repo.to_path_buf();
+    tokio::task::spawn_blocking(move || crate::host_pressure::gate_for_new_worktree(&repo))
+        .await
+        .ok()
+        .flatten()
+}
+
 /// `POST /api/sessions` starts a session.
-async fn create_session(
+pub(crate) async fn create_session(
     State(state): State<Arc<DaemonState>>,
     request: Result<axum::Json<CreateSessionReq>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
@@ -1320,6 +1431,9 @@ async fn create_session(
             );
         }
     };
+    let Ok(effort) = crate::serve_worktree_start::parse_effort(req.effort.as_deref()) else {
+        return crate::serve_worktree_start::bad_effort(req.effort.as_deref());
+    };
     // Captured before `req` moves into `start_session` — a resumed session ignores it (see the
     // field doc on `CreateSessionReq::prompt`): it restores the session's own history rather than
     // starting a new turn on the caller's behalf.
@@ -1328,8 +1442,35 @@ async fn create_session(
         .clone()
         .filter(|p| !p.trim().is_empty())
         .filter(|_| req.resume.is_none());
+    let is_resume_request = req.resume.is_some();
+    let worktree_cwd = (req.worktree || req.branch.is_some())
+        .then(|| req.cwd.clone().unwrap_or_else(|| state.default_cwd.clone()));
     match start_session(&state, req).await {
         Ok(handle) => {
+            let low_disk = match worktree_cwd.as_deref().filter(|_| !is_resume_request) {
+                Some(cwd) => host_pressure_gate(std::path::Path::new(cwd)).await,
+                None => None,
+            };
+            let pressure = match low_disk {
+                Some(gate) => {
+                    let reclaimable = crate::host_reclaim::preview_for(
+                        &state,
+                        std::path::Path::new(worktree_cwd.as_deref().unwrap_or_default()),
+                    )
+                    .await;
+                    Some(crate::host_pressure::gate_details(&gate, reclaimable))
+                }
+                None => None,
+            };
+            let terminals = state.terminals.clone();
+            let terminal_session = handle.session_id.clone();
+            let terminal_cwd = handle.worktree.clone().unwrap_or_else(|| handle.cwd());
+            tokio::spawn(async move { terminals.prewarm(&terminal_session, terminal_cwd).await });
+            crate::serve_worktree_start::apply_effort(
+                &handle,
+                effort.filter(|_| !is_resume_request),
+            )
+            .await;
             if let Some(text) = initial_prompt {
                 // Same send used to kick off a dispatch coordinator/worker's first turn
                 // (serve_dispatch/start.rs, serve_dispatch.rs::start_worker): queue it on the
@@ -1339,15 +1480,16 @@ async fn create_session(
                     .input_tx
                     .send(remote::RemoteInput::Prompt {
                         text,
-                        attachments: Vec::new(),
+                        attachments: None,
                     })
                     .await;
             }
             json_response(&serde_json::json!({
                 "id": handle.session_id,
                 "title": handle.title(),
-                "cwd": handle.cwd,
+                "cwd": handle.cwd(),
                 "worktree": handle.worktree,
+                "pressure": pressure,
             }))
         }
         Err(error) => error.into_response(),
@@ -1360,6 +1502,8 @@ pub(crate) struct StartSessionError {
     status: axum::http::StatusCode,
     code: Option<&'static str>,
     pub(crate) message: String,
+    /// Extra JSON fields merged into the error body (host-pressure refusals carry the reclaim offer).
+    details: Option<serde_json::Value>,
 }
 
 impl StartSessionError {
@@ -1368,18 +1512,44 @@ impl StartSessionError {
             status,
             code: None,
             message: message.into(),
+            details: None,
         }
     }
 
-    fn coded(status: axum::http::StatusCode, code: &'static str, message: String) -> Self {
+    pub(crate) fn coded(
+        status: axum::http::StatusCode,
+        code: &'static str,
+        message: String,
+    ) -> Self {
         Self {
             status,
             code: Some(code),
             message,
+            details: None,
         }
     }
 
+    fn with_details(mut self, details: serde_json::Value) -> Self {
+        self.details = Some(details);
+        self
+    }
+
     pub(crate) fn into_response(self) -> Response {
+        if let (Some(code), Some(serde_json::Value::Object(extra))) = (self.code, &self.details) {
+            let mut body = serde_json::json!({ "error": self.message, "code": code });
+            body.as_object_mut()
+                .expect("a json! object literal")
+                .extend(extra.clone());
+            return (
+                self.status,
+                [
+                    (axum::http::header::CONTENT_TYPE, "application/json"),
+                    (axum::http::header::CACHE_CONTROL, "no-store"),
+                ],
+                body.to_string(),
+            )
+                .into_response();
+        }
         match self.code {
             Some(code) => err_response_coded(self.status, code, &self.message),
             None => err_response(self.status, &self.message),
@@ -1401,6 +1571,7 @@ pub(crate) async fn start_session(
             "daemon is draining for shutdown",
         ));
     }
+    crate::host_caps::admit_session(state, req.resume.as_deref()).await?;
     // Validate mode before creating a worktree or driver.
     let mode = match req.mode.as_deref() {
         Some(raw) => Some(
@@ -1430,11 +1601,7 @@ pub(crate) async fn start_session(
                 "resume cannot create a new worktree; it restores the session's recorded workspace",
             ));
         }
-        if state
-            .store
-            .is_session_local_read_only(session_id)
-            .unwrap_or(false)
-        {
+        if crate::terminal_owner::terminal_owns_session(&state.store, session_id).await {
             return Err(StartSessionError::coded(
                 StatusCode::CONFLICT,
                 "session_open_in_terminal",
@@ -1539,26 +1706,38 @@ pub(crate) async fn start_session(
     let mut worktree = resume_metadata
         .as_ref()
         .and_then(|(_, _, worktree, _)| worktree.clone());
-    let worktree_guard = if req.worktree {
+    let mut pending_setup = None;
+    let worktree_guard = if req.worktree || req.branch.is_some() {
         if !forge_core::worktree::is_git_repo(cwd_path) {
             return Err(StartSessionError::new(
                 StatusCode::BAD_REQUEST,
                 format!("worktree: {cwd} is not a git repository"),
             ));
         }
-        let wt_id = forge_types::new_id().chars().take(12).collect::<String>();
-        match forge_core::worktree::WorktreeGuard::create(cwd_path, &wt_id) {
-            Ok(guard) => {
-                worktree = Some(guard.path().display().to_string());
-                Some(guard)
-            }
-            Err(e) => {
-                return Err(StartSessionError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("worktree create failed: {e}"),
-                ));
+        if let Some(gate) = host_pressure_gate(cwd_path).await {
+            if gate.level == crate::host_pressure::Level::Floor {
+                let reclaimable = crate::host_reclaim::preview_for(state, cwd_path).await;
+                return Err(StartSessionError::coded(
+                    StatusCode::INSUFFICIENT_STORAGE,
+                    "host_disk_floor",
+                    crate::host_pressure::refusal_message(&gate, reclaimable),
+                )
+                .with_details(serde_json::json!({
+                    "pressure": crate::host_pressure::gate_details(&gate, reclaimable),
+                })));
             }
         }
+        let branch = req.branch.clone();
+        let created = crate::serve_worktree_start::create_off_thread(cwd_path, branch).await;
+        let created = created.map_err(|e| {
+            StartSessionError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("worktree create failed: {e}"),
+            )
+        })?;
+        worktree = Some(created.guard.path().display().to_string());
+        pending_setup = created.pending();
+        Some(created.guard)
     } else {
         None
     };
@@ -1646,7 +1825,10 @@ pub(crate) async fn start_session(
         dispatch_coordinator: req.dispatch_coordinator,
         dispatch_worker: req.dispatch_worker,
     };
-    let handle = spawn_session_driver(spec).await.map_err(|e| {
+    let spawned =
+        crate::cli::commands::run::session_mcp_off::scoped(req.mcp_off, spawn_session_driver(spec))
+            .await;
+    let handle = spawned.map_err(|e| {
         let message = format!("session create failed: {e}");
         let status = if message.contains("unknown model") {
             StatusCode::BAD_REQUEST
@@ -1658,6 +1840,9 @@ pub(crate) async fn start_session(
     if let Some(guard) = worktree_guard {
         std::mem::forget(guard);
     }
+    // Copy + `setup` run behind the response and report through the snapshot; the guard is gone.
+    let resumed = worktree.as_deref().filter(|_| is_resume);
+    crate::serve_worktree_start::start_provisioning(&handle, pending_setup, resumed);
     // Resuming is an explicit "bring this back" — an archived session (from the past-sessions
     // browser) should stop being hidden once it's live again, the same way the archive button
     // hid it.
@@ -1695,11 +1880,34 @@ fn redact_token(url: &str, token: &str) -> String {
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ForkSessionReq {
+pub(crate) struct ForkSessionReq {
     at_seq: i64,
+    /// Pin the child to this model instead of inheriting the source's last one.
+    #[serde(default)]
+    model: Option<String>,
+    /// Pin the child's reasoning effort (`low` .. `max`).
+    #[serde(default)]
+    effort: Option<String>,
+    /// Start the child in this temper (same names as `CreateSessionReq::temper`).
+    #[serde(default)]
+    temper: Option<String>,
+    /// First prompt for the child; blank is treated as absent.
+    #[serde(default)]
+    prompt: Option<String>,
+    /// Display title; defaults to `Fork of <source id>`.
+    #[serde(default)]
+    title: Option<String>,
+    /// Fork the whole thread (`at_seq` is ignored): the child carries every message, the latest
+    /// turn included, instead of stopping before a prompt that a first prompt would re-ask.
+    #[serde(default)]
+    whole_thread: bool,
+    /// Move the thread: the child takes over the source's worktree and the source is archived
+    /// without snapshotting or removing that worktree. See `serve_fork_move`.
+    #[serde(default)]
+    move_source: bool,
 }
 
-async fn fork_session(
+pub(crate) async fn fork_session(
     State(state): State<Arc<DaemonState>>,
     AxumPath(id): AxumPath<String>,
     axum::Json(req): axum::Json<ForkSessionReq>,
@@ -1709,6 +1917,53 @@ async fn fork_session(
             axum::http::StatusCode::BAD_REQUEST,
             "at_seq must be a non-negative message sequence number",
         );
+    }
+    let temper = match req
+        .temper
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        Some(raw) => match parse_temper(raw) {
+            Ok(mode) => Some(mode),
+            Err(message) => return err_response(axum::http::StatusCode::BAD_REQUEST, &message),
+        },
+        None => None,
+    };
+    let effort = match req
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+    {
+        Some(raw) => match forge_types::EffortLevel::parse(raw) {
+            Some(level) => Some(level),
+            None => {
+                return err_response(
+                    axum::http::StatusCode::BAD_REQUEST,
+                    &format!("effort: unknown value {raw:?}"),
+                )
+            }
+        },
+        None => None,
+    };
+    let requested_model = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string);
+    let first_prompt = req.prompt.clone().filter(|p| !p.trim().is_empty());
+    let child_title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string);
+    if req.move_source {
+        if let Some(refusal) = reject_if_open_in_terminal(&state, &id, "moved").await {
+            return refusal;
+        }
     }
     let store = state.store.clone();
     let source = id.clone();
@@ -1721,19 +1976,36 @@ async fn fork_session(
         let max_seq = store_for_fork
             .session_max_seq(&source)
             .map_err(|error| error.to_string())?;
-        if req.at_seq < 0 || req.at_seq > max_seq {
+        if !req.whole_thread && (req.at_seq < 0 || req.at_seq > max_seq) {
             return Err(format!(
                 "at_seq {} is outside this session's history (0..={max_seq})",
                 req.at_seq
             ));
         }
+        let at_seq = if req.whole_thread {
+            max_seq + 1
+        } else {
+            req.at_seq
+        };
+        let adopted_worktree = if req.move_source {
+            store_for_fork
+                .session_worktree(&source)
+                .map_err(|error| error.to_string())?
+        } else {
+            None
+        };
         let fork_id = store_for_fork
-            .fork_session(&source, req.at_seq)
+            .fork_session(&source, at_seq)
             .map_err(|error| error.to_string())?;
-        Ok::<_, String>((fork_id, cwd))
+        if let Some(level) = effort {
+            store_for_fork
+                .set_session_pinned_effort(&fork_id, Some(level.as_str()))
+                .map_err(|error| error.to_string())?;
+        }
+        Ok::<_, String>((fork_id, cwd, adopted_worktree))
     })
     .await;
-    let (fork_id, cwd) = match result {
+    let (fork_id, cwd, adopted_worktree) = match result {
         Ok(Ok(value)) => value,
         Ok(Err(message)) if message == "no such session" => {
             return err_response(axum::http::StatusCode::NOT_FOUND, &message)
@@ -1748,12 +2020,19 @@ async fn fork_session(
     };
     let spec = DriverSpec {
         cwd,
-        worktree: None,
-        title: format!("Fork of {}", &id[..id.len().min(8)]),
+        worktree: adopted_worktree,
+        title: child_title
+            .clone()
+            .unwrap_or_else(|| format!("Fork of {}", &id[..id.len().min(8)])),
         mock: state.mock,
-        model: store.session_last_model(&id).ok().flatten(),
+        model: requested_model.clone().or_else(|| {
+            // A `--mock` daemon's sessions record `mock::mock`, which is not a real provider id.
+            (!state.mock)
+                .then(|| store.session_last_model(&id).ok().flatten())
+                .flatten()
+        }),
         resume: Some(fork_id.clone()),
-        temper: None,
+        temper,
         push: state.push.clone(),
         apns: state.apns.clone(),
         registry: Some(state.registry.clone()),
@@ -1762,28 +2041,52 @@ async fn fork_session(
     };
     match spawn_session_driver(spec).await {
         Ok(handle) => {
+            if let Some(model) = requested_model.as_deref() {
+                let _ = state
+                    .store
+                    .set_session_pinned_model(&handle.session_id, Some(model));
+            }
             let handle = state.registry.insert(handle, &state.store).await;
             // Fleet membership has to outlive this process: without it a restart comes back with
             // an empty fleet and a mid-task session is invisible until someone resumes it by hand.
             let _ = state
                 .store
                 .set_session_daemon_live(&handle.session_id, true);
+            if req.move_source {
+                if let Err(message) = crate::serve_fork_move::retire_moved_source(&state, &id).await
+                {
+                    return err_response(axum::http::StatusCode::INTERNAL_SERVER_ERROR, &message);
+                }
+            }
+            if let Some(text) = first_prompt {
+                let _ = handle
+                    .input_tx
+                    .send(remote::RemoteInput::Prompt {
+                        text,
+                        attachments: None,
+                    })
+                    .await;
+            }
             json_response(&serde_json::json!({
                 "id": handle.session_id,
                 "title": handle.title(),
-                "cwd": handle.cwd,
+                "cwd": handle.cwd(),
                 "worktree": handle.worktree,
             }))
         }
-        Err(error) => err_response(
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("fork start failed: {error}"),
-        ),
+        Err(error) => {
+            let message = format!("fork start failed: {error}");
+            let _ = store.delete_session(&fork_id);
+            let status = if message.contains("unknown model") {
+                axum::http::StatusCode::BAD_REQUEST
+            } else {
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            };
+            err_response(status, &message)
+        }
     }
 }
 
-/// `POST /api/sessions/{id}/archive` — stop the driver, snapshot a worktree's uncommitted
-/// edits onto its branch (never silently lose work), and hide the session from lists.
 /// Sessions restored on one restart. A daemon that had been running for weeks can have a long tail
 /// of live sessions, and resurrecting all of them would spend startup rebuilding transcripts nobody
 /// is watching. The most recently active ones are the ones a client is waiting to see.
@@ -1793,7 +2096,7 @@ const RESURRECT_LIMIT: usize = 16;
 ///
 /// Best-effort by design: a session whose cwd has since been deleted, or whose worktree is gone,
 /// must not stop the daemon from starting. Failures are reported and skipped.
-async fn resurrect_fleet(state: Arc<DaemonState>) {
+pub(crate) async fn resurrect_fleet(state: Arc<DaemonState>) {
     let live = match state.store.daemon_live_sessions() {
         Ok(live) => live,
         Err(error) => {
@@ -1814,10 +2117,26 @@ async fn resurrect_fleet(state: Arc<DaemonState>) {
         println!("  restoring {restoring} session(s) from the previous run");
     }
     let mut attempted = 0;
+    let mut redrive = crate::serve_restart_redrive::RedriveLedger::default();
     for id in live {
         if attempted >= RESURRECT_LIMIT {
             break;
         }
+        // A session a terminal has open is that terminal's, whatever the fleet flag says: it was
+        // moved there after this daemon last hosted it (`forge chat --resume`), or the chat is
+        // alive and merely slow to beat. Restoring it would put a second driver beside the chat
+        // and, with a stale heartbeat, clear the chat's own presence. The flag is dropped so
+        // later restarts do not ask again; the terminal's claim is what protects the session now.
+        if crate::terminal_owner::terminal_owns_session(&state.store, &id).await {
+            let _ = state.store.set_session_daemon_live(&id, false);
+            println!(
+                "  session {} is open in a terminal; leaving it there",
+                &id[..id.len().min(8)]
+            );
+            continue;
+        }
+        let interrupted =
+            crate::serve_restart_redrive::mark_interrupted(&state.store, &mut redrive, &id);
         let request = CreateSessionReq {
             resume: Some(id.clone()),
             ..Default::default()
@@ -1826,6 +2145,9 @@ async fn resurrect_fleet(state: Arc<DaemonState>) {
         let status = response.status();
         if status.is_success() {
             attempted += 1;
+            if interrupted {
+                crate::serve_restart_redrive::announce_and_schedule(state.clone(), id.clone());
+            }
             continue;
         }
         // Stop retrying a session the daemon can no longer open — otherwise every restart repeats
@@ -1849,67 +2171,6 @@ fn is_permanent_restore_failure(status: axum::http::StatusCode) -> bool {
         status,
         axum::http::StatusCode::NOT_FOUND | axum::http::StatusCode::GONE
     )
-}
-
-async fn archive_session(
-    State(state): State<Arc<DaemonState>>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
-    if let Some(refusal) = reject_if_open_in_terminal(&state, &id, "archived").await {
-        return refusal;
-    }
-    let handle = state.registry.remove(&id).await;
-    let worktree = if let Some(handle) = &handle {
-        handle.worktree.clone()
-    } else {
-        match state.store.session_worktree(&id) {
-            Ok(worktree) => worktree,
-            Err(error) => {
-                return err_response(
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("reading session failed: {error}"),
-                );
-            }
-        }
-    };
-    if handle.is_none() {
-        match state.store.session_exists(&id) {
-            Ok(true) => {}
-            Ok(false) => {
-                return err_response(axum::http::StatusCode::NOT_FOUND, "no such session");
-            }
-            Err(error) => {
-                return err_response(
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("reading session failed: {error}"),
-                );
-            }
-        }
-    }
-    state.terminals.close_session(&id).await;
-    // Archiving is an explicit "done with this" — drop it from the fleet a restart would restore.
-    let _ = state.store.set_session_daemon_live(&id, false);
-    if let Some(handle) = handle {
-        handle.shutdown();
-        handle.join(ARCHIVE_JOIN_TIMEOUT).await;
-    }
-    if let Some(wt) = worktree {
-        // Best-effort snapshot: uncommitted edits land on the session's branch so nothing is
-        // lost; the worktree + branch stay in place for a manual review/merge.
-        if let Err(error) = forge_core::worktree::commit_worktree(std::path::Path::new(&wt)) {
-            return err_response(
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("snapshotting the session worktree failed: {error}"),
-            );
-        }
-    }
-    if let Err(error) = state.store.archive_session(&id) {
-        return err_response(
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("archiving session failed: {error}"),
-        );
-    }
-    json_response(&serde_json::json!({ "ok": true }))
 }
 
 #[derive(serde::Deserialize)]
@@ -1958,43 +2219,17 @@ async fn delete_session(
     State(state): State<Arc<DaemonState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    if let Some(refusal) = reject_if_open_in_terminal(&state, &id, "deleted").await {
-        return refusal;
-    }
-    if state.registry.get(&id).await.is_some() {
-        return err_response(
-            axum::http::StatusCode::CONFLICT,
-            "stop or archive the running session before deleting it",
-        );
-    }
-    let worktree = match state.store.session_worktree(&id) {
-        Ok(worktree) => worktree,
-        Err(error) => {
-            return err_response(
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("reading session failed: {error}"),
-            );
-        }
-    };
-    if worktree
-        .as_deref()
-        .is_some_and(|path| std::path::Path::new(path).exists())
-    {
-        return err_response(
-            axum::http::StatusCode::CONFLICT,
-            "session still owns a worktree; resume it and merge or discard that worktree first",
-        );
-    }
-    match state.store.delete_session(&id) {
-        Ok(true) => {
+    let running = state.registry.get(&id).await.is_some();
+    match crate::session_delete::delete_local(&state.store, &id, running).await {
+        Ok(done) => {
             state.terminals.close_session(&id).await;
-            json_response(&serde_json::json!({ "ok": true }))
+            json_response(&serde_json::json!({
+                "ok": true,
+                "sessions": done.sessions,
+                "wal_truncated": done.wal_truncated,
+            }))
         }
-        Ok(false) => err_response(axum::http::StatusCode::NOT_FOUND, "no such session"),
-        Err(error) => err_response(
-            axum::http::StatusCode::CONFLICT,
-            &format!("deleting session failed: {error}"),
-        ),
+        Err(refusal) => err_response(refusal.status(), &refusal.full()),
     }
 }
 
@@ -2048,6 +2283,8 @@ struct PastSessionRow {
     created_at: i64,
     /// First user message — a one-line hint of what the session was about.
     preview: Option<String>,
+    starred: bool,
+    done_at: Option<i64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -2168,14 +2405,21 @@ async fn past_sessions(
         if let Ok(local) = store.local_live_sessions() {
             running.extend(local.into_iter().map(|row| row.id));
         }
-        store
-            .list_sessions_for_resume()
+        // Running ids can occupy at most `running.len()` of the fetched rows, so this many extra
+        // rows always leaves a full page after they are dropped.
+        let page: Vec<_> = store
+            .list_sessions_for_resume_page(before, limit + running.len())
             .unwrap_or_default()
             .into_iter()
             .filter(|s| !running.contains(&s.id))
-            .filter(|s| before.is_none_or(|b| s.last_activity < b))
             .take(limit)
+            .collect();
+        let ids: Vec<String> = page.iter().map(|s| s.id.clone()).collect();
+        let lifecycle = store.session_lifecycle(&ids).unwrap_or_default();
+        page.into_iter()
             .map(|s| PastSessionRow {
+                starred: lifecycle.get(&s.id).is_some_and(|l| l.0),
+                done_at: lifecycle.get(&s.id).and_then(|l| l.1),
                 // A saved title wins; an untitled session (most of them — only the daemon
                 // driver, the rename route, and subagents ever write `session.title`) falls
                 // back to its opening prompt instead of showing nothing, the same fallback the
@@ -2206,24 +2450,15 @@ async fn past_sessions(
     json_response(&rows)
 }
 
-/// Derive the base repo root and branch for a daemon worktree session from its stored worktree
-/// path. Worktrees are always created at `<repo_root>/.forge/worktrees/<child_id>` on branch
-/// `forge/subagent/<child_id>` (see [`forge_core::worktree::WorktreeGuard::create`]), so both are
-/// recoverable from the path alone — no extra state, and it matches exactly what the guard's own
-/// removal uses. Returns `None` if the path is too shallow to be one of ours.
-pub(crate) fn worktree_repo_and_branch(worktree: &str) -> Option<(std::path::PathBuf, String)> {
-    let wt = std::path::Path::new(worktree);
-    let child_id = wt.file_name()?.to_str()?.to_string();
-    // `<repo_root>/.forge/worktrees/<child_id>` → strip three components back to `<repo_root>`.
-    let repo_root = wt.parent()?.parent()?.parent()?.to_path_buf();
-    Some((repo_root, format!("forge/subagent/{child_id}")))
-}
+pub(crate) use crate::serve_worktree_start::worktree_repo_and_branch;
 
 /// Tracked, staged-or-modified files in the base repo (`--untracked-files=no` so registered
 /// worktree dirs and other untracked cruft never count). A non-empty list means merging would
 /// apply a patch on top of uncommitted work — the merge route refuses rather than do that
 /// silently. Best-effort: a git failure returns empty (the 3-way apply is the real safety net).
-pub(crate) fn base_dirty_tracked(repo_root: &std::path::Path) -> Vec<String> {
+/// `Err` when git could not answer (an `index.lock`, a broken repo): a merge must then refuse,
+/// because its conflict path ends in `reset --hard` and would discard work it never saw.
+pub(crate) fn base_dirty_tracked(repo_root: &std::path::Path) -> Result<Vec<String>, String> {
     let out = std::process::Command::new("git")
         .args([
             "-C",
@@ -2234,11 +2469,12 @@ pub(crate) fn base_dirty_tracked(repo_root: &std::path::Path) -> Vec<String> {
         ])
         .output();
     match out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+        Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout)
             .lines()
             .filter_map(|l| l.get(3..).map(str::to_string))
-            .collect(),
-        _ => Vec::new(),
+            .collect()),
+        Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -2247,6 +2483,7 @@ pub(crate) fn base_dirty_tracked(repo_root: &std::path::Path) -> Vec<String> {
 /// stderr so the caller can surface a partial failure. Callers MUST have stopped the driver
 /// first (its cwd is inside the worktree).
 fn remove_worktree(repo_root: &std::path::Path, worktree: &str, branch: &str) -> Vec<String> {
+    crate::serve_worktree_start::run_cleanup(repo_root, std::path::Path::new(worktree), branch);
     let root = repo_root.to_str().unwrap_or(".");
     let mut errs = Vec::new();
     for args in [
@@ -2272,6 +2509,8 @@ enum MergeOutcome {
     Conflicts(Vec<String>),
     /// A hard git error (not a conflict); state left intact.
     Error(String),
+    /// The checkout is behind where the session started; it is reported, never moved.
+    BaseBehind(String),
 }
 
 /// Run `git -C <root> <args>`, returning trimmed stdout on success.
@@ -2305,6 +2544,12 @@ fn parse_apply_conflicts(stderr: &str) -> Vec<String> {
             if let Some(rest) = line.strip_prefix("error: patch failed: ") {
                 return rest.rsplit_once(':').map(|(p, _)| p.to_string());
             }
+            if let Some(file) = line.strip_prefix("error: ").and_then(|r| {
+                r.strip_suffix(": does not exist in index")
+                    .or_else(|| r.strip_suffix(": already exists in index"))
+            }) {
+                return Some(file.to_string());
+            }
             None
         })
         .collect()
@@ -2316,20 +2561,48 @@ fn parse_apply_conflicts(stderr: &str) -> Vec<String> {
 /// On a clean apply the changes are staged and the worktree + branch removed. On conflict the base
 /// tree is restored to its pre-merge state (`reset --hard`, safe because the caller guaranteed it
 /// was clean) so nothing is left half-applied, and the worktree + branch are kept for manual work.
+#[cfg(test)]
 fn run_merge(repo_root: &std::path::Path, worktree: &str, branch: &str) -> MergeOutcome {
+    run_merge_noted(repo_root, worktree, branch).0
+}
+
+/// [`run_merge`] plus an optional line for the result.
+fn run_merge_noted(
+    repo_root: &std::path::Path,
+    worktree: &str,
+    branch: &str,
+) -> (MergeOutcome, Option<String>) {
+    let mut note = None;
+    let outcome = run_merge_inner(repo_root, worktree, branch, &mut note);
+    (outcome, note)
+}
+
+fn run_merge_inner(
+    repo_root: &std::path::Path,
+    worktree: &str,
+    branch: &str,
+    note: &mut Option<String>,
+) -> MergeOutcome {
     if let Err(e) = forge_core::worktree::commit_worktree(std::path::Path::new(worktree)) {
         return MergeOutcome::Error(format!("snapshotting the worktree failed: {e}"));
     }
-    let mergebase = match git_stdout(repo_root, &["merge-base", "HEAD", branch]) {
-        Ok(b) => b,
-        Err(e) => return MergeOutcome::Error(format!("finding the fork point failed: {e}")),
+    let Some(mergebase) = forge_core::worktree_base::fork_point(repo_root, branch) else {
+        return MergeOutcome::Error(format!("finding the fork point of {branch} failed"));
     };
+    match forge_core::worktree_base::sync_checkout_to_fork(repo_root, &mergebase) {
+        Ok(n) => *note = n,
+        Err(msg) => return MergeOutcome::BaseBehind(msg),
+    }
     let diff = std::process::Command::new("git")
         .args([
             "-C",
             repo_root.to_str().unwrap_or("."),
             "diff",
-            "--diff-filter=ACDMR",
+            // `--binary` so images and other blobs carry full index lines `git apply` can use;
+            // `T` so a file turned into a symlink (or back) is not mistaken for an empty patch,
+            // which would take the no-op path below and delete the branch with the work on it.
+            "--binary",
+            "--diff-filter=ACDMRT",
             &mergebase,
             branch,
         ])
@@ -2432,9 +2705,14 @@ async fn merge_session(
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     match merge_session_core(&state, &id, true).await {
-        SessionMerge::Clean { branch } => json_response(&serde_json::json!({
-            "ok": true, "merged": true, "branch": branch,
+        SessionMerge::Clean { branch, base, note } => json_response(&serde_json::json!({
+            "ok": true, "merged": true, "branch": branch, "base": base, "note": note,
         })),
+        SessionMerge::BaseBehind(message) => err_response_coded(
+            axum::http::StatusCode::CONFLICT,
+            "base_behind_session",
+            &message,
+        ),
         SessionMerge::Refused(status, message) => err_response(status, &message),
         SessionMerge::Dirty(dirty) => conflict_json(serde_json::json!({
             "error": "the base branch has uncommitted changes — commit or stash them, then merge",
@@ -2469,7 +2747,14 @@ pub(crate) fn conflict_json(body: serde_json::Value) -> Response {
 /// What [`merge_session_core`] did with one session.
 pub(crate) enum SessionMerge {
     /// Applied and staged; the worktree, branch and session are gone.
-    Clean { branch: String },
+    Clean {
+        branch: String,
+        base: String,
+        /// A line about the merge's result, when there is one.
+        note: Option<String>,
+    },
+    /// The checkout is behind where the session started; nothing merged, session left running.
+    BaseBehind(String),
     /// Refused before anything was touched (unknown session, no worktree, already claimed).
     Refused(axum::http::StatusCode, String),
     /// Refused because the base repo has uncommitted tracked changes; the session is untouched.
@@ -2514,10 +2799,17 @@ pub(crate) async fn merge_session_core(
         let root = repo_root.clone();
         tokio::task::spawn_blocking(move || base_dirty_tracked(&root))
             .await
-            .unwrap_or_default()
+            .unwrap_or_else(|e| Err(e.to_string()))
     };
-    if !dirty.is_empty() {
-        return SessionMerge::Dirty(dirty);
+    match dirty {
+        Ok(dirty) if !dirty.is_empty() => return SessionMerge::Dirty(dirty),
+        Ok(_) => {}
+        Err(why) => {
+            return SessionMerge::Refused(
+                StatusCode::CONFLICT,
+                format!("could not check the base repo for uncommitted changes, so nothing was merged: {why}"),
+            )
+        }
     }
 
     // Atomically claim ownership: `remove` is the only serialization point, so a concurrent
@@ -2533,7 +2825,7 @@ pub(crate) async fn merge_session_core(
     };
     state.terminals.close_session(id).await;
     let resume_spec = DriverSpec {
-        cwd: handle.cwd.clone(),
+        cwd: handle.cwd(),
         worktree: handle.worktree.clone(),
         title: handle.title(),
         mock: state.mock,
@@ -2549,10 +2841,11 @@ pub(crate) async fn merge_session_core(
     stop_and_join(handle).await;
     let outcome = {
         let (root, br, wt) = (repo_root.clone(), branch.clone(), worktree.clone());
-        tokio::task::spawn_blocking(move || run_merge(&root, &wt, &br))
+        tokio::task::spawn_blocking(move || run_merge_noted(&root, &wt, &br))
             .await
-            .unwrap_or_else(|e| MergeOutcome::Error(format!("merge task failed: {e}")))
+            .unwrap_or_else(|e| (MergeOutcome::Error(format!("merge task failed: {e}")), None))
     };
+    let (outcome, note) = outcome;
     // Conflicts and hard errors both mean nothing was merged — the worktree + branch are still
     // there (run_merge either never applied anything or reset --hard'd the base back). Both must
     // respawn the driver and re-register the session so it stays visible in the fleet instead of
@@ -2580,6 +2873,13 @@ pub(crate) async fn merge_session_core(
             (MergeOutcome::Error(msg), Err(e)) => SessionMerge::Failed(format!(
                 "merge failed: {msg}; additionally the session failed to restart: {e}"
             )),
+            (MergeOutcome::BaseBehind(msg), Ok(handle)) => {
+                state.registry.insert(handle, &state.store).await;
+                SessionMerge::BaseBehind(msg)
+            }
+            (MergeOutcome::BaseBehind(msg), Err(e)) => SessionMerge::Failed(format!(
+                "{msg}; additionally the session failed to restart: {e}"
+            )),
             (MergeOutcome::Clean, _) => unreachable!("Clean is filtered out above"),
         };
     }
@@ -2588,7 +2888,11 @@ pub(crate) async fn merge_session_core(
         crate::serve_dispatch::worker_left(state, id, forge_core::dispatch::item_status::MERGED)
             .await;
     }
-    SessionMerge::Clean { branch }
+    SessionMerge::Clean {
+        branch,
+        base: repo_root.display().to_string(),
+        note,
+    }
 }
 
 /// `POST /api/sessions/{id}/discard` — stop the session and drop its worktree + branch WITHOUT
@@ -2654,7 +2958,7 @@ struct WsParams {
 /// (a delete lost the whole history and the TUI then re-created a stub with only what it sent
 /// afterwards). Gated the same way the WS input path is, but only when the daemon is not itself
 /// driving the session.
-async fn reject_if_open_in_terminal(
+pub(crate) async fn reject_if_open_in_terminal(
     state: &DaemonState,
     session_id: &str,
     verb: &str,
@@ -2662,10 +2966,8 @@ async fn reject_if_open_in_terminal(
     if state.registry.get(session_id).await.is_some() {
         return None;
     }
-    state
-        .store
-        .is_session_local_read_only(session_id)
-        .unwrap_or(false)
+    crate::terminal_owner::terminal_owns_session(&state.store, session_id)
+        .await
         .then(|| {
             err_response(
                 axum::http::StatusCode::CONFLICT,
@@ -2713,89 +3015,6 @@ impl Drop for WsClientGuard {
     }
 }
 
-async fn ws_handler(
-    State(state): State<Arc<DaemonState>>,
-    Query(params): Query<WsParams>,
-    ws: WebSocketUpgrade,
-) -> Response {
-    match state.store.session_handoff_blocked(&params.session) {
-        Ok(true) => {
-            return err_response(
-                axum::http::StatusCode::CONFLICT,
-                "session is frozen by an Anywhere handoff",
-            )
-        }
-        Err(error) => {
-            return err_response(
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("handoff state check failed: {error}"),
-            )
-        }
-        Ok(false) => {}
-    }
-    // A terminal-local session with a published control channel is proxied to it rather than
-    // looked up in the registry (it is not, and never will be, in there). This is what makes a
-    // terminal chat drivable from the apps instead of read-only.
-    if let Ok(Some(control_url)) = state.store.local_session_control_url(&params.session) {
-        let rev = params.rev;
-        return ws.on_upgrade(move |socket| {
-            serve_local_control::pump_proxy(
-                socket,
-                serve_local_control::upstream_ws_url(&control_url, rev),
-            )
-        });
-    }
-    if let Some(rejection) = reject_ws_if_local_read_only(&state.store, &params.session) {
-        return rejection;
-    }
-    let Some(handle) = state.registry.get(&params.session).await else {
-        return err_response(axum::http::StatusCode::NOT_FOUND, "no such session");
-    };
-    let snapshot_rx = handle.snapshot_rx.clone();
-    let events = handle.events.clone();
-    let input_tx = handle.input_tx.clone();
-    let clients = handle.ws_clients.clone();
-    ws.on_upgrade(move |socket| async move {
-        let _attached = WsClientGuard::attach(clients);
-        remote::pump_ws(socket, snapshot_rx, events, input_tx, params.rev).await;
-    })
-}
-
-async fn fleet_ws_handler(State(state): State<Arc<DaemonState>>, ws: WebSocketUpgrade) -> Response {
-    let fleet_rx = state.registry.subscribe_fleet();
-    ws.on_upgrade(move |socket| pump_fleet_ws(socket, fleet_rx))
-}
-
-async fn pump_fleet_ws(mut socket: WebSocket, mut fleet_rx: tokio::sync::watch::Receiver<u64>) {
-    let initial = *fleet_rx.borrow();
-    if socket
-        .send(WsMessage::Text(
-            serde_json::json!({ "kind": "fleet_changed", "revision": initial })
-                .to_string()
-                .into(),
-        ))
-        .await
-        .is_err()
-    {
-        return;
-    }
-    let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(25));
-    keepalive.tick().await;
-    loop {
-        tokio::select! {
-            changed = fleet_rx.changed() => {
-                if changed.is_err() { break; }
-                let revision = *fleet_rx.borrow_and_update();
-                let frame = serde_json::json!({ "kind": "fleet_changed", "revision": revision }).to_string();
-                if socket.send(WsMessage::Text(frame.into())).await.is_err() { break; }
-            }
-            _ = keepalive.tick() => {
-                if socket.send(WsMessage::Ping(Vec::new().into())).await.is_err() { break; }
-            }
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Web push + notification-action answers
 // ---------------------------------------------------------------------------
@@ -2811,234 +3030,14 @@ async fn push_key(State(state): State<Arc<DaemonState>>) -> Response {
     }
 }
 
-/// Body of `POST /api/push/subscribe` / `unsubscribe` — three shapes on the same two routes,
-/// discriminated structurally (untagged) by which fields are present:
-/// - the browser's `PushSubscription.toJSON()` (Web Push) — `{endpoint, keys}`. No explicit
-///   `kind` marker, since existing web clients already POST exactly this shape.
-/// - a native device token (APNs) — `{device_token, environment}`.
-/// - a Live Activity's per-activity push token — `{session_id, push_token, environment}`.
-///
-/// Untagged deserialization tries each variant in order and picks the first whose required
-/// fields are all present, so field NAMES (not a `kind` tag) are the discriminator — every
-/// variant here has a field name no other variant shares.
-#[derive(serde::Deserialize)]
-#[serde(untagged)]
-enum SubscribeReq {
-    LiveActivity {
-        session_id: String,
-        push_token: String,
-        #[serde(default)]
-        environment: String,
-    },
-    Apns {
-        device_token: String,
-        #[serde(default)]
-        environment: String,
-        /// The device's end-to-end notification key (P-256 public key + RFC 8291 auth secret).
-        /// Optional: an app build without the Notification Service Extension omits it and keeps
-        /// the generic lock-screen alert.
-        #[serde(default)]
-        keys: SubscribeKeys,
-    },
-    Webpush {
-        endpoint: String,
-        #[serde(default)]
-        keys: SubscribeKeys,
-    },
-}
-
-#[derive(serde::Deserialize, Default)]
-struct SubscribeKeys {
-    #[serde(default)]
-    p256dh: String,
-    #[serde(default)]
-    auth: String,
-}
-
-/// Validate a Web Push subscription before storing it: a well-formed push endpoint URL plus
-/// decodable RFC 8291 keys of exactly the right shape (65-byte uncompressed P-256 point, 16-byte
-/// auth). Garbage is rejected at the door, not discovered at send time.
-fn validate_subscription(endpoint: &str, keys: &SubscribeKeys) -> Result<(), &'static str> {
-    if endpoint.len() > 2048 {
-        return Err("endpoint too long");
-    }
-    if crate::push::endpoint_origin(endpoint).is_none() {
-        return Err("endpoint is not an http(s) URL");
-    }
-    validate_keys(keys)
-}
-
-/// The RFC 8291 key pair shape shared by Web Push subscriptions and an iOS device's end-to-end
-/// notification key. The point is checked to be on the curve, so an unusable key is refused at
-/// registration instead of silently downgrading every later alert to the generic text.
-fn validate_keys(keys: &SubscribeKeys) -> Result<(), &'static str> {
-    match crate::push::b64url_decode(&keys.p256dh) {
-        Some(k)
-            if k.len() == 65 && k[0] == 0x04 && p256::PublicKey::from_sec1_bytes(&k).is_ok() => {}
-        _ => return Err("keys.p256dh must be a base64url 65-byte uncompressed P-256 point"),
-    }
-    match crate::push::b64url_decode(&keys.auth) {
-        Some(a) if a.len() == 16 => {}
-        _ => return Err("keys.auth must be a base64url 16-byte secret"),
-    }
-    Ok(())
-}
-
-/// A stored APNs environment is either `"production"` or `"sandbox"` — anything else (including
-/// an omitted/empty field) safely falls back to sandbox, mirroring `ApnsNotifier::host`'s own
-/// fallback: a misrouted sandbox token merely fails rather than reaching the wrong audience.
-fn normalize_apns_environment(environment: &str) -> &'static str {
-    if environment == "production" {
-        "production"
-    } else {
-        "sandbox"
-    }
-}
-
-/// `POST /api/push/subscribe` — store (deduped) so a notification reaches this
-/// browser/device/Live Activity.
-async fn push_subscribe(
-    State(state): State<Arc<DaemonState>>,
-    axum::Json(req): axum::Json<SubscribeReq>,
-) -> Response {
-    match req {
-        SubscribeReq::LiveActivity {
-            session_id,
-            push_token,
-            environment,
-        } => {
-            if state.apns.is_none() {
-                return err_response(
-                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                    "native push is unavailable (no APNs key configured)",
-                );
-            }
-            if session_id.is_empty() {
-                return err_response(
-                    axum::http::StatusCode::BAD_REQUEST,
-                    "session_id must be non-empty",
-                );
-            }
-            if !crate::apns::is_valid_token(&push_token) {
-                return err_response(
-                    axum::http::StatusCode::BAD_REQUEST,
-                    "push_token must be 64 lowercase hexadecimal characters",
-                );
-            }
-            let environment = normalize_apns_environment(&environment).to_string();
-            let store = state.store.clone();
-            let stored = tokio::task::spawn_blocking(move || {
-                store.upsert_live_activity_token(&session_id, &push_token, &environment)
-            })
-            .await;
-            match stored {
-                Ok(Ok(())) => json_response(&serde_json::json!({ "ok": true })),
-                _ => err_response(
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    "storing the live activity token failed",
-                ),
-            }
-        }
-        SubscribeReq::Apns {
-            device_token,
-            environment,
-            keys,
-        } => {
-            if state.apns.is_none() {
-                return err_response(
-                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                    "native push is unavailable (no APNs key configured)",
-                );
-            }
-            if !crate::apns::is_valid_token(&device_token) {
-                return err_response(
-                    axum::http::StatusCode::BAD_REQUEST,
-                    "device_token must be 64 lowercase hexadecimal characters",
-                );
-            }
-            let environment = normalize_apns_environment(&environment).to_string();
-            let e2e = if keys.p256dh.is_empty() && keys.auth.is_empty() {
-                None
-            } else if let Err(msg) = validate_keys(&keys) {
-                return err_response(axum::http::StatusCode::BAD_REQUEST, msg);
-            } else {
-                Some(forge_store::ApnsE2eKey {
-                    p256dh: keys.p256dh,
-                    auth: keys.auth,
-                })
-            };
-            let store = state.store.clone();
-            let stored = tokio::task::spawn_blocking(move || {
-                store.upsert_apns_subscription_with_key(&device_token, &environment, e2e.as_ref())
-            })
-            .await;
-            match stored {
-                Ok(Ok(_)) => json_response(&serde_json::json!({ "ok": true })),
-                _ => err_response(
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    "storing the subscription failed",
-                ),
-            }
-        }
-        SubscribeReq::Webpush { endpoint, keys } => {
-            if state.push.is_none() {
-                return err_response(
-                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                    "web push is unavailable (no VAPID key)",
-                );
-            }
-            if let Err(msg) = validate_subscription(&endpoint, &keys) {
-                return err_response(axum::http::StatusCode::BAD_REQUEST, msg);
-            }
-            let store = state.store.clone();
-            let stored = tokio::task::spawn_blocking(move || {
-                store.upsert_push_subscription(&endpoint, &keys.p256dh, &keys.auth)
-            })
-            .await;
-            match stored {
-                Ok(Ok(_)) => json_response(&serde_json::json!({ "ok": true })),
-                _ => err_response(
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    "storing the subscription failed",
-                ),
-            }
-        }
-    }
-}
-
-/// `POST /api/push/unsubscribe` — forget a subscription (by endpoint/device token/session id).
-async fn push_unsubscribe(
-    State(state): State<Arc<DaemonState>>,
-    axum::Json(req): axum::Json<SubscribeReq>,
-) -> Response {
-    let store = state.store.clone();
-    match req {
-        // `push_token` isn't needed to delete (session_id is the key) — it's only required by
-        // the shared request shape's discriminator.
-        SubscribeReq::LiveActivity { session_id, .. } => {
-            let _ =
-                tokio::task::spawn_blocking(move || store.delete_live_activity_token(&session_id))
-                    .await;
-        }
-        SubscribeReq::Apns { device_token, .. } => {
-            let _ =
-                tokio::task::spawn_blocking(move || store.delete_apns_subscription(&device_token))
-                    .await;
-        }
-        SubscribeReq::Webpush { endpoint, .. } => {
-            let _ = tokio::task::spawn_blocking(move || store.delete_push_subscription(&endpoint))
-                .await;
-        }
-    }
-    json_response(&serde_json::json!({ "ok": true }))
-}
-
 /// Body of `POST /api/answer` — a notification action resolving a permission prompt.
 #[derive(serde::Deserialize)]
 struct AnswerReq {
     session: String,
     seq: u64,
     allow: bool,
+    #[serde(default)]
+    note: Option<String>,
 }
 
 /// `POST /api/answer` — approve/deny a pending permission prompt WITHOUT a page: the service
@@ -3071,6 +3070,8 @@ async fn answer(
         .send(remote::RemoteInput::Allow {
             yes: req.allow,
             seq: req.seq,
+            note: req.note,
+            scope: None,
         })
         .await
         .is_err()
@@ -3099,16 +3100,15 @@ async fn upload(
     let Some(handle) = state.registry.get(&params.session).await else {
         return err_response(axum::http::StatusCode::NOT_FOUND, "no such session");
     };
-    let dir = std::path::Path::new(&handle.cwd)
-        .join(".forge")
-        .join("uploads")
-        .join(remote::sanitize_upload_name(&handle.session_id));
+    let Some(uploads_root) = unlinked_uploads_root(std::path::Path::new(&handle.cwd())) else {
+        return err_response(
+            axum::http::StatusCode::FORBIDDEN,
+            "the uploads directory is a symlink",
+        );
+    };
+    let dir = uploads_root.join(remote::sanitize_upload_name(&handle.session_id));
     // Keep uploads out of the user's `git status` / broad staging without editing their ignores.
-    let _ = forge_core::ensure_dir_git_ignored(
-        &std::path::Path::new(&handle.cwd)
-            .join(".forge")
-            .join("uploads"),
-    );
+    let _ = forge_core::ensure_dir_git_ignored(&uploads_root);
     let mut stored: Vec<serde_json::Value> = Vec::new();
     loop {
         let field = match multipart.next_field().await {
@@ -3244,6 +3244,10 @@ struct ServeUploadParams {
     session: String,
     #[serde(default)]
     path: String,
+    /// Thumbnail width: an image is downsampled to at most this many pixels wide (the history
+    /// shows 72-point squares; a phone photo upload can be 10 MiB).
+    #[serde(default)]
+    w: Option<u32>,
 }
 
 /// `GET /api/upload?session=<id>&path=<stored-path>` — stream back the raw bytes of a file
@@ -3259,6 +3263,17 @@ struct ServeUploadParams {
 /// `.forge/uploads/` directory with the exact same canonicalize + `starts_with` check used in
 /// `handle_remote_attach`/`store_upload`'s callers; anything outside it (or an unknown session,
 /// or a missing file) is a 403/404 — never a 500.
+/// `<cwd>/.forge/uploads`, or `None` when `.forge` or `uploads` is a symlink. A repo can commit
+/// such a link to point uploads (reads and writes) at any directory the daemon can reach.
+fn unlinked_uploads_root(cwd: &std::path::Path) -> Option<std::path::PathBuf> {
+    let forge = cwd.join(".forge");
+    let uploads = forge.join("uploads");
+    let linked = |path: &std::path::Path| {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+    };
+    (!linked(&forge) && !linked(&uploads)).then_some(uploads)
+}
+
 async fn serve_upload(
     State(state): State<Arc<DaemonState>>,
     Query(params): Query<ServeUploadParams>,
@@ -3275,7 +3290,13 @@ async fn serve_upload(
         Ok(Some(cwd)) => cwd,
         _ => return err_response(axum::http::StatusCode::NOT_FOUND, "no such session"),
     };
-    let root = std::path::Path::new(&cwd).join(".forge").join("uploads");
+    let Some(root) = unlinked_uploads_root(std::path::Path::new(&cwd)) else {
+        return err_response(
+            axum::http::StatusCode::FORBIDDEN,
+            "the uploads directory is a symlink",
+        );
+    };
+    let root = root.join(remote::sanitize_upload_name(&params.session));
     let confined = std::fs::canonicalize(&params.path)
         .ok()
         .zip(std::fs::canonicalize(&root).ok())
@@ -3286,6 +3307,14 @@ async fn serve_upload(
             axum::http::StatusCode::FORBIDDEN,
             "path is outside this session's uploads",
         );
+    }
+    if params.w.is_some() && guess_content_type(&params.path).starts_with("image/") {
+        return crate::serve_media::serve(
+            std::path::PathBuf::from(&params.path),
+            params.w,
+            "private, max-age=31536000, immutable",
+        )
+        .await;
     }
     let bytes = match tokio::fs::read(&params.path).await {
         Ok(b) => b,
@@ -3320,44 +3349,6 @@ fn guess_content_type(path: &str) -> &'static str {
         "txt" | "md" => "text/plain; charset=utf-8",
         "json" => "application/json",
         _ => "application/octet-stream",
-    }
-}
-
-#[derive(serde::Serialize)]
-struct SkillRow {
-    name: String,
-    description: String,
-    scope: String,
-    tier: Option<String>,
-    resources: usize,
-}
-
-async fn skills_page() -> Response {
-    let rows = tokio::task::spawn_blocking(|| {
-        let catalog = forge_skills::Catalog::load(&forge_config::command_sources());
-        let mut skills: Vec<SkillRow> = catalog
-            .all_skills()
-            .into_iter()
-            .map(|skill| SkillRow {
-                name: skill.name.clone(),
-                description: skill.description.clone(),
-                scope: skill.scope.label().to_string(),
-                tier: skill
-                    .tier
-                    .map(|tier| format!("{tier:?}").to_ascii_lowercase()),
-                resources: skill.resources.len(),
-            })
-            .collect();
-        skills.sort_by(|a, b| a.name.cmp(&b.name));
-        skills
-    })
-    .await;
-    match rows {
-        Ok(rows) => json_response(&rows),
-        Err(_) => err_response(
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "could not read skills catalog",
-        ),
     }
 }
 
@@ -3428,6 +3419,14 @@ struct HistoryParams {
     /// Opt in to tool rows (`?include_tools=1`) — same contract as the `/remote` server's route;
     /// see `remote::history_include_tools` for why this is a string, not a bool.
     include_tools: Option<String>,
+    /// Only rows whose text contains this (case-insensitive) — Find.
+    q: Option<String>,
+    /// Only rows of this role (`user` or `assistant`) — the prompt rail.
+    role: Option<String>,
+    /// The page that ends just past this `seq`, so a jump lands once — see `serve_history`.
+    around: Option<i64>,
+    /// `?integrity=1` answers `{history_gap}` instead of a page.
+    integrity: Option<String>,
 }
 
 async fn history_page(
@@ -3436,8 +3435,12 @@ async fn history_page(
 ) -> Response {
     let limit = remote::history_page_limit(params.limit);
     let sid = params.session;
-    let before = params.before;
-    let include_tools = remote::history_include_tools(params.include_tools.as_deref());
+    let before = crate::serve_history::window_before(params.before, params.around);
+    let needle = crate::serve_history::needle(params.q.as_deref());
+    let role = crate::serve_history::role(params.role.as_deref());
+    let filtered = needle.is_some() || role.is_some();
+    let include_tools = remote::history_include_tools(params.include_tools.as_deref()) && !filtered;
+    let probe = remote::history_include_tools(params.integrity.as_deref());
     let store = state.store.clone();
     if sid.is_empty() {
         return err_response(axum::http::StatusCode::BAD_REQUEST, "session is required");
@@ -3461,6 +3464,9 @@ async fn history_page(
             }
         }
     }
+    if probe {
+        return crate::serve_history::integrity(store, sid).await;
+    }
     let rows: Vec<remote::HistoryRow> = {
         tokio::task::spawn_blocking(move || {
             // Same mapping the TUI's `/remote` provider uses, so both routes serve one shape —
@@ -3469,8 +3475,12 @@ async fn history_page(
             let epoch = store
                 .history_epoch_with(&sid, include_tools)
                 .unwrap_or_default();
+            let filter = forge_store::HistoryFilter {
+                role,
+                needle: needle.as_deref(),
+            };
             store
-                .load_history_page_with(&sid, before, limit, include_tools)
+                .load_history_filtered(&sid, before, limit, include_tools, &filter)
                 .unwrap_or_default()
                 .into_iter()
                 .map(|r| crate::cli::commands::run::map_history_row(r, epoch))
@@ -3492,6 +3502,10 @@ async fn history_page(
 // ---------------------------------------------------------------------------
 // What's New (`GET /api/changelog`)
 // ---------------------------------------------------------------------------
+
+pub(crate) fn config_mutation_lock() -> &'static std::sync::Mutex<()> {
+    serve_config::mutation_lock()
+}
 
 pub(crate) fn json_response<T: serde::Serialize>(value: &T) -> Response {
     (
@@ -3663,6 +3677,8 @@ pub(crate) mod tests {
         assert_eq!(body["hostname"], crate::anywhere::default_host_name());
         assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(body["protocol"], crate::remote::PROTOCOL_VERSION);
+        assert_eq!(body["ship"]["pr"], true);
+        assert!(body["ship"]["over_relay"].is_boolean());
 
         let unauthorized = router
             .clone()
@@ -4025,6 +4041,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn read_daemon_token_never_creates_or_repairs_the_file() {
+        let dir = std::env::temp_dir().join(format!("forge-serve-readtok-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("serve-token");
+        assert!(read_daemon_token_at(&path).is_err());
+        assert!(!path.exists(), "a missing token is not minted");
+        std::fs::write(&path, "not-hex").unwrap();
+        assert!(read_daemon_token_at(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not-hex");
+        let token = daemon_token_at(&path, true).unwrap();
+        assert_eq!(read_daemon_token_at(&path).unwrap(), token);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn daemon_token_persists_and_rotates() {
         let dir = std::env::temp_dir().join(format!("forge-serve-token-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -4072,6 +4103,7 @@ pub(crate) mod tests {
             base_url: "http://127.0.0.1:7420/abc123".to_string(),
             token: "abc123".to_string(),
             started_at: 1_700_000_000,
+            store_path: None,
         };
         let parsed: serde_json::Value = serde_json::from_str(&state.to_json()).unwrap();
         assert_eq!(parsed["pid"], 12345);
@@ -4128,7 +4160,7 @@ pub(crate) mod tests {
             .input_tx
             .send(remote::RemoteInput::Prompt {
                 text: "mock:write please".into(),
-                attachments: Vec::new(),
+                attachments: None,
             })
             .await
             .unwrap();
@@ -4166,6 +4198,7 @@ pub(crate) mod tests {
             base_url: "https://example.trycloudflare.com/deadbeef".to_string(),
             token: "deadbeef".to_string(),
             started_at: 1_700_000_001,
+            store_path: Some("/data/forge.db".to_string()),
         };
         write_state_at(&path, &state).unwrap();
         let read_back: ServeState =
@@ -4246,14 +4279,14 @@ pub(crate) mod tests {
         a.input_tx
             .send(remote::RemoteInput::Prompt {
                 text: "alpha-marker task".into(),
-                attachments: Vec::new(),
+                attachments: None,
             })
             .await
             .unwrap();
         b.input_tx
             .send(remote::RemoteInput::Prompt {
                 text: "beta-marker task".into(),
-                attachments: Vec::new(),
+                attachments: None,
             })
             .await
             .unwrap();
@@ -4289,7 +4322,7 @@ pub(crate) mod tests {
         a.input_tx
             .send(remote::RemoteInput::Prompt {
                 text: "second-marker follow-up".into(),
-                attachments: Vec::new(),
+                attachments: None,
             })
             .await
             .unwrap();
@@ -4390,6 +4423,96 @@ pub(crate) mod tests {
         }
 
         handle.shutdown();
+        std::env::remove_var("FORGE_DB");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fork_can_pin_a_different_model_effort_and_temper_without_touching_the_source() {
+        use tower::ServiceExt;
+
+        let _env = FORGE_DB_LOCK.lock().await;
+        let dir = std::env::temp_dir().join(format!("forge-serve-fork-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("FORGE_DB", dir.join("fork-api.db"));
+        let store = Arc::new(crate::open_store().unwrap());
+        let registry = Arc::new(SessionRegistry::new());
+        let state = Arc::new(DaemonState {
+            registry: registry.clone(),
+            terminals: Arc::new(crate::serve_terminal::TerminalRegistry::new()),
+            store: store.clone(),
+            base: "/tok".into(),
+            mock: true,
+            default_cwd: dir.display().to_string(),
+            project_roots: vec![dir.clone()],
+            push: None,
+            apns: None,
+            voice: crate::voice::VoiceState::new(),
+            anywhere_enable: tokio::sync::watch::channel(false).0,
+        });
+        let router = daemon_router(state);
+
+        let source = json_body(
+            router
+                .clone()
+                .oneshot(post_json_req(
+                    "/api/sessions",
+                    serde_json::json!({ "cwd": &dir, "title": "source" }),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let source_id = source["id"].as_str().unwrap().to_string();
+
+        let bad = router
+            .clone()
+            .oneshot(post_json_req(
+                &format!("/api/sessions/{source_id}/fork"),
+                serde_json::json!({ "at_seq": 0, "temper": "nonsense" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), axum::http::StatusCode::BAD_REQUEST);
+
+        let forked = router
+            .clone()
+            .oneshot(post_json_req(
+                &format!("/api/sessions/{source_id}/fork"),
+                serde_json::json!({
+                    "at_seq": 0,
+                    "model": "anthropic::claude-sonnet-5-5",
+                    "effort": "high",
+                    "temper": "Auto-edit",
+                    "title": "try another model",
+                }),
+            ))
+            .await
+            .unwrap();
+        let forked_status = forked.status();
+        let forked = json_body(forked).await;
+        assert_eq!(forked_status, axum::http::StatusCode::OK, "{forked}");
+        let child_id = forked["id"].as_str().unwrap().to_string();
+        assert_ne!(child_id, source_id);
+        assert_eq!(forked["title"], "try another model");
+        assert_eq!(
+            store.session_pinned_model(&child_id).unwrap().as_deref(),
+            Some("anthropic::claude-sonnet-5-5")
+        );
+        assert_eq!(
+            store.session_pinned_effort(&child_id).unwrap().as_deref(),
+            Some("high")
+        );
+        assert_eq!(store.session_pinned_model(&source_id).unwrap(), None);
+        assert!(
+            registry.get(&source_id).await.is_some(),
+            "source keeps running"
+        );
+
+        for handle in registry.all().await {
+            handle.shutdown();
+        }
         std::env::remove_var("FORGE_DB");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4602,7 +4725,7 @@ pub(crate) mod tests {
             .input_tx
             .send(remote::RemoteInput::Prompt {
                 text: "hello worktree".into(),
-                attachments: Vec::new(),
+                attachments: None,
             })
             .await
             .unwrap();
@@ -4629,6 +4752,158 @@ pub(crate) mod tests {
         handle.shutdown();
         handle.join(std::time::Duration::from_secs(5)).await;
         std::env::remove_var("FORGE_DB");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn pressure_state(repo: &std::path::Path) -> Arc<DaemonState> {
+        Arc::new(DaemonState {
+            registry: Arc::new(SessionRegistry::new()),
+            terminals: Arc::new(crate::serve_terminal::TerminalRegistry::new()),
+            store: Arc::new(forge_store::Store::open_in_memory().unwrap()),
+            base: "/tok".into(),
+            mock: true,
+            default_cwd: repo.display().to_string(),
+            project_roots: vec![repo.to_path_buf()],
+            push: None,
+            apns: None,
+            voice: crate::voice::VoiceState::new(),
+            anywhere_enable: tokio::sync::watch::channel(false).0,
+        })
+    }
+
+    async fn call(
+        router: &Router,
+        request: axum::http::Request<axum::body::Body>,
+    ) -> (axum::http::StatusCode, serde_json::Value) {
+        use tower::ServiceExt;
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    fn json_post(path: &str, body: serde_json::Value) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::post(path)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    /// Host pressure end to end on the daemon routes: under the hard floor a worktree session is
+    /// refused with the reclaim offer and nothing is created; under only the warn threshold it is
+    /// created with the warning; the reclaim routes answer for known workspaces only.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn low_disk_warns_then_refuses_new_worktree_sessions_with_a_reclaim_offer() {
+        let _env = FORGE_DB_LOCK.lock().await;
+        let dir = std::env::temp_dir().join(format!("forge-serve-press-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("repo")).unwrap();
+        let repo = dir.join("repo").canonicalize().unwrap();
+        let _git = init_repo(&repo, &[("README.md", "hi\n")]);
+        std::env::set_var("FORGE_DB", dir.join("press.db"));
+        let old_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", dir.join("config"));
+        let state = pressure_state(&repo);
+        let router = daemon_router(state.clone());
+        let create = || {
+            json_post(
+                "/tok/api/sessions",
+                serde_json::json!({ "cwd": repo, "worktree": true }),
+            )
+        };
+
+        // Every filesystem reads as full: below the floor.
+        for key in [
+            "FORGE_PRESSURE__DISK_WARN_FREE_PERCENT",
+            "FORGE_PRESSURE__DISK_FLOOR_FREE_PERCENT",
+        ] {
+            std::env::set_var(key, "100");
+        }
+        let (status, body) = call(&router, create()).await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::INSUFFICIENT_STORAGE,
+            "{body}"
+        );
+        assert_eq!(body["code"], "host_disk_floor");
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .to_lowercase()
+                .contains("reclaim"),
+            "{body}"
+        );
+        assert_eq!(body["pressure"]["level"], "floor");
+        assert!(body["pressure"]["reclaimable_bytes"].is_u64(), "{body}");
+        assert!(
+            !repo.join(".forge/worktrees").exists(),
+            "nothing was created"
+        );
+
+        // Only the warn threshold: created, with the warning attached.
+        std::env::set_var("FORGE_PRESSURE__DISK_FLOOR_FREE_PERCENT", "0");
+        std::env::set_var("FORGE_PRESSURE__DISK_FLOOR_FREE_GB", "0");
+        let (status, body) = call(&router, create()).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(body["pressure"]["level"], "warn");
+        assert!(body["worktree"].as_str().is_some());
+
+        // Plenty of room: no warning at all.
+        std::env::set_var("FORGE_PRESSURE__DISK_WARN_FREE_PERCENT", "0");
+        std::env::set_var("FORGE_PRESSURE__DISK_WARN_FREE_GB", "0");
+        let (status, body) = call(&router, create()).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert!(body["pressure"].is_null(), "{body}");
+
+        // The reclaim offer: a preview for a known workspace, a refusal for any other path.
+        let (status, body) = call(
+            &router,
+            axum::http::Request::get(format!("/tok/api/host/pressure?cwd={}", repo.display()))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert!(body["reclaimable_bytes"].is_u64(), "{body}");
+        let (status, _) = call(
+            &router,
+            axum::http::Request::get("/tok/api/host/pressure?cwd=/etc")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+        let (status, body) = call(
+            &router,
+            json_post("/tok/api/host/reclaim", serde_json::json!({ "cwd": repo })),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(
+            body["removed"], 0,
+            "live sessions' worktrees are never reclaimed"
+        );
+
+        for handle in state.registry.all().await {
+            handle.shutdown();
+            handle.join(std::time::Duration::from_secs(5)).await;
+        }
+        for key in [
+            "FORGE_PRESSURE__DISK_WARN_FREE_PERCENT",
+            "FORGE_PRESSURE__DISK_FLOOR_FREE_PERCENT",
+            "FORGE_PRESSURE__DISK_WARN_FREE_GB",
+            "FORGE_PRESSURE__DISK_FLOOR_FREE_GB",
+            "FORGE_DB",
+        ] {
+            std::env::remove_var(key);
+        }
+        match old_xdg {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5160,7 +5435,11 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::env::set_var("FORGE_DB", dir.join("merge.db"));
-        let _ = init_repo(&dir, &[("README.md", "hi\n")]);
+        let git = init_repo(&dir, &[("README.md", "hi\n")]);
+        // The commit route runs git as the daemon would, so the repo needs its own identity: a CI
+        // runner has no global one.
+        git(&["config", "user.name", "t"]);
+        git(&["config", "user.email", "t@t"]);
 
         let registry = Arc::new(SessionRegistry::new());
         let (handle, wt_path) = spawn_worktree_session(&registry, &dir).await;
@@ -5174,7 +5453,7 @@ pub(crate) mod tests {
         let state = Arc::new(DaemonState {
             registry: registry.clone(),
             terminals: Arc::new(crate::serve_terminal::TerminalRegistry::new()),
-            store: Arc::new(forge_store::Store::open_in_memory().unwrap()),
+            store: Arc::new(crate::open_store().unwrap()),
             base: "/tok".into(),
             mock: true,
             default_cwd: dir.display().to_string(),
@@ -5184,6 +5463,10 @@ pub(crate) mod tests {
             voice: crate::voice::VoiceState::new(),
             anywhere_enable: tokio::sync::watch::channel(false).0,
         });
+        state
+            .store
+            .set_session_worktree(&handle.session_id, &wt_path)
+            .unwrap();
         let router = daemon_router(state);
         let resp = router
             .clone()
@@ -5200,6 +5483,11 @@ pub(crate) mod tests {
         );
         let j = json_body(resp).await;
         assert_eq!(j["merged"], true);
+        let base = j["base"].as_str().expect("merge reports the base repo");
+        assert_eq!(
+            std::fs::canonicalize(base).unwrap(),
+            std::fs::canonicalize(&dir).unwrap()
+        );
         // The change landed in the base tree, staged for review, not committed.
         assert!(
             dir.join("added.txt").exists(),
@@ -5219,6 +5507,59 @@ pub(crate) mod tests {
             String::from_utf8_lossy(&staged.stdout).contains("added.txt"),
             "the merged change is staged"
         );
+        // The deleted worktree no longer hides the staged merge from the git dock: status and
+        // commit resolve to the base repo.
+        let status = router
+            .clone()
+            .oneshot(
+                axum::http::Request::get(format!(
+                    "/tok/api/git/status?session={}",
+                    handle.session_id
+                ))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status.status(), axum::http::StatusCode::OK);
+        assert!(
+            json_body(status).await.to_string().contains("added.txt"),
+            "staged file listed from the base repo"
+        );
+        let commit = router
+            .clone()
+            .oneshot(post_json_req(
+                "/api/git/commit",
+                serde_json::json!({"session": handle.session_id, "message": "merge work"}),
+            ))
+            .await
+            .unwrap();
+        let commit_status = commit.status();
+        let commit_body = json_body(commit).await;
+        assert_eq!(
+            commit_status,
+            axum::http::StatusCode::OK,
+            "commit of the merged change failed: {commit_body}"
+        );
+        let staged_after = std::process::Command::new("git")
+            .args([
+                "-C",
+                dir.to_str().unwrap(),
+                "diff",
+                "--cached",
+                "--name-only",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            staged_after.stdout.is_empty(),
+            "commit consumed the staged merge"
+        );
+        let log = std::process::Command::new("git")
+            .args(["-C", dir.to_str().unwrap(), "log", "-1", "--format=%s"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "merge work");
         // Worktree + branch are gone.
         assert!(
             !std::path::Path::new(&wt_path).exists(),
@@ -5246,6 +5587,201 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND);
         std::env::remove_var("FORGE_DB");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Set up a repo plus a session-style worktree on its own branch, let `edit` change the
+    /// worktree, and run the merge sequence directly.
+    fn merge_with(
+        tag: &str,
+        edit: impl Fn(&std::path::Path),
+    ) -> (std::path::PathBuf, MergeOutcome) {
+        let dir = std::env::temp_dir().join(format!("forge-merge-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = init_repo(&repo, &[("README.md", "hi\n"), ("target.txt", "t\n")]);
+        std::fs::write(repo.join("logo.bin"), [0u8, 159, 146, 150, 0, 1, 2]).unwrap();
+        git(&["add", "logo.bin"]);
+        git(&["commit", "-qm", "binary"]);
+        let wt = dir.join("wt");
+        git(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "forge/merge-test",
+            wt.to_str().unwrap(),
+        ]);
+        edit(&wt);
+        let outcome = run_merge(&repo, wt.to_str().unwrap(), "forge/merge-test");
+        (dir, outcome)
+    }
+
+    /// A bare origin with `main`, the user's checkout (`mine`) and a clone (`other`) that pushes
+    /// three commits (one adds `up.txt`) the checkout has not pulled. A session worktree is cut
+    /// from the fetched `origin/main` tip, as a fresh-base daemon session is.
+    fn stale_checkout_with_fresh_session(
+    ) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let run = |cwd: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        let seed = root.join("seed");
+        std::fs::create_dir(&seed).unwrap();
+        let _ = init_repo(&seed, &[("README.md", "hi\n")]);
+        run(&seed, &["branch", "-M", "main"]);
+        run(&root, &["clone", "-q", "--bare", "seed", "origin.git"]);
+        run(&root, &["clone", "-q", "origin.git", "mine"]);
+        run(&root, &["clone", "-q", "origin.git", "other"]);
+        let (mine, other) = (root.join("mine"), root.join("other"));
+        std::fs::write(other.join("up.txt"), "one\n").unwrap();
+        run(&other, &["add", "."]);
+        run(&other, &["commit", "-qm", "up"]);
+        for n in ["a", "b"] {
+            std::fs::write(other.join(n), n).unwrap();
+            run(&other, &["add", "."]);
+            run(&other, &["commit", "-qm", n]);
+        }
+        run(&other, &["push", "-q", "origin", "main"]);
+        run(&mine, &["fetch", "-q", "origin"]);
+        let wt = root.join("wt");
+        run(
+            &mine,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "forge/fresh",
+                wt.to_str().unwrap(),
+                "origin/main",
+            ],
+        );
+        std::fs::write(wt.join("up.txt"), "one\nmine\n").unwrap();
+        (dir, mine, wt)
+    }
+
+    #[test]
+    fn a_stale_checkout_on_the_default_branch_is_reported_behind_never_fast_forwarded() {
+        let (_dir, mine, wt) = stale_checkout_with_fresh_session();
+        let before = git_stdout(&mine, &["rev-parse", "HEAD"]).unwrap();
+        let (outcome, note) = run_merge_noted(&mine, wt.to_str().unwrap(), "forge/fresh");
+        let MergeOutcome::BaseBehind(msg) = outcome else {
+            panic!("expected a base-behind refusal");
+        };
+        assert!(
+            msg.contains("3 commit(s) behind") && msg.contains("pull, then merge"),
+            "{msg}"
+        );
+        assert!(note.is_none());
+        assert_eq!(git_stdout(&mine, &["rev-parse", "HEAD"]).unwrap(), before);
+        assert!(!mine.join("up.txt").exists());
+        assert!(!mine.join("a").exists());
+    }
+
+    #[test]
+    fn a_fresh_base_session_is_refused_when_the_stale_checkout_is_on_another_branch() {
+        let (_dir, mine, wt) = stale_checkout_with_fresh_session();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&mine)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["checkout", "-q", "-b", "side"]);
+        let before = git_stdout(&mine, &["rev-parse", "HEAD"]).unwrap();
+        let (outcome, _) = run_merge_noted(&mine, wt.to_str().unwrap(), "forge/fresh");
+        let MergeOutcome::BaseBehind(msg) = outcome else {
+            panic!("expected a base-behind refusal");
+        };
+        assert!(
+            msg.contains("3 commit(s) behind") && msg.contains("pull, then merge"),
+            "{msg}"
+        );
+        assert_eq!(git_stdout(&mine, &["rev-parse", "HEAD"]).unwrap(), before);
+        assert!(!mine.join("up.txt").exists());
+    }
+
+    #[test]
+    fn index_refusals_from_git_apply_are_conflicts_not_server_errors() {
+        let stderr =
+            "error: up.txt: does not exist in index\nerror: new.txt: already exists in index\n";
+        assert_eq!(parse_apply_conflicts(stderr), vec!["up.txt", "new.txt"]);
+    }
+
+    #[test]
+    fn the_dirty_base_check_fails_closed_when_git_cannot_answer() {
+        let not_a_repo = tempfile::tempdir().unwrap();
+        assert!(base_dirty_tracked(not_a_repo.path()).is_err());
+        let repo = tempfile::tempdir().unwrap();
+        let _ = init_repo(repo.path(), &[("a.txt", "a\n")]);
+        assert_eq!(
+            base_dirty_tracked(repo.path()).unwrap(),
+            Vec::<String>::new()
+        );
+        std::fs::write(repo.path().join("a.txt"), "changed\n").unwrap();
+        assert_eq!(
+            base_dirty_tracked(repo.path()).unwrap(),
+            vec!["a.txt".to_string()]
+        );
+    }
+
+    #[test]
+    fn worktree_merge_carries_binary_files() {
+        let (dir, outcome) = merge_with("bin", |wt| {
+            std::fs::write(wt.join("logo.bin"), [0u8, 1, 2, 3, 255, 0, 7]).unwrap();
+            std::fs::write(wt.join("new.png"), [137u8, 80, 78, 71, 0, 0, 0, 13]).unwrap();
+        });
+        assert!(
+            matches!(outcome, MergeOutcome::Clean),
+            "binary edits merge cleanly"
+        );
+        let repo = dir.join("repo");
+        assert_eq!(
+            std::fs::read(repo.join("logo.bin")).unwrap(),
+            [0u8, 1, 2, 3, 255, 0, 7]
+        );
+        assert_eq!(
+            std::fs::read(repo.join("new.png")).unwrap(),
+            [137u8, 80, 78, 71, 0, 0, 0, 13]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_merge_keeps_a_type_change_instead_of_discarding_it() {
+        let (dir, outcome) = merge_with("type", |wt| {
+            std::fs::remove_file(wt.join("README.md")).unwrap();
+            std::os::unix::fs::symlink("target.txt", wt.join("README.md")).unwrap();
+        });
+        assert!(
+            matches!(outcome, MergeOutcome::Clean),
+            "a type change merges"
+        );
+        let link = dir.join("repo/README.md");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the symlink landed in the base tree"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5475,7 +6011,7 @@ pub(crate) mod tests {
         past.input_tx
             .send(remote::RemoteInput::Prompt {
                 text: "past-marker".into(),
-                attachments: Vec::new(),
+                attachments: None,
             })
             .await
             .unwrap();
@@ -5492,7 +6028,7 @@ pub(crate) mod tests {
             .input_tx
             .send(remote::RemoteInput::Prompt {
                 text: "live-marker".into(),
-                attachments: Vec::new(),
+                attachments: None,
             })
             .await
             .unwrap();
@@ -5674,7 +6210,7 @@ pub(crate) mod tests {
             .input_tx
             .send(remote::RemoteInput::Prompt {
                 text: "archived-marker".into(),
-                attachments: Vec::new(),
+                attachments: None,
             })
             .await
             .unwrap();
@@ -5770,7 +6306,7 @@ pub(crate) mod tests {
             .await
             .expect("resumed driver registered");
         assert_eq!(resumed.title(), "was-archived");
-        assert_eq!(resumed.cwd, stored_dir.display().to_string());
+        assert_eq!(resumed.cwd(), stored_dir.display().to_string());
         assert_eq!(
             resumed.worktree.as_deref(),
             Some(stored_dir.to_str().unwrap())
@@ -6187,6 +6723,22 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(&bytes[..], b"fake-png-bytes");
 
+        // With `w`, an image upload comes back downsampled for a thumbnail.
+        let big = uploads.join("124-big.png");
+        image::RgbImage::new(400, 300).save(&big).unwrap();
+        let req = axum::http::Request::get(format!(
+            "/tok/api/upload?session={session_id}&path={}&w=64",
+            big.display()
+        ))
+        .body(axum::body::Body::empty())
+        .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let thumb = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(image::load_from_memory(&thumb).unwrap().width(), 64);
+
         // A path outside THIS session's `.forge/uploads/` (a traversal / wrong-session attempt)
         // is a 403, never a 500 — even though the file genuinely exists on disk.
         let outside = dir.join("secret.txt");
@@ -6208,6 +6760,28 @@ pub(crate) mod tests {
         .unwrap();
         let resp = router.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND);
+
+        // A repo whose `.forge/uploads` is a symlink must not turn the route into a file reader.
+        #[cfg(unix)]
+        {
+            let linked = std::env::temp_dir()
+                .join(format!("forge-serve-upload-link-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&linked);
+            std::fs::create_dir_all(linked.join(".forge")).unwrap();
+            std::os::unix::fs::symlink(&dir, linked.join(".forge").join("uploads")).unwrap();
+            let linked_session = store
+                .create_session(&linked.display().to_string(), "safe")
+                .unwrap();
+            let req = axum::http::Request::get(format!(
+                "/tok/api/upload?session={linked_session}&path={}",
+                outside.display()
+            ))
+            .body(axum::body::Body::empty())
+            .unwrap();
+            let resp = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), axum::http::StatusCode::FORBIDDEN);
+            let _ = std::fs::remove_dir_all(&linked);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -6286,7 +6860,8 @@ pub(crate) mod tests {
                     store.clone(),
                     crate::push::VapidKey::from_scalar(&[9u8; 32]),
                 )
-                .unwrap(),
+                .unwrap()
+                .permit_any_endpoint(),
             );
             vapid_public = n.public_key_b64url();
             n
@@ -6367,12 +6942,15 @@ pub(crate) mod tests {
             .oneshot(post_json("/api/push/subscribe", sub_body.clone()))
             .await
             .unwrap();
-        assert_eq!(resp.status(), axum::http::StatusCode::OK);
-        // Re-subscribing dedupes; a malformed key is a 400.
-        router
-            .clone()
-            .oneshot(post_json("/api/push/subscribe", sub_body))
-            .await
+        // The route only accepts real push services over https; the loopback mock endpoint
+        // is stored directly, as the route would have.
+        assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+        store
+            .upsert_push_subscription(
+                &endpoint,
+                &crate::push::b64url(ua_public.as_bytes()),
+                &crate::push::b64url(&auth),
+            )
             .unwrap();
         assert_eq!(store.list_push_subscriptions().unwrap().len(), 1);
         let bad = serde_json::json!({
@@ -6390,7 +6968,7 @@ pub(crate) mod tests {
             .input_tx
             .send(remote::RemoteInput::Prompt {
                 text: "mock:write please".into(),
-                attachments: Vec::new(),
+                attachments: None,
             })
             .await
             .unwrap();
@@ -6558,7 +7136,7 @@ pub(crate) mod tests {
             .input_tx
             .send(remote::RemoteInput::Prompt {
                 text: "mock:write again".into(),
-                attachments: Vec::new(),
+                attachments: None,
             })
             .await
             .unwrap();
@@ -6652,7 +7230,7 @@ pub(crate) mod tests {
             .input_tx
             .send(remote::RemoteInput::Prompt {
                 text: "quick check".into(),
-                attachments: Vec::new(),
+                attachments: None,
             })
             .await
             .unwrap();
@@ -6704,6 +7282,7 @@ pub(crate) mod tests {
             waiting,
             last_turn_outcome: Some("failed".into()),
             last_stop_reason: Some("no_output".into()),
+            outage: None,
             cost_usd: 0.5,
             context_tokens: 18_200,
             context_limit: Some(200_000),
@@ -6714,6 +7293,7 @@ pub(crate) mod tests {
             read_only: false,
             terminal: false,
             dispatch: Default::default(),
+            meta: Default::default(),
         };
         let mut rows = vec![
             mk("new-idle", false, 30),
@@ -6754,6 +7334,58 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_session_waiting_out_an_outage_sorts_after_decisions_and_carries_its_provider() {
+        let mk = |id: &str, waiting: bool, down: bool, created_at: i64| SessionRow {
+            id: id.into(),
+            title: String::new(),
+            cwd: "/w".into(),
+            worktree: None,
+            busy: true,
+            waiting,
+            last_turn_outcome: None,
+            last_stop_reason: None,
+            outage: down.then(|| crate::remote::SnapOutage {
+                model: "inferhub::flash".into(),
+                provider: "inferhub".into(),
+                since_unix: 1_700_000_000,
+                next_try_unix: 1_700_000_300,
+                until_unix: 1_700_028_800,
+                attempts: 3,
+                reason: "503 no_capacity".into(),
+            }),
+            cost_usd: 0.0,
+            context_tokens: 0,
+            context_limit: None,
+            model: "m".into(),
+            permission_mode: Some("default".into()),
+            created_at,
+            last_activity: created_at,
+            read_only: false,
+            terminal: false,
+            dispatch: Default::default(),
+            meta: Default::default(),
+        };
+        let mut rows = vec![
+            mk("newest-busy", false, false, 30),
+            mk("down", false, true, 10),
+            mk("asks", true, false, 5),
+        ];
+        sort_session_rows(&mut rows);
+        assert_eq!(
+            rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["asks", "down", "newest-busy"]
+        );
+        let v: serde_json::Value = serde_json::to_value(&rows[1]).unwrap();
+        assert_eq!(v["outage"]["provider"], "inferhub");
+        assert_eq!(v["outage"]["since_unix"], 1_700_000_000_u64);
+        let quiet = serde_json::to_value(&rows[2]).unwrap();
+        assert!(
+            quiet.get("outage").is_none(),
+            "absent when the provider is up"
+        );
+    }
+
+    #[test]
     fn fleet_rows_sort_terminal_sessions_after_every_daemon_hosted_one() {
         let mk =
             |id: &str, terminal: bool, waiting: bool, busy: bool, created_at: i64| SessionRow {
@@ -6765,6 +7397,7 @@ pub(crate) mod tests {
                 waiting,
                 last_turn_outcome: None,
                 last_stop_reason: None,
+                outage: None,
                 cost_usd: 0.0,
                 context_tokens: 0,
                 context_limit: None,
@@ -6779,6 +7412,7 @@ pub(crate) mod tests {
                 read_only: false,
                 terminal,
                 dispatch: Default::default(),
+                meta: Default::default(),
             };
         // A terminal session that is BOTH waiting and newer than every daemon-hosted session must
         // still sort last. It is drivable now, but the daemon publishes no `waiting` state for it
@@ -6979,7 +7613,7 @@ pub(crate) mod tests {
             .input_tx
             .send(remote::RemoteInput::Prompt {
                 text: "use the attached notes".into(),
-                attachments: Vec::new(),
+                attachments: None,
             })
             .await
             .unwrap();
@@ -7052,7 +7686,7 @@ pub(crate) mod tests {
             .input_tx
             .send(remote::RemoteInput::Prompt {
                 text: "/plan mock:plan the feature".into(),
-                attachments: Vec::new(),
+                attachments: None,
             })
             .await
             .unwrap();
@@ -7541,6 +8175,128 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A session the chat can show (persisted) but the registry has not loaded must still answer
+    /// the git dock, including a detached-HEAD worktree; only an id the store has never seen is a
+    /// 404, and that 404 carries a JSON error the client can show.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn git_dock_resolves_persisted_sessions_the_registry_has_not_loaded() {
+        use tower::ServiceExt;
+
+        let _env = FORGE_DB_LOCK.lock().await;
+        let dir =
+            std::env::temp_dir().join(format!("forge-serve-git-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("FORGE_DB", dir.join("git-store.db"));
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .output()
+                .expect("git must be on PATH for this test");
+            assert!(ok.status.success(), "git {args:?}: {ok:?}");
+        };
+        git(&repo, &["init", "-q", "."]);
+        git(&repo, &["config", "user.email", "test@forge.local"]);
+        git(&repo, &["config", "user.name", "Forge Test"]);
+        git(&repo, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("tracked.txt"), "one\n").unwrap();
+        git(&repo, &["add", "tracked.txt"]);
+        git(
+            &repo,
+            &["-c", "core.hooksPath=/dev/null", "commit", "-qm", "init"],
+        );
+        let detached = dir.join("detached");
+        git(
+            &repo,
+            &["worktree", "add", "--detach", detached.to_str().unwrap()],
+        );
+        std::fs::write(detached.join("tracked.txt"), "one\nchanged\n").unwrap();
+
+        let store = Arc::new(crate::open_store().unwrap());
+        let plain = store
+            .create_session(repo.to_str().unwrap(), "default")
+            .unwrap();
+        let wt = store
+            .create_session(repo.to_str().unwrap(), "default")
+            .unwrap();
+        store
+            .set_session_worktree(&wt, detached.to_str().unwrap())
+            .unwrap();
+        let gone = store
+            .create_session(dir.join("missing").to_str().unwrap(), "default")
+            .unwrap();
+
+        let router = daemon_router(Arc::new(DaemonState {
+            registry: Arc::new(SessionRegistry::new()),
+            terminals: Arc::new(crate::serve_terminal::TerminalRegistry::new()),
+            store: store.clone(),
+            base: "/tok".into(),
+            mock: true,
+            default_cwd: dir.display().to_string(),
+            project_roots: Vec::new(),
+            push: None,
+            apns: None,
+            voice: crate::voice::VoiceState::new(),
+            anywhere_enable: tokio::sync::watch::channel(false).0,
+        }));
+        let get = |path: String| {
+            let router = router.clone();
+            async move {
+                let response = router
+                    .oneshot(
+                        axum::http::Request::get(path)
+                            .body(axum::body::Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default(),
+                )
+            }
+        };
+
+        let (status, body) = get(format!("/tok/api/git/status?session={plain}")).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(body["branch"].as_str().map(str::is_empty), Some(false));
+
+        let (status, body) = get(format!("/tok/api/git/status?session={wt}")).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(body["branch"], "HEAD");
+        assert_eq!(body["unstaged"][0]["path"], "tracked.txt");
+
+        let (status, body) = get(format!("/tok/api/git/branches?session={wt}")).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+
+        let (status, body) = get(format!(
+            "/tok/api/git/diff?session={wt}&path=tracked.txt&staged=false"
+        ))
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+
+        let (status, body) = get(format!("/tok/api/git/status?session={gone}")).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+        assert!(body["error"]
+            .as_str()
+            .unwrap()
+            .contains("no working directory"));
+
+        let (status, body) = get("/tok/api/git/status?session=ghost".into()).await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "no such session");
+
+        std::env::remove_var("FORGE_DB");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn daemon_token_rejects_a_corrupted_file() {
         let dir = std::env::temp_dir().join(format!("forge-serve-token2-{}", std::process::id()));
@@ -7627,6 +8383,100 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A restart that finds a transcript cut off mid-turn says so in the history and re-drives the
+    /// session once; a finished session and one the user stopped on purpose are left alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restore_redrives_a_cut_off_turn_but_not_finished_or_user_stopped_ones() {
+        let _env = FORGE_DB_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("FORGE_DB", dir.path().join("restore-redrive.db"));
+        let store = Arc::new(crate::open_store().unwrap());
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let mk = |prompt: &str| {
+            let id = store
+                .create_session(ws.to_str().unwrap(), "default")
+                .unwrap();
+            store
+                .add_message(&id, 0, forge_types::Role::User, prompt, None)
+                .unwrap();
+            store.set_session_daemon_live(&id, true).unwrap();
+            id
+        };
+        let cut_off = mk("long task");
+        let finished = mk("short task");
+        store
+            .add_message(&finished, 1, forge_types::Role::Assistant, "done", None)
+            .unwrap();
+        let stopped = mk("stopped task");
+        store.note_user_interrupt(&stopped).unwrap();
+
+        let state = Arc::new(DaemonState {
+            registry: Arc::new(SessionRegistry::new()),
+            terminals: Arc::new(crate::serve_terminal::TerminalRegistry::new()),
+            store: store.clone(),
+            base: "/tok".into(),
+            mock: true,
+            default_cwd: dir.path().display().to_string(),
+            project_roots: Vec::new(),
+            push: None,
+            apns: None,
+            voice: crate::voice::VoiceState::new(),
+            anywhere_enable: tokio::sync::watch::channel(false).0,
+        });
+        resurrect_fleet(state.clone()).await;
+
+        let continued = |id: &str| {
+            store.load_all_messages(id).unwrap().iter().any(|m| {
+                m.role == forge_types::Role::User
+                    && m.content == crate::serve_restart_redrive::CONTINUE_PROMPT
+            })
+        };
+        let noted = |id: &str| {
+            store
+                .load_all_messages(id)
+                .unwrap()
+                .iter()
+                .any(|m| m.content.starts_with(forge_store::RESTART_INTERRUPT_NOTE))
+        };
+        assert!(
+            noted(&cut_off),
+            "the history says a restart cut the turn off"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !continued(&cut_off) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the cut-off session was never re-driven: {:?}",
+                store
+                    .load_all_messages(&cut_off)
+                    .unwrap()
+                    .iter()
+                    .map(|m| (
+                        m.role,
+                        m.visibility,
+                        m.content.chars().take(60).collect::<String>()
+                    ))
+                    .collect::<Vec<_>>()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        for id in [&finished, &stopped] {
+            assert!(!noted(id) && !continued(id), "left alone");
+        }
+        let count = store
+            .load_all_messages(&cut_off)
+            .unwrap()
+            .iter()
+            .filter(|m| m.content == crate::serve_restart_redrive::CONTINUE_PROMPT)
+            .count();
+        assert_eq!(count, 1, "re-driven exactly once");
+
+        std::env::remove_var("FORGE_DB");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A daemon restart must not drop what a session had lined up behind its running turn, nor a
     /// session that was created but never prompted: both come back, and the queue runs.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7645,8 +8495,27 @@ pub(crate) mod tests {
             .add_message(&queued_id, 0, forge_types::Role::User, "first", None)
             .unwrap();
         store
-            .set_session_queued_prompts(&queued_id, &["queued before the restart".to_string()])
+            .set_session_queued_prompts(
+                &queued_id,
+                &[forge_store::QueuedPrompt::text("queued before the restart")],
+            )
             .unwrap();
+        let imaged_id = store
+            .create_session(ws.to_str().unwrap(), "default")
+            .unwrap();
+        store
+            .add_message(&imaged_id, 0, forge_types::Role::User, "first", None)
+            .unwrap();
+        store
+            .set_session_queued_prompts(
+                &imaged_id,
+                &[forge_store::QueuedPrompt {
+                    text: "what is in this screenshot".into(),
+                    had_images: true,
+                }],
+            )
+            .unwrap();
+        store.set_session_daemon_live(&imaged_id, true).unwrap();
         store.set_session_daemon_live(&queued_id, true).unwrap();
         let never_prompted = store
             .create_session(ws.to_str().unwrap(), "default")
@@ -7683,6 +8552,22 @@ pub(crate) mod tests {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the restored queue never ran"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let ran = store.load_messages(&imaged_id).unwrap().iter().any(|m| {
+                m.role == forge_types::Role::User
+                    && m.content.contains("images that were lost")
+                    && m.content.ends_with("what is in this screenshot")
+            });
+            if ran {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the imaged prompt ran without saying its images were lost"
             );
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
@@ -7764,6 +8649,100 @@ pub(crate) mod tests {
             dead.iter().all(|id| store.session_exists(id).unwrap()),
             "the session records themselves are kept"
         );
+
+        std::env::remove_var("FORGE_DB");
+    }
+
+    /// The restarted daemon's restore must leave a session a terminal still has open with that
+    /// terminal. A chat whose loop is stalled stops beating for longer than the staleness window
+    /// while its process and control channel live on; resuming the session beside it put two
+    /// drivers on one transcript and cleared the chat's presence for good.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restore_leaves_a_stalled_but_live_terminal_its_session() {
+        let _env = FORGE_DB_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("restore-terminal.db");
+        std::env::set_var("FORGE_DB", &db);
+        let store = Arc::new(crate::open_store().unwrap());
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        // The chat's control channel: answers on its token path, like `remote::start` does.
+        let control = axum::Router::new().route("/tok", axum::routing::get(|| async { "page" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let control_url = format!("http://{}/tok", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, control).await.unwrap();
+        });
+
+        let backdate = |id: &str| {
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute(
+                    "UPDATE session SET local_last_seen = strftime('%s','now') - 300 WHERE id = ?1",
+                    [id],
+                )
+                .unwrap();
+        };
+        let mk = |text: &str| {
+            let id = store
+                .create_session(ws.to_str().unwrap(), "default")
+                .unwrap();
+            store
+                .add_message(&id, 0, forge_types::Role::User, text, None)
+                .unwrap();
+            store.set_session_daemon_live(&id, true).unwrap();
+            id
+        };
+        // Held by a chat that stopped beating five minutes ago but still answers.
+        let stalled = mk("typed in a stalled chat");
+        store.set_session_local_live(&stalled, true).unwrap();
+        store
+            .set_session_local_control_url(&stalled, Some(&control_url))
+            .unwrap();
+        backdate(&stalled);
+        // Held by a chat that was killed: stale, and nothing listens where it was.
+        let killed = mk("typed in a killed chat");
+        store.set_session_local_live(&killed, true).unwrap();
+        store
+            .set_session_local_control_url(&killed, Some("http://127.0.0.1:1/tok"))
+            .unwrap();
+        backdate(&killed);
+        // No terminal at all: the daemon's own.
+        let hosted = mk("started in the daemon");
+
+        let state = Arc::new(DaemonState {
+            registry: Arc::new(SessionRegistry::new()),
+            terminals: Arc::new(crate::serve_terminal::TerminalRegistry::new()),
+            store: store.clone(),
+            base: "/tok".into(),
+            mock: true,
+            default_cwd: dir.path().display().to_string(),
+            project_roots: Vec::new(),
+            push: None,
+            apns: None,
+            voice: crate::voice::VoiceState::new(),
+            anywhere_enable: tokio::sync::watch::channel(false).0,
+        });
+        resurrect_fleet(state.clone()).await;
+
+        assert!(
+            state.registry.get(&stalled).await.is_none(),
+            "a session the stalled-but-live chat holds must not get a second driver"
+        );
+        assert!(
+            store.local_claim(&stalled).unwrap().is_some(),
+            "the chat's claim is untouched, not cleared by a resume"
+        );
+        assert!(
+            !store.daemon_live_sessions().unwrap().contains(&stalled),
+            "the daemon stops claiming a session that lives in a terminal"
+        );
+        assert!(
+            state.registry.get(&killed).await.is_some(),
+            "a dead terminal's leftover claim must not strand the session"
+        );
+        assert!(state.registry.get(&hosted).await.is_some());
 
         std::env::remove_var("FORGE_DB");
     }

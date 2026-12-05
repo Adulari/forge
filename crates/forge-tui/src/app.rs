@@ -6,7 +6,7 @@
 //! shell drains and pushes into the terminal's native scrollback (`insert_before`). The
 //! line builders and `render_live` are free of terminal I/O so they stay TestBackend-able.
 
-use crate::theme::styles::{self, NoticeKind, RailKind};
+use crate::theme::styles::{self, NoticeKind};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line as TextLine, Span};
@@ -160,6 +160,24 @@ impl TurnPhase {
     }
 }
 
+/// What the status bar shows while a turn waits out a provider outage. Times are unix seconds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderOutageView {
+    pub model: String,
+    pub since: u64,
+    pub next_try: u64,
+    pub attempt: u32,
+    pub until: u64,
+    pub reason: String,
+}
+
+impl ProviderOutageView {
+    /// `InferHub down since 10:18 · next try 10:43 · until 18:18 · Esc stops`.
+    pub fn status_line(&self) -> String {
+        crate::outage_text::status_line(&self.model, self.since, self.next_try, self.until)
+    }
+}
+
 /// Live, per-turn observability derived from real presenter events. The counters make hidden model
 /// reasoning visibly alive, while `last_event_tick` distinguishes an active stream from a request
 /// that has produced no UI events for a long time.
@@ -214,6 +232,13 @@ pub struct App {
     /// searching for a replacement. Set on a `ModelSearch` event, cleared the moment real output
     /// (assistant text / a tool call) arrives, so it shows only during the recovery, never after.
     pub model_search: Option<(String, bool)>,
+    /// The provider outage the turn is waiting out (`mesh.outage_wait_secs`): drives the status
+    /// bar's "down since / next try / until" line. Cleared on recovery and the moment real output
+    /// arrives, like `model_search`.
+    pub provider_outage: Option<ProviderOutageView>,
+    /// `expert: <model> · 2 consults · 2.1% of weekly window`, from the latest expert consult of
+    /// the session (`[harness.expert]`); shown in `/status` and on the remote snapshot.
+    pub expert_status: Option<String>,
     pub cost_usd: f64,
     /// Live token counter (tui-token-counter.md): session totals + current context fill.
     pub session_in: u64,
@@ -269,6 +294,10 @@ pub struct App {
     pub input: String,
     /// Byte offset of the text cursor within `input`. Always on a char boundary.
     pub input_cursor: usize,
+    /// Kill ring and undo history of the input line (`App::edit_key`).
+    pub input_edit: InputEditState,
+    /// Drafts parked with the stash key or `/stash`, oldest first.
+    pub stash: Vec<String>,
     /// An AI-predicted next prompt (`SuggestionReady`), shown as dim ghost text when `input` is
     /// empty and idle; Tab moves it into `input` (editable, never auto-sent). Cleared at the start
     /// of every new turn (`on_turn_start`) and on session switch (`clear_transcript`) so a stale
@@ -288,12 +317,20 @@ pub struct App {
     /// When an idle Ctrl-C on an empty input armed the exit; a second press inside
     /// [`idle_interrupt::QUIT_DOUBLE_TAP`] quits.
     pub quit_armed: Option<std::time::Instant>,
+    /// The chord that armed `quit_armed` ("Ctrl+C" or "Ctrl+D"), named by the hint.
+    quit_chord: &'static str,
+    /// Set by `ctrl_d` so the arm it triggers names Ctrl+D.
+    next_quit_chord: Option<&'static str>,
     /// A startup phase label ("starting session…") shown with the spinner before the session
     /// exists, so the terminal is never blank while the store and providers come up.
     pub loading: Option<&'static str>,
     /// Prompts the user typed while busy, queued to run after the current turn (shown in the
     /// statusline as "⏳ N queued"). Maintained by the I/O shell.
     pub queued: Vec<String>,
+    /// Whether this app draws [`Self::queued`] itself, in the live region above the composer. A
+    /// surface that never draws it (the headless daemon, mirrored to a phone or `forge attach`)
+    /// keeps announcing a queued prompt with a transcript note instead.
+    pub queue_visible: bool,
     /// Animation tick, advanced by the render loop while busy.
     pub tick: usize,
     /// Finalized scrollback lines, in arrival order; drained by the I/O shell.
@@ -312,6 +349,10 @@ pub struct App {
     /// this batch's rows, not every retained row from earlier phases too.
     pub(crate) subagents: Vec<SubRow>,
     subagent_batch_start: usize,
+    /// Ids of subagents whose result already landed. Outlives the rows (cleared each turn) so a
+    /// repeated result — a detached child's delivery after its own Done — is dropped, not printed
+    /// twice.
+    settled_subagents: std::collections::HashSet<String>,
     /// Per-critic rows for the live assay panel. Populated from AssayCriticRow events; cleared
     /// when the AssayReport arrives (the full report lands in scrollback instead).
     assay_critics: Vec<forge_types::AssayCriticRow>,
@@ -367,12 +408,58 @@ pub struct App {
     /// over the whole frame using the MAIN terminal — no nested alternate screen — so it can never
     /// collide with the chat. Inline mode uses the separate-alt-screen `run_transcript_viewer`.
     pub viewer: Option<ViewerState>,
+    /// A subagent's own session shown in place of the chat (see `child_view`).
+    child_view: Option<child_view::ChildView>,
+    /// Where each subagent view was left (scroll offset, following), so switching away and back
+    /// returns to the same place.
+    child_scrolls: std::collections::HashMap<String, (usize, bool)>,
+    /// A line shown in the open subagent view's header until the next key (why a message waited).
+    child_notice: Option<String>,
     /// The dynamic `/config` settings editor overlay (modal while `open`).
     pub config_editor: crate::config_editor::ConfigEditor,
+    /// The `/anywhere` menu (account, account sync, devices), while open.
+    pub anywhere_menu: crate::anywhere_menu::AnywhereMenu,
+    /// The `/notes` overlay (project to-dos and scratchpad), while open.
+    pub notes_overlay: crate::notes_overlay::NotesOverlay,
+    /// Wheel speed, cursor shape, verbosity and the QR overlay (`app/polish.rs`).
+    pub polish: polish::PolishState,
+    /// The `/run` overlay (project actions and listening ports); also feeds the status badge.
+    pub run_menu: crate::run_menu::RunMenu,
+    /// The `/import` picker for Claude Code and Codex conversations, while open.
+    pub import_menu: crate::import_menu::ImportMenu,
+    /// The `/issues` list (GitHub issues, one-key start), while open.
+    pub issues_menu: crate::issues_menu::IssuesMenu,
+    /// The `/queue` merge queue (hold, release, front, retry), while open.
+    pub queue_menu: crate::queue_menu::QueueMenu,
+    /// The `/ci` overlay (the repository's workflows as a local plan), while open.
+    pub ci_menu: crate::ci_menu::CiMenu,
+    /// The `/ship` card (commit, push, PR, watch in one action), while open.
+    pub ship_menu: crate::ship_menu::ShipMenu,
+    /// The `/worktree` and `/project` overlay, while open.
+    pub workspace_menu: crate::workspace_menu::WorkspaceMenu,
+    /// The `/clis` menu (install and update the subscription CLIs), while open.
+    pub agents_menu: crate::agents_menu::AgentsMenu,
+    /// The one-row strip of the daemon's sessions (`[tui] session_strip`).
+    pub session_strip: crate::session_strip::SessionStrip,
+    /// The right sidebar (Ctrl+B, `[tui] sidebar`).
+    pub sidebar: crate::sidebar::SidebarState,
+    /// The full-screen diff overlay (`/diff`), while open.
+    pub diff_overlay: crate::diff_overlay::DiffOverlay,
+    /// The background-shells list (`/jobs`), while open.
+    pub jobs_overlay: crate::jobs_overlay::JobsOverlay,
+    pub history_overlay: crate::history_overlay::HistoryOverlay,
+    /// `/ide` or its key asked for IDE mode; the host opens it on its next loop turn.
+    pub ide_requested: bool,
+    /// The "newer Forge available" card (`update_card.rs`), shown above the composer when idle.
+    pub update_card: crate::update_card::UpdateCard,
+    /// "This session keeps working in <repo> — move it there?" (`project_offer.rs`).
+    pub project_offer: crate::project_offer::ProjectOffer,
     /// The `/usage` overlay state.
     pub usage_overlay: UsageOverlay,
     /// The `/btw` answer card (`app_btw.rs`); `None` when no side question is on screen.
     pub btw: Option<crate::app_btw::BtwOverlay>,
+    /// The permanent-delete confirmation for a session (`/delete`, Ctrl+D in the sessions picker).
+    pub session_delete: Option<crate::session_delete::SessionDeleteDialog>,
     /// Question of a `/btw` card dismissed before its answer came back; that late answer is
     /// dropped instead of reopening a card that would swallow the next Esc.
     pub(crate) btw_dismissed: Option<String>,
@@ -401,6 +488,10 @@ pub struct App {
     pub(crate) git_checked_at: Option<std::time::Instant>,
     /// Number of connected MCP servers (from the last `McpStatus` event). Shown by `McpStatus` widget.
     pub mcp_count: usize,
+    /// Account-sync health read from the daemon's badge file, if sync is on. Shown by the
+    /// `AnywhereSync` widget; `None` hides it.
+    pub anywhere_sync: Option<forge_config::account_sync::SyncBadge>,
+    pub(crate) anywhere_sync_checked_at: Option<std::time::Instant>,
     /// The subscription window currently projected closest to exhaustion (from the latest
     /// `QuotaPace` event), if any history-derived projection is available yet. Shown by the
     /// `QuotaPace` statusline widget; `None` degrades that widget to render nothing (no panic,
@@ -421,6 +512,8 @@ pub struct App {
     /// few, so this is what lets a remote client tell which of them it has already seen in the
     /// persisted history it paged in.
     pub transcript_total: u64,
+    /// Wall-clock start of the running turn (Unix ms), for remote clients' elapsed timer.
+    pub turn_started_unix_ms: u64,
     /// When true, model reasoning/thinking blocks are shown in scrollback. Default false (hidden).
     /// Toggled by `/thinking`.
     pub show_thinking: bool,
@@ -444,6 +537,10 @@ pub struct App {
     last_tool_output: Option<(String, forge_types::ToolOutputRef)>,
     /// The full-output viewer, while open (`/output`, or a card's "view full output" row).
     pub output_view: Option<OutputView>,
+    /// Find in the full-screen transcript, while its bar is open.
+    pub(crate) transcript_find: Option<transcript_find::TranscriptFind>,
+    /// Results of background slash commands (`/doctor`, `/diff`), drained every frame.
+    deferred: DeferredInbox,
     /// Attachment blocks shown inline as placeholders (pasted text or images): the placeholder
     /// lives in `input`, the backing content here. On submit, `resolve_paste_blocks()` substitutes
     /// text back inline and pulls images out as vision input.
@@ -475,6 +572,8 @@ pub struct App {
     /// `Default` (false) means *focused* — terminals don't always emit an initial FocusGained.
     /// Drives a hollow/dim input cursor while another window is in front.
     pub unfocused: bool,
+    /// Turn errors seen so far; notifications compare it across a turn to tell failure from success.
+    pub errors_seen: u64,
     /// Blink phase for the input cursor: when true the block is suppressed this frame (the "off"
     /// half of the blink). Inverted sense so `Default` (false) shows the solid block. Toggled by
     /// the render loop ~every 530ms while focused.
@@ -533,8 +632,16 @@ pub struct App {
     pub(crate) waiting_since: std::cell::Cell<Option<usize>>,
     /// Goal progress chip text (`2/5`), shown on the composer border while a `/goal` runs.
     pub goal_chip: Option<String>,
+    /// The `/goal` run, live or ended, as the surfaces report it (`goal_status.rs`).
+    pub goal: Option<crate::goal_status::GoalStatus>,
+    /// The envelope a `/goal --budget` just baselined, waiting for the run to adopt it.
+    pub pending_envelope: Option<forge_types::goal_envelope::EnvelopeState>,
     /// Loop chip text (`5m`), shown on the composer border while a `/loop` runs.
     pub loop_chip: Option<String>,
+    /// Fold each run of tool calls into one summary row (`[tui] fold_tool_groups`, full-screen).
+    pub fold_tool_groups: bool,
+    /// Which tool groups are open and which has keyboard focus.
+    pub(crate) fold_ui: state::fold_ui::FoldUi,
     #[allow(dead_code)] // filled in by the transcript surface
     pub(crate) transcript_ui: state::transcript_ui::TranscriptUi,
     #[allow(dead_code)] // filled in by the interaction surface
@@ -567,6 +674,11 @@ struct WrapCache {
     /// tool cards own a RANGE of source lines, so a card can only be identified from a click
     /// through this map.
     origins: Vec<usize>,
+    /// The fold state the rows were built with, and the rows the fold added (sorted by row) and
+    /// the blocks a click toggles a group from. Empty while groups do not fold.
+    fold_key: group_flow::FoldKey,
+    fold_rows: Vec<group_flow::FoldRow>,
+    group_hits: Vec<group_flow::GroupHit>,
 }
 
 /// Cached wrap of the entry the in-loop activity viewer has selected, keyed on
@@ -868,6 +980,22 @@ pub enum KeyKind {
     /// Ctrl+Home — jump the full-screen transcript to the most recent user message above the
     /// current view; pressed again, to the one before it (shell-handled).
     JumpPrevUser,
+    /// Ctrl+F — find text in the full-screen transcript (shell-handled; see `transcript_find`).
+    FindTranscript,
+    /// Ctrl+B — show or hide the right sidebar (shell-handled).
+    ToggleSidebar,
+    /// Alt+1..Alt+9 — switch to the nth session on the strip (shell-handled).
+    SessionSlot(u8),
+    /// Alt+↑ / Alt+↓ — move the keyboard focus to the previous / next tool group in the
+    /// full-screen transcript (shell-handled; see `App::tool_group_key`).
+    PrevToolGroup,
+    NextToolGroup,
+    /// Alt+O — open every tool group, or fold them all again.
+    ToggleToolGroups,
+    /// Alt+G — accept the "move this session into the repo" card (shell-handled).
+    ProjectMove,
+    /// Alt+D — dismiss the "move this session into the repo" card (shell-handled).
+    ProjectDismiss,
     /// Ctrl+R — toggle the effort-level slider popup above the input bar.
     ToggleEffortSlider,
     /// Mid-turn: abort + retry with next mesh model.
@@ -882,6 +1010,12 @@ pub enum KeyKind {
     OpenCommandCenter,
     /// Open the keybind configurator overlay.
     OpenKeybindConfig,
+    /// Suspend Forge to the shell (SIGTSTP); `fg` brings it back with the screen restored.
+    Suspend,
+    /// Step the transcript verbosity Quiet / Default / Everything.
+    VerbosityCycle,
+    /// A leader or sequence key was consumed (or timed out): nothing to do but repaint.
+    Pending,
     /// Open the model picker overlay.
     ModelPicker,
     /// Cycle effort level (low→medium→high→max).
@@ -900,10 +1034,29 @@ pub enum KeyKind {
     UndoWrite,
     /// Compact/summarize the conversation.
     CompactSession,
+    /// Repaint the whole screen (Ctrl+L, as in a shell); the transcript and session are untouched.
+    Redraw,
     /// Hot-reload config without restarting.
     ReloadConfig,
+    /// Park the draft on the stash, or bring the newest stashed draft back when the composer is
+    /// empty (default Ctrl+X; Ctrl+S under the `claude-code` preset).
+    StashPrompt,
+    /// F2 (configurable) — open IDE mode, the project review workbench.
+    OpenIde,
     /// Ctrl+V (configurable) — open the `/voice` recording overlay, same as typing `/voice`.
     ToggleVoice,
+    /// Ctrl+D — delete the character under the cursor; on an empty prompt, quit (see `App::ctrl_d`).
+    ExitOrDelete,
+    /// Ctrl+G — edit the draft in `$VISUAL` / `$EDITOR` (shell-handled).
+    ExternalEditor,
+    /// Ctrl+Y — insert the most recent Ctrl+K / Ctrl+U / Ctrl+W kill.
+    Yank,
+    /// Alt+Y right after Ctrl+Y — swap the yanked text for the next older kill.
+    YankPop,
+    /// Ctrl+_ — undo the last input edit.
+    UndoEdit,
+    /// Alt+_ — redo an input edit that Ctrl+_ undid.
+    RedoEdit,
 }
 
 /// The result of feeding a keystroke to the input line.
@@ -992,7 +1145,7 @@ fn next_word_end(s: &str, mut pos: usize) -> usize {
     pos
 }
 
-fn sanitize_terminal_text(text: &str) -> String {
+pub(crate) fn sanitize_terminal_text(text: &str) -> String {
     text.chars()
         .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
         .collect()
@@ -1066,7 +1219,7 @@ pub fn handle_key(input: &mut String, cursor: &mut usize, key: KeyKind) -> Input
                 InputOutcome::Submit(std::mem::take(input))
             }
         }
-        KeyKind::DeleteForward => {
+        KeyKind::DeleteForward | KeyKind::ExitOrDelete => {
             if *cursor < input.len() {
                 let next = next_char_boundary(input, *cursor);
                 input.drain(*cursor..next);
@@ -1108,17 +1261,29 @@ pub fn handle_key(input: &mut String, cursor: &mut usize, key: KeyKind) -> Input
         | KeyKind::CycleTemper
         | KeyKind::ToggleSubagentDetail
         | KeyKind::ToggleToolCard
+        | KeyKind::PrevToolGroup
+        | KeyKind::NextToolGroup
+        | KeyKind::ToggleToolGroups
+        | KeyKind::ProjectMove
+        | KeyKind::ProjectDismiss
         | KeyKind::ToggleEffortSlider
         | KeyKind::PageUp
         | KeyKind::PageDown
         | KeyKind::JumpBottom
         | KeyKind::JumpPrevUser
+        | KeyKind::FindTranscript
+        | KeyKind::ToggleSidebar
+        | KeyKind::SessionSlot(_)
         | KeyKind::SkipModel
         | KeyKind::TierUp
         | KeyKind::TierDown
         | KeyKind::ToggleReasoning
         | KeyKind::OpenCommandCenter
         | KeyKind::OpenKeybindConfig
+        | KeyKind::OpenIde
+        | KeyKind::Suspend
+        | KeyKind::VerbosityCycle
+        | KeyKind::Pending
         | KeyKind::ModelPicker
         | KeyKind::EffortCycle
         | KeyKind::TemperCycle
@@ -1128,12 +1293,29 @@ pub fn handle_key(input: &mut String, cursor: &mut usize, key: KeyKind) -> Input
         | KeyKind::NewSession
         | KeyKind::UndoWrite
         | KeyKind::CompactSession
+        | KeyKind::Redraw
         | KeyKind::ReloadConfig
-        | KeyKind::ToggleVoice => InputOutcome::Editing,
+        | KeyKind::StashPrompt
+        | KeyKind::ToggleVoice
+        | KeyKind::ExternalEditor
+        | KeyKind::Yank
+        | KeyKind::YankPop
+        | KeyKind::UndoEdit
+        | KeyKind::RedoEdit => InputOutcome::Editing,
     }
 }
 
 impl App {
+    /// The chord bound to a configurable `action`, spelled for hints (`Ctrl+K`, `F2`).
+    pub(crate) fn action_chord(&self, action: &str) -> String {
+        crate::keybinds::action_label(&self.keybinds, action)
+    }
+
+    /// The running turn's phase in words, for remote clients ("model reasoning").
+    pub(crate) fn turn_phase_label(&self) -> &'static str {
+        self.turn_activity.phase.label()
+    }
+
     fn set_turn_activity(&mut self, phase: TurnPhase, detail: impl Into<String>) {
         self.turn_activity.phase = phase;
         self.turn_activity.detail = detail.into();
@@ -1192,6 +1374,7 @@ impl App {
             }
             PresenterEvent::ProviderProgress => {
                 self.model_search = None;
+                self.provider_outage = None;
                 self.turn_activity.provider_events =
                     self.turn_activity.provider_events.saturating_add(1);
                 self.set_turn_activity(
@@ -1204,6 +1387,7 @@ impl App {
             }
             PresenterEvent::ProviderToolInput { name, chars } => {
                 self.model_search = None;
+                self.provider_outage = None;
                 self.turn_activity.provider_events =
                     self.turn_activity.provider_events.saturating_add(1);
                 let name = tool_display_name(&name).to_string();
@@ -1218,6 +1402,7 @@ impl App {
             }
             PresenterEvent::ProviderThinking { tokens } => {
                 self.model_search = None;
+                self.provider_outage = None;
                 self.turn_activity.provider_events =
                     self.turn_activity.provider_events.saturating_add(1);
                 self.turn_activity.thinking_tokens = tokens;
@@ -1230,6 +1415,18 @@ impl App {
                 self.turn_activity.model = Some(model);
                 self.turn_activity.auxiliary_chars = 0;
                 self.set_turn_activity(TurnPhase::Auxiliary, purpose);
+            }
+            PresenterEvent::ExpertConsult {
+                trigger,
+                summary,
+                status,
+                ..
+            } => {
+                self.push_notice(
+                    NoticeKind::Info,
+                    &format!("{status} ({trigger}): {summary}"),
+                );
+                self.expert_status = Some(status);
             }
             PresenterEvent::AuxiliaryProgress { chars } => {
                 self.turn_activity.auxiliary_chars =
@@ -1245,6 +1442,33 @@ impl App {
             // Failover in progress: keep a single animated indicator instead of one warning per
             // hop. The model that just failed is recorded only for the (dim) hint; the status bar's
             // own routing line shows the model now being tried.
+            PresenterEvent::ProviderOutage {
+                model,
+                since,
+                next_try,
+                attempt,
+                until,
+                reason,
+            } => {
+                self.provider_outage = Some(ProviderOutageView {
+                    model,
+                    since,
+                    next_try,
+                    attempt,
+                    until,
+                    reason,
+                });
+                self.set_turn_activity(TurnPhase::Recovering, "provider down — waiting");
+            }
+            PresenterEvent::TurnStopped { text, .. } => {
+                let text = sanitize_terminal_text(&text);
+                self.push_notice(NoticeKind::Warn, &text);
+            }
+            PresenterEvent::ProviderRecovered { .. } => {
+                self.provider_outage = None;
+                self.model_search = None;
+                self.set_turn_activity(TurnPhase::ContactingModel, "provider back — resuming");
+            }
             PresenterEvent::ModelSearch { model, retrying } => {
                 self.model_search = Some((model, retrying));
                 self.set_turn_activity(
@@ -1260,6 +1484,7 @@ impl App {
             PresenterEvent::AssistantText(text) => {
                 let text = sanitize_terminal_text(&text);
                 self.model_search = None;
+                self.provider_outage = None;
                 self.turn_activity.response_chars += text.chars().count();
                 self.set_turn_activity(TurnPhase::Finalizing, "complete response received");
                 self.flush_reasoning();
@@ -1268,6 +1493,7 @@ impl App {
             }
             PresenterEvent::Reasoning(delta) => {
                 self.model_search = None;
+                self.provider_outage = None;
                 let delta = sanitize_terminal_text(&delta);
                 self.transcript_ui
                     .reasoning_since
@@ -1281,6 +1507,7 @@ impl App {
             PresenterEvent::AssistantDelta(delta) => {
                 let delta = sanitize_terminal_text(&delta);
                 self.model_search = None;
+                self.provider_outage = None;
                 self.turn_activity.response_chars += delta.chars().count();
                 self.throughput
                     .on_delta(delta.chars().count(), std::time::Instant::now());
@@ -1321,12 +1548,15 @@ impl App {
                 }
             }
             PresenterEvent::Error(msg) => {
+                self.errors_seen += 1;
                 let msg = sanitize_terminal_text(&msg);
                 let (_, body) = lines::notice::classify(&msg, NoticeKind::Err);
                 self.push_error(&body);
             }
             PresenterEvent::ToolStart { name, args } => {
+                let name = tool_cards::bare_tool_name(&name).to_string();
                 self.model_search = None;
+                self.provider_outage = None;
                 if self.streaming_active {
                     self.finish_streaming_text();
                 }
@@ -1348,8 +1578,19 @@ impl App {
                     ),
                 );
                 let origin = LineOrigin::tool_call(&name);
+                if name == "shell" {
+                    self.observe_shell_for_project_offer(&args);
+                }
                 self.interaction_ui.note_tool_call(&name, &args);
                 self.open_tool_card(origin, name, args);
+            }
+            PresenterEvent::ToolOutputDelta {
+                name,
+                lines,
+                elapsed_ms,
+            } => {
+                let name = tool_cards::bare_tool_name(&name).to_string();
+                self.update_card_live_tail(&name, lines, elapsed_ms);
             }
             PresenterEvent::ToolResult {
                 name,
@@ -1357,6 +1598,7 @@ impl App {
                 summary,
                 detail,
             } => {
+                let name = tool_cards::bare_tool_name(&name).to_string();
                 self.set_turn_activity(
                     TurnPhase::ProcessingToolResult,
                     format!(
@@ -1378,7 +1620,9 @@ impl App {
                     self.print_orphan_result(&name, ok, &summary, detail);
                 }
             }
-            PresenterEvent::ToolOutput { name, output } => self.attach_tool_output(&name, output),
+            PresenterEvent::ToolOutput { name, output } => {
+                self.attach_tool_output(tool_cards::bare_tool_name(&name), output)
+            }
             PresenterEvent::ContextInjected {
                 symbols,
                 files,
@@ -1397,18 +1641,29 @@ impl App {
                 diagnosis,
                 fix,
             } => {
-                self.set_turn_activity(
-                    TurnPhase::ProcessingToolResult,
-                    "shell diagnosis ready; sending the result back to the model",
-                );
+                // It is computed off the turn and may land after the turn is over.
                 let in_turn = self.transcript_ui.turn_open;
-                self.flush.extend(shell_diagnosis_lines(
+                if in_turn {
+                    self.set_turn_activity(
+                        TurnPhase::ProcessingToolResult,
+                        "shell diagnosis ready",
+                    );
+                }
+                let lines = shell_diagnosis_lines(
                     &command,
                     &diagnosis,
                     fix.as_deref(),
                     self.last_width.get(),
                     in_turn,
-                ));
+                );
+                if self.attach_diagnosis(&command, &diagnosis, fix.as_deref()) {
+                    // The card shows it; a phone reads the transcript, which has no card.
+                    let origin = LineOrigin::default();
+                    self.remote_only
+                        .extend(lines.into_iter().map(|l| (l, origin.clone())));
+                } else {
+                    self.flush.extend(lines);
+                }
             }
             PresenterEvent::BtwAnswer {
                 question,
@@ -1446,6 +1701,8 @@ impl App {
                 phase,
             } => {
                 self.set_turn_activity(TurnPhase::Coordinating, "subagent work is running");
+                // `send_to_agent` reruns a child under its old id: live again, so its result counts.
+                self.settled_subagents.remove(&id);
                 // A live workflow owns its agents: rows fold into the dedicated workflow view,
                 // never the sticky activity panel (its scrollback record is written by the
                 // WorkflowPhase/WorkflowFinished handlers instead of the batch header/footer).
@@ -1557,6 +1814,14 @@ impl App {
                     self.workflow.on_result(&id, ok, &summary, cost_usd);
                     return;
                 }
+                if !id.is_empty() {
+                    if self.settled_subagents.len() >= 4096 {
+                        self.settled_subagents.clear();
+                    }
+                    if !self.settled_subagents.insert(id.clone()) {
+                        return;
+                    }
+                }
                 self.flush.push(subagent_branch_line(
                     &agent,
                     ok,
@@ -1564,7 +1829,9 @@ impl App {
                     &summary,
                     self.last_width.get(),
                 ));
+                let mut found = false;
                 if let Some(row) = self.subagents.iter_mut().find(|r| r.id == id && !r.done) {
+                    found = true;
                     row.done = true;
                     row.ok = ok;
                     row.cost = cost_usd;
@@ -1589,7 +1856,7 @@ impl App {
                 // Ctrl+O until the next batch starts; the live panel collapses on its own (no rows
                 // are running).
                 let current_batch = &self.subagents[self.subagent_batch_start..];
-                if current_batch.iter().all(|r| r.done) {
+                if found && current_batch.iter().all(|r| r.done) {
                     let n = current_batch.len();
                     let total: f64 = current_batch.iter().map(|r| r.cost).sum();
                     self.flush.push(subagent_footer_line(n, total));
@@ -1663,7 +1930,11 @@ impl App {
                     self.flush.push(row);
                 }
             }
-            PresenterEvent::Progress(text) => self.push_notice(NoticeKind::Info, &text),
+            PresenterEvent::Progress(text) => {
+                if !self.absorb_silence_note(&text) {
+                    self.push_notice(NoticeKind::Info, &text);
+                }
+            }
             PresenterEvent::SuggestionReady { text } => {
                 // Silent — no scrollback line. It only ever shows as ghost text in the (by now
                 // empty, idle) input box; see `render_input`.
@@ -1671,6 +1942,10 @@ impl App {
             }
             PresenterEvent::Done { stop_reason, .. } => {
                 self.model_search = None;
+                self.provider_outage = None;
+                // An interrupt aborts the turn's task, so a compaction it was running never sends
+                // CompactionFinished; without this the band stayed up, restarting with each turn.
+                self.compaction = None;
                 self.set_turn_activity(TurnPhase::Finalizing, "turn completed");
                 self.throughput.on_turn_end(std::time::Instant::now());
                 if self.streaming_active {
@@ -1910,6 +2185,9 @@ impl App {
         // Reset the per-turn timer + token counters and snapshot the session-token baseline so this
         // turn's in/out are measured as a delta from here.
         self.turn_elapsed_secs = 0;
+        self.turn_started_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
         self.turn_in = 0;
         self.turn_cached_in = None;
         self.turn_out = 0;
@@ -2222,18 +2500,8 @@ impl App {
         self.prompt = None;
         self.question_prompt = None;
         for (i, q) in form.questions.iter().enumerate() {
-            self.flush.push(lines::rail::text_row(
-                RailKind::User,
-                &q.text,
-                styles::user().bold(),
-            ));
-            let (text, style) = match answers.and_then(|a| a.get(i)) {
-                Some(a) if !a.is_empty() => (a.summary(), styles::ok()),
-                Some(_) => ("(no answer)".to_string(), styles::muted()),
-                None => ("(dismissed)".to_string(), styles::muted()),
-            };
-            self.flush
-                .push(lines::rail::text_row(RailKind::User, &text, style));
+            let answer = answers.and_then(|a| a.get(i));
+            self.flush.extend(lines::decision::decision_rows(q, answer));
         }
     }
 
@@ -2553,12 +2821,33 @@ impl App {
         }
     }
 
+    /// Whether a queued prompt still holds pasted images.
+    pub fn has_queued_images(&self, text: &str) -> bool {
+        self.queued_images.iter().any(|(t, _)| t == text)
+    }
+
     /// A queued prompt is about to run: move its stashed images (if any) to the ready slot.
     pub fn promote_queued_images(&mut self, text: &str) {
         if let Some(i) = self.queued_images.iter().position(|(t, _)| t == text) {
             let (_, images) = self.queued_images.remove(i);
             self.last_submit_images = images.clone();
             self.ready_images = images;
+        }
+    }
+
+    /// Take a queued prompt back into the composer to edit it: `text` becomes the draft and the
+    /// images it was queued with return as attachments. The caller has already removed the
+    /// prompt from the queue it keeps.
+    pub fn restore_queued_to_input(&mut self, text: &str) {
+        let images = self
+            .queued_images
+            .iter()
+            .position(|(t, _)| t == text)
+            .map(|i| self.queued_images.remove(i).1)
+            .unwrap_or_default();
+        self.replace_input(text.to_string());
+        for image in images {
+            self.attach_image(image, "image");
         }
     }
 
@@ -2621,6 +2910,7 @@ impl App {
             self.push_answer_segment(&rest, rows);
         }
         self.streaming_active = false;
+        self.flush_deferred_notices();
     }
 
     /// Echo a prompt the running turn just picked up from the queue (`PresenterEvent::Steered`),
@@ -2639,15 +2929,24 @@ impl App {
             self.transcript_ui.cooling = None;
         }
         self.tag_flush(LineOrigin::user(), |s| {
-            s.flush.push(lines::turn::user_label(Some("steer")));
+            s.flush.push(lines::turn::user_label(Some("follow-up")));
             s.echo_user_text(text);
             s.flush.push(TextLine::default());
         });
     }
 
     /// Push a dim informational line into scrollback (command feedback, session lists, etc).
+    ///
+    /// A note comes from the surface (a queued prompt, a toggle), not from the turn, so it says
+    /// nothing about where the answer being streamed ends. The reply is rendered as one markdown
+    /// segment when it ends; closing it here would cut a sentence, a list or a code block in two
+    /// around the note. It is printed right after that segment instead.
     pub fn note(&mut self, text: &str) {
         let (kind, body) = lines::notice::classify(text, NoticeKind::Info);
+        if self.streaming_active && !self.streaming.is_empty() {
+            self.transcript_ui.deferred_notices.push((kind, body));
+            return;
+        }
         self.push_notice(kind, &body);
     }
 
@@ -2950,6 +3249,11 @@ impl App {
     pub fn clear_transcript(&mut self) {
         self.main_log.clear();
         self.main_log_rev += 1;
+        // Placed cards pointed into the log just cleared; only cards still queued in the flush
+        // have rows left to own.
+        let queued: Vec<u64> = self.pending_card_marks.iter().map(|m| m.1).collect();
+        self.tool_cards.retain(|c| queued.contains(&c.id));
+        self.fold_ui.clear();
         self.subagents.clear();
         self.assay_critics.clear();
         self.assay_verifying = None;
@@ -2960,6 +3264,7 @@ impl App {
         self.transcript_scroll = 0;
         self.transcript_follow = true;
         self.suggested_prompt = None; // stale once the session it was predicted for is gone
+        self.project_offer.reset();
         self.turn_activity = TurnActivity::default();
         let seen = self.transcript_ui.bridge_notice_seen;
         self.transcript_ui = Default::default();
@@ -3116,15 +3421,23 @@ impl App {
     /// conversations; the cache makes a streaming frame re-wrap only the one in-flight edge line.
     fn ensure_wrapped_main(&self, width: u16) {
         let mut c = self.wrap_cache.borrow_mut();
-        if c.width != width || c.rev != self.main_log_rev {
-            let (rows, origins) = crate::transcript::wrap_lines_indexed(
-                &self.main_log,
-                width.saturating_sub(1) as usize,
-            );
-            c.rows = rows;
-            c.origins = origins;
+        let fold = self.fold_key();
+        if c.width != width || c.rev != self.main_log_rev || c.fold_key != fold {
+            if fold.enabled {
+                self.wrap_folded(width, &mut c);
+            } else {
+                let (rows, origins) = crate::transcript::wrap_lines_indexed(
+                    &self.main_log,
+                    width.saturating_sub(1) as usize,
+                );
+                c.rows = rows;
+                c.origins = origins;
+                c.fold_rows.clear();
+                c.group_hits.clear();
+            }
             c.width = width;
             c.rev = self.main_log_rev;
+            c.fold_key = fold;
         }
     }
 
@@ -3387,8 +3700,17 @@ fn width_cap(width: u16, reserve: usize, min: usize) -> usize {
 }
 
 mod card_flow;
+mod card_text;
+mod child_view;
+pub use child_view::{ChildKey, PanelKey};
+mod group_body;
+mod group_flow;
+mod group_rows;
 mod lines;
+mod polish;
+pub use polish::{CursorShape, Verbosity};
 mod state;
+mod transcript_find;
 mod transcript_flow;
 pub use lines::banner::{banner_lines, print_banner_direct};
 pub(crate) use lines::rail::rail_lines;
@@ -3403,15 +3725,22 @@ use lines::{
 };
 mod idle_interrupt;
 pub use idle_interrupt::IdleInterrupt;
+mod deferred;
+mod input_edit;
+pub use input_edit::InputEditState;
 mod harness_notice;
 mod job_notice;
+mod stash;
+pub use deferred::{Deferred, DeferredInbox};
 mod output_view;
 mod render;
 mod screen_select;
 #[cfg(test)]
 mod steer_esc_tests;
 pub use output_view::{page_file, OutputAction, OutputView};
+mod script_row;
 mod tool_cards;
+mod tool_groups;
 /// The shared list component, for the takeover screens outside `app` (Help, select).
 pub(crate) use render::chrome::hint as chrome_hint;
 pub(crate) use render::list_view;

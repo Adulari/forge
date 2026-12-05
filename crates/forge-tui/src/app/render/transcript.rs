@@ -45,7 +45,10 @@ pub(crate) fn render_transcript_area(frame: &mut Frame, area: Rect, app: &App) {
                 "Plan a change before editing",
                 styles::muted(),
             )),
-            TextLine::from(Span::styled("Ctrl+K for all actions", styles::muted())),
+            TextLine::from(Span::styled(
+                format!("{} for all actions", app.action_chord("command_center")),
+                styles::muted(),
+            )),
         ];
         if show_readiness {
             lines.push(TextLine::from(Span::styled(
@@ -76,10 +79,19 @@ pub(crate) fn render_transcript_area(frame: &mut Frame, area: Rect, app: &App) {
     for i in scroll..(scroll + body_h).min(committed) {
         let mut row = cache.rows[i].clone();
         let src = cache.origins[i];
-        let first_of_line = i == 0 || cache.origins[i - 1] != src;
-        if let Some((_, header)) = live.iter().find(|(start, _)| *start == src) {
-            if first_of_line {
-                row = header.clone();
+        // A row a folded tool group put here animates (or shows focus) on its own terms; the
+        // card it summarises is not on screen to take the live header.
+        if let Some(fold) = App::fold_row_at(&cache, i) {
+            if let Some(live_row) = app.live_fold_row(fold, area.width) {
+                row = live_row;
+            }
+        } else {
+            let first_of_line =
+                i == 0 || cache.origins[i - 1] != src || App::fold_row_at(&cache, i - 1).is_some();
+            if let Some((_, header)) = live.iter().find(|(start, _)| *start == src) {
+                if first_of_line {
+                    row = header.clone();
+                }
             }
         }
         if let Some((from, style)) = hot {
@@ -125,38 +137,101 @@ pub(crate) fn render_transcript_area(frame: &mut Frame, area: Rect, app: &App) {
         }
     }
 
-    // Floating "previous message" bar at the top — only while a user message starts above the
-    // view. Pressing/clicking it again walks to the one before.
-    if area.height > 1 && app.has_user_message_above() {
-        let label = " ↑ Previous message · Ctrl+Home ";
-        let w = (label.chars().count() as u16).min(area.width);
-        let x = area.x + area.width.saturating_sub(w + 1);
-        let y = area.y;
-        let bar = Paragraph::new(TextLine::from(Span::styled(
-            label,
-            styles::pill(styles::user()),
-        )));
-        frame.render_widget(bar, Rect::new(x, y, w, 1));
-        app.prev_bar_geom.set(Some((y, x, w)));
-    } else {
-        app.prev_bar_geom.set(None);
-    }
+    app.paint_find_matches(frame, area, scroll);
 
-    // Floating "jump to bottom" bar — only while scrolled up off the tail.
-    if scroll < max_scroll && area.height > 0 {
-        let label = " ↓ Jump to bottom · Ctrl+End ";
-        let w = (label.chars().count() as u16).min(area.width);
-        let x = area.x + (area.width.saturating_sub(w)) / 2;
-        let y = area.y + area.height - 1;
-        let bar = Paragraph::new(TextLine::from(Span::styled(
-            label,
-            styles::pill(styles::brand()),
-        )));
-        frame.render_widget(bar, Rect::new(x, y, w, 1));
-        app.jump_bar_geom.set(Some((y, x, w)));
+    // The two navigation pills exist only while the view is scrolled up off the tail: at the
+    // bottom there is nowhere to jump to, and a pill there would only cover the newest rows.
+    let scrolled_up = scroll < max_scroll;
+    // "Previous message" at the top right, while a user message starts above the view; pressing
+    // or clicking it again walks to the one before. It quotes the start of that message, the way
+    // Claude Code's sticky prompt header does, so you know where it goes before you press it.
+    let prev = if scrolled_up && area.height > 2 {
+        message_above(app, scroll).map(|preview| nav_pill(frame, area, NavPill::Previous(preview)))
     } else {
-        app.jump_bar_geom.set(None);
-    }
+        None
+    };
+    app.prev_bar_geom.set(prev.flatten());
+    // "Jump to bottom" centred on the last row.
+    let finding = app.transcript_find_open();
+    let jump = (scrolled_up && area.height > 0 && !finding)
+        .then(|| nav_pill(frame, area, NavPill::Bottom));
+    app.jump_bar_geom.set(jump.flatten());
+    app.render_find_bar(frame, area);
+}
+
+/// The user message "Previous message" goes to: `None` when none starts above the row at the
+/// top, else the start of its text when it has any to show.
+fn message_above(app: &App, scroll: usize) -> Option<Option<String>> {
+    let rows = app.user_message_rows();
+    let &target = rows.iter().rev().find(|&&r| r < scroll)?;
+    let label = *app.wrap_cache.borrow().origins.get(target)?;
+    let text: String = app
+        .main_log
+        .get(label + 1)
+        .map(|line| {
+            line.spans
+                .iter()
+                .filter(|s| !crate::copy_mark::is_decor(s.style.add_modifier))
+                .map(|s| s.content.as_ref())
+                .collect()
+        })
+        .unwrap_or_default();
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    Some((!text.is_empty()).then_some(text))
+}
+
+enum NavPill {
+    /// With the start of the message it goes to, when there is one.
+    Previous(Option<String>),
+    Bottom,
+}
+
+/// The most cells a quoted message takes in the "previous message" pill.
+const PREVIEW_CELLS: usize = 36;
+
+/// Draw one navigation pill and return where it landed `(row, col, width)` for hit-testing. The
+/// label names its chord; a terminal too narrow for the full label gets the short one, and one
+/// too narrow for that gets none.
+fn nav_pill(frame: &mut Frame, area: Rect, pill: NavPill) -> Option<(u16, u16, u16)> {
+    let glyphs = crate::theme::glyphs::g();
+    let width = area.width as usize;
+    let cells = |label: &str| Span::raw(label).width();
+    let top = matches!(pill, NavPill::Previous(_));
+    let (labels, role) = match pill {
+        NavPill::Previous(preview) => {
+            let full = format!(" {} Previous message {} Ctrl+Home ", glyphs.up, glyphs.sep);
+            let short = format!(" {} Ctrl+Home ", glyphs.up);
+            // The quote gets what is left of half the row after the arrow and the chord, so the
+            // pill never covers most of the top row.
+            let chrome = cells(&short) + 3;
+            let room = (width / 2).saturating_sub(chrome).min(PREVIEW_CELLS);
+            let quoted = preview.filter(|_| room >= 12).map(|text| {
+                let text = crate::app::tool_cards::truncate_cells(&text, room);
+                format!(" {} {text} {} Ctrl+Home ", glyphs.up, glyphs.sep)
+            });
+            (
+                quoted.into_iter().chain([full, short]).collect::<Vec<_>>(),
+                styles::user(),
+            )
+        }
+        NavPill::Bottom => (
+            vec![
+                format!(" {} Jump to bottom {} Ctrl+End ", glyphs.down, glyphs.sep),
+                format!(" {} Ctrl+End ", glyphs.down),
+            ],
+            styles::brand(),
+        ),
+    };
+    let label = labels.into_iter().find(|l| cells(l) + 2 <= width)?;
+    let w = cells(&label) as u16;
+    let (x, y) = if top {
+        (area.x + area.width - w - 1, area.y)
+    } else {
+        (area.x + (area.width - w) / 2, area.y + area.height - 1)
+    };
+    let bar = Paragraph::new(TextLine::from(Span::styled(label, styles::pill(role))));
+    frame.render_widget(bar, Rect::new(x, y, w, 1));
+    Some((y, x, w))
 }
 
 pub(crate) fn render_preview(frame: &mut Frame, area: Rect, app: &App) {

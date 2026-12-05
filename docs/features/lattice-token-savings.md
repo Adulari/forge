@@ -67,6 +67,20 @@ directory is gone. It never touches a root that still exists — `forge lattice 
 `forge worktree reclaim` remain the tools for those — and the file only shrinks after
 `forge lattice prune --stale --vacuum`.
 
+**Pruning never holds the store for long.** A root used to be deleted in one statement: for a
+390k-line repository that is ~160k rows across four indexed tables, 1.8 s of the single SQLite
+write lock on an idle machine and far longer on a loaded one, while the session opening beside it
+waited to write its first row. Several bench tasks or sessions sharing one store then failed with
+`starting session: database is locked`. Root and stale-file prunes now delete 16 files per
+transaction with a 2 ms pause between transactions, PageRank batches pause the same way, and an
+`update` whose root disappears mid-walk (a finished task's tempdir) stops instead of issuing one
+missing-file delete per remaining file (`index_candidates`, `crates/forge-index/src/lib.rs`;
+`delete_lattice_files`, `crates/forge-store/src/lattice_store.rs`). The store's connections wait
+for the write lock with millisecond polls for up to 30 s (`crates/forge-store/src/busy.rs`):
+SQLite's stock handler polls every 100 ms, which a writer committing in a loop starved for its
+whole 5 s timeout in 4 of 5 trials, against 5 of 5 lock acquisitions in under 5 s with the
+short polls.
+
 ## Parser budget and large generated files
 
 The indexer applies a hard **8 MiB per-source-file parser budget** before reading a file. A
@@ -74,6 +88,18 @@ generated or accidentally vendored source blob above that limit is skipped (and 
 for it are removed) so an interactive update cannot spend an unbounded amount of time and memory
 inside a parser. `forge lattice update` reports how many files were skipped for this reason; the
 existing root file-count ceiling and ignored/generated-directory rules remain in force.
+
+## Grammars compile when a file needs them
+
+Each language's tags query is compiled once per process, on the first file of that language that
+actually has to be parsed. Detecting a file's language (`lang_for_path`, the `forge lattice status`
+language count) compiles nothing. The queries used to be compiled for all 19 languages on a
+thread's first call to either, so an index run with nothing to parse (every start of the TUI in an
+already-indexed project, 1.5 s after the first frame) cost ~0.6 s of CPU and ~40 MB, and every other
+thread that touched Lattice paid it again. Measured on a 2-file project, `forge lattice update` went
+from 0.63 s wall / 79 MB to 0.04 s / 35 MB, and `forge lattice status` from 0.72 s / 74 MB to 0.03 s /
+34 MB. A test keeps every language's query compiling, since an unsupported query is now found on use
+rather than at the first call.
 
 ## Retrieval body-read budget and per-file cache
 
@@ -245,3 +271,7 @@ spending model calls.
 ## TypeScript and TSX
 
 `.ts`, `.mts`, `.cts` and `.tsx` files are indexed with the JavaScript tags query plus the typescript crate's own, with enums and type aliases added, so functions, classes, methods, interfaces, enums and type aliases all appear in `map` and `query`.
+
+## Watcher tests
+
+The watcher's inotify-budget test (`crates/forge-index/src/watch.rs`) now reads the process's watch count only after it has stopped changing, because a watcher dropped by an earlier test releases its inotify fd on notify's own thread shortly after `drop` returns. This is a test-only change: the watcher still takes one inotify watch per source directory and indexing behaviour is unchanged.

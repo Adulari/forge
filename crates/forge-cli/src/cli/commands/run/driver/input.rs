@@ -3,6 +3,30 @@
 use super::*;
 
 impl DriverState {
+    /// A goal was handed to a fresh worker: put the successor in the fleet flag first, so a
+    /// daemon that dies before hosting it brings it back, then ask the daemon to host it now.
+    async fn launch_successor(&mut self, plan: &goal_relay::RelayPlan) {
+        let store = self.session.lock().await.store.clone();
+        if let Err(error) = store.set_session_daemon_live(&plan.successor_id, true) {
+            tracing::warn!(session = %plan.successor_id, %error, "could not flag the fresh worker as live");
+        }
+        tracing::info!(
+            session = %plan.successor_id,
+            reason = plan.reason.as_str(),
+            "goal handed to a fresh worker"
+        );
+        let launched = self
+            .registry
+            .as_ref()
+            .is_some_and(|registry| registry.launch_relay(plan.successor_id.clone()));
+        if !launched {
+            self.app.note(&format!(
+                "the fresh worker {} starts when this session is hosted by forge serve or resumed",
+                &plan.successor_id[..plan.successor_id.len().min(8)]
+            ));
+        }
+    }
+
     /// The headless key router: modal surfaces first (same precedence as the TUI key loop),
     /// then plain input editing. Only surfaces a remote client can actually drive are handled;
     /// host-terminal-only hotkeys have no headless meaning and are ignored.
@@ -42,6 +66,7 @@ impl DriverState {
                                 .map_err(|e| e.to_string())
                         } else {
                             forge_config::store_api_key(provider, value.trim())
+                                .map(|()| clear_key_verdict(provider))
                                 .map_err(|e| e.to_string())
                         }
                     } else {
@@ -56,7 +81,7 @@ impl DriverState {
                     match result {
                         Ok(()) => {
                             self.app.config_editor.rows = config_editor_rows();
-                            self.app.config_editor.status = Some(format!("✓ saved {path}"));
+                            self.app.config_editor.status = Some(config_saved_status(&path));
                         }
                         Err(e) => self.app.config_editor.status = Some(format!("✗ {e}")),
                     }
@@ -228,7 +253,7 @@ impl DriverState {
         }
         // The generic picker (sessions / checkpoints / models / tempers / assay / copy / duel…).
         if self.app.picker.open {
-            match key {
+            match self.app.picker.digit_shortcut(key) {
                 KeyKind::Esc => {
                     if self.app.picker.kind == Some(forge_tui::PickerKind::Models)
                         && self.app.models_drilled.is_some()
@@ -288,7 +313,7 @@ impl DriverState {
                 let note = if self.interrupt_turn() {
                     "⏹ interrupted — continuing with the next queued prompt"
                 } else {
-                    "⏹ interrupted — stopped responding"
+                    crate::cli::commands::run::INTERRUPTED_NOTE
                 };
                 self.app.note(note);
                 self.drain_queue().await;
@@ -331,6 +356,7 @@ impl DriverState {
                         &mut self.app,
                         line,
                         imgs,
+                        self.follow_up.steers(),
                     );
                 }
             } else {
@@ -366,12 +392,15 @@ impl DriverState {
                     open_models_provider(&self.session, &mut self.app, &row.id).await?;
                 } else if row.id.contains("::") && self.app.models_pin_mode {
                     let model_id = forge_provider::normalize_model_id(&row.id).into_owned();
+                    // PreModelSwitch hooks may refuse; the session says why.
                     if let Ok(mut s) = self.session.try_lock() {
-                        s.pin_model(Some(model_id.clone()));
+                        let _ = s.request_model_switch(Some(model_id.clone()), "sdk").await;
                     } else {
                         let s = self.session.clone();
                         let m = model_id.clone();
-                        tokio::spawn(async move { s.lock().await.pin_model(Some(m)) });
+                        tokio::spawn(async move {
+                            let _ = s.lock().await.request_model_switch(Some(m), "sdk").await;
+                        });
                     }
                     self.app.models_pin_mode = false;
                     self.app.models_drilled = None;
@@ -418,40 +447,43 @@ impl DriverState {
             }
             self.app.copy_candidates.clear();
         } else if kind == forge_tui::PickerKind::Duel {
-            if let Some((report, guards)) = self.duel_state.take() {
-                let repo_root =
-                    forge_core::duel::repo_root_of(&guards, std::path::Path::new(&self.cwd));
-                let repo_key = repo_root.display().to_string();
-                let winner_branch = row.id.clone();
-                let merge_note = match forge_core::duel::merge_winner(&repo_root, &winner_branch) {
-                    Ok(m) if m.conflicted_files.is_empty() => "merged cleanly".to_string(),
-                    Ok(m) => format!(
-                        "merged with conflicts in: {}",
-                        m.conflicted_files.join(", ")
-                    ),
-                    Err(e) => format!("merge failed: {e}"),
-                };
-                if let Ok(store) = crate::open_store() {
-                    for c in &report.candidates {
-                        let won = c.branch == winner_branch;
-                        let _ = store.record_duel_outcome(&repo_key, &c.model, won, &report.task);
-                    }
-                }
-                let winner_model = report
-                    .candidates
-                    .iter()
-                    .find(|c| c.branch == winner_branch)
-                    .map(|c| c.model.clone())
-                    .unwrap_or_else(|| "?".to_string());
-                self.app
-                    .note(&format!("⚔ duel winner: {winner_model} — {merge_note}"));
-                drop(guards);
+            if self.app.picker.last_alt {
+                self.turn_gen += 1;
+                self.turn_handle = start_duel_pr(
+                    &mut self.app,
+                    &mut self.duel_state,
+                    std::path::Path::new(&self.cwd),
+                    &self.done_tx,
+                    self.turn_gen,
+                    &mut self.busy,
+                    &mut self.busy_since,
+                    &row.id,
+                    Arc::clone(&self.pending_pr),
+                );
+            } else {
+                resolve_duel_pick(
+                    &mut self.app,
+                    &mut self.duel_state,
+                    std::path::Path::new(&self.cwd),
+                    &row.id,
+                );
             }
         } else if kind == forge_tui::PickerKind::Sessions && row.id.starts_with("observe:") {
             self.app
                 .note("⚠ observing a live MCP session isn't available from the daemon page");
-        } else {
-            picker_accept(kind, &row, &self.session, None, &mut self.app).await?;
+        } else if let Some(request) =
+            picker_accept(kind, &row, &self.session, None, &mut self.app).await?
+        {
+            self.turn_gen += 1;
+            self.turn_handle = Some(spawn_summarize_from(
+                request,
+                &self.session,
+                &self.done_tx,
+                self.turn_gen,
+                &mut self.app,
+                &mut self.busy,
+                &mut self.busy_since,
+            ));
         }
         Ok(())
     }
@@ -463,26 +495,21 @@ impl DriverState {
             return;
         }
         self.busy = false;
-        self.turn_handle = None;
+        self.turn_panic = match self.turn_handle.take() {
+            Some(handle) => join_panic_message(handle).await,
+            None => None,
+        };
         self.steer_tracker
             .turn_finished(&mut self.queued_prompts, &self.steer, &mut self.app);
         crate::alloc_policy::release_free_memory();
         if let Some(json) = self.app.view_snapshot_json() {
             self.session.lock().await.save_view_snapshot(&json);
         }
-        if let Some((report, guards)) = self.pending_duel.lock().unwrap().take() {
-            if report.candidates.is_empty() {
-                self.app.note("⚔ duel produced no usable candidates");
-            } else {
-                let rows = duel_picker_rows(&report);
-                self.app.picker.open_with(
-                    forge_tui::PickerKind::Duel,
-                    &format!("⚔ duel — pick the winner ({} candidates)", rows.len()),
-                    rows,
-                );
-                self.duel_state = Some((report, guards));
-            }
+        let finished_duel = self.pending_duel.lock().unwrap().take();
+        if let Some(result) = finished_duel {
+            open_duel_picker(&mut self.app, &mut self.duel_state, result);
         }
+        finish_duel_pr(&mut self.app, &mut self.duel_state, &self.pending_pr);
         if let Some(mut ls) = self.loop_state.take() {
             if ls.gen == g {
                 let last = {
@@ -546,6 +573,9 @@ impl DriverState {
             if gs.gen == g {
                 let cwd = std::path::Path::new(&self.cwd);
                 let next = advance_goal(&mut gs, &self.session, &mut self.app, cwd).await;
+                if let GoalNext::Relay(plan) = &next {
+                    self.launch_successor(plan).await;
+                }
                 let queue = &mut self.queued_prompts;
                 let steer = |app: &mut forge_tui::App| dequeue_prompt(queue, app);
                 if let Some(step) = launch_goal_step(
@@ -674,4 +704,24 @@ impl DriverState {
         }
         changed
     }
+}
+
+/// The turn's `DoneGuard` fires while the task is still unwinding, so give the task a moment to
+/// finish and report a panic. Aborts (interrupts) and normal returns yield `None`.
+async fn join_panic_message(handle: tokio::task::JoinHandle<()>) -> Option<String> {
+    let joined = if handle.is_finished() {
+        handle.await
+    } else {
+        tokio::time::timeout(std::time::Duration::from_millis(500), handle)
+            .await
+            .ok()?
+    };
+    let payload = joined.err()?.try_into_panic().ok()?;
+    Some(
+        payload
+            .downcast_ref::<&str>()
+            .map(|m| (*m).to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".to_string()),
+    )
 }

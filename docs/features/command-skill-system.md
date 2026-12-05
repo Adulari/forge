@@ -79,6 +79,15 @@ of them, and it unlocks the import/migration story (a separate but dependent lay
   demand at invocation.
 - *Precedence & namespacing* — project scope overrides user scope on name collision; a
   loaded definition records its source so the resolver and `forge commands` can show it.
+- *Project scope reaches the repository top* — the project scope is `.forge/commands/` and
+  `.forge/skills/` in the working directory **and each parent up to the repository top** (the
+  nearest ancestor holding `.git`, `forge_config::project_resource_dirs`), so a session started
+  in `repo/pkg/` sees `repo/.forge/commands`. The nearest directory wins a collision. Trust is
+  honoured: in a trusted working directory an untrusted parent contributes nothing; in an
+  untrusted one the parents are equally untrusted and load behind the same first-use
+  confirmation. Agent definitions (`.claude/agents`, `agents_dir`) walk the same directories, and
+  a subdirectory of a set-up repository no longer counts as un-initialized (no `/init` hint or
+  automatic setup turn). Project `config.toml` stays cwd-only.
 - *Listing* — `forge commands` (CLI) and `/help` (in chat) list available commands + skills
   with name, description, scope, and a collision marker.
 - *Autocomplete in the TUI* — typing `/` at the start of the input opens a fuzzy command
@@ -298,8 +307,9 @@ to empty; unmatched **required** tokens are caught at resolve time → `MissingA
 The readers must parse, without modification, the owner's existing files:
 
 - `~/.claude/commands/*.md` — same `---`-fenced YAML + body shape; CC's `$ARGUMENTS`,
-  `$1..$9` are honoured identically; CC frontmatter keys we don't use (`allowed-tools`,
-  `model`) are read leniently (kept where they map: `model`; ignored otherwise).
+  `$1..$9` are honoured identically; CC's invocation frontmatter is consumed (see
+  [Claude Code invocation frontmatter](#claude-code-invocation-frontmatter)); keys with no Forge
+  meaning (`hooks`, `shell`) are read leniently and ignored.
 - `~/.claude/skills/<name>/SKILL.md` — `name` + `description` frontmatter, markdown body,
   sibling resource files. CC's bundled scripts are **not** executed (non-goal); they're
   ignored or, if referenced, loaded as text.
@@ -308,6 +318,41 @@ The readers must parse, without modification, the owner's existing files:
 
 The **import/migration layer** (separate spec) uses these readers to translate CC assets
 into Forge scopes; nothing here writes to `~/.claude`.
+
+### Claude Code invocation frontmatter
+
+Commands and skills read these keys (`forge_skills::Invocation`), so an imported Claude Code
+definition behaves as it did there:
+
+| key | effect |
+| --- | --- |
+| `allowed-tools` | allow rules for the invoking turn only (`Bash(git log:*)`, `Read`, `Edit(src/**)`, `mcp__x__y`); a configured deny, the safety floor and `plan` mode still win, and a configured `ask` of equal specificity still prompts. Dropped for a project-scope definition in an untrusted project |
+| `disallowed-tools` | deny rules for the turn; a bare tool name also leaves it out of the tools the model sees |
+| `disable-model-invocation: true` | the skill is not in the model's `use_skill` listing and `use_skill` refuses it; `/name` still works |
+| `user-invocable: false` | the skill or command is not in the `/` palette and typing `/name` is refused; the model can still load a skill |
+| `argument-hint` | shown next to the name in the palette (else `<a> [b]` from the declared args) |
+| `arguments` | names for positional arguments, `$name` |
+| `context: fork` + `agent` | the invocation runs as one subagent of that type (default `general-purpose`); its text and the `model:` go to the subagent, the session keeps the typed line and the answer |
+| `paths` | listed next to the skill in `use_skill`, so the model loads it for matching files |
+| `effort` | the reasoning rung for the invoking turn (`low` … `max`) |
+
+A grant lasts for one turn: it is queued when the line is dispatched, installed when the turn
+starts, and removed when the turn ends (or at the start of the next one, if the turn was
+interrupted). A skill the model loads with `use_skill` grants for the rest of that turn.
+
+Template substitutions: `$ARGUMENTS`, `$ARGUMENTS[N]` (0-based), `$0`…`$9`, `$name`,
+`${CLAUDE_SKILL_DIR}`, `${CLAUDE_SESSION_ID}`, `${CLAUDE_PROJECT_DIR}`, `${CLAUDE_EFFORT}`
+(`${FORGE_*}` spellings too). Arguments split shell-style, so `"hello world" two` is two. Forge's
+own `$1` is the first argument; a body that uses `$0` or `$ARGUMENTS[N]` is read as 0-based, so
+there `$0` is the first. `\$1.00` stays literal.
+
+Dynamic context: ``!`cmd` `` (at the start of a line or after whitespace) and fenced ` ```! `
+blocks run before the model sees the text, and their output replaces them. They run only in a
+trusted project (`forge trust`; otherwise a note replaces each), only when the safety floor and deny
+rules allow them, and only when a rule allows them (the skill's own `allowed-tools` count), the
+temper allows them, or they are read-only (`git status`). A command that would need approval aborts
+the invocation with a hint, as does a command that fails (exit 1 from `grep`, `rg`, `diff` is a
+normal "no match"). Output is inserted once and never scanned again.
 
 ### Dispatch flow into `run_turn`
 
@@ -455,13 +500,26 @@ used by the local keyboard, the remote prompt path, the palette and the daemon d
 
 | Class | Commands |
 | --- | --- |
-| Immediate | `/btw` (`/side`), `/help`, `/keys`, `/sessions` (`/resume` with no id), `/board`, `/config`, `/clear`, `/remote`, `/anywhere`, `/thinking`, `/output`, `/image`, `/statusline`, `/voice` |
-| Queue | `/compact`, `/uncompact`, `/reground`, `/commit`, `/pr`, `/new`, `/mode`, `/model`, `/models`, `/effort`, `/subagents`, `/plan`, `/execute`, `/goal`, `/loop`, `/duel`, `/assay`, `/refine`, `/workflow`, `/heartbeat`, `/init`, `/dispatch`, `/mcp`, `/lattice`, `/replay`, `/export`, `/usage`, `/mesh`, `/copy`, `/remember`, `/memories`, `/self-mcp`, `/checkpoint`, file commands and skills |
+| Immediate | `/btw` (`/side`), `/help`, `/keys`, `/sessions` (`/resume` with no id), `/board`, `/config`, `/cls`, `/diff`, `/doctor`, `/remote`, `/anywhere`, `/thinking`, `/output`, `/image`, `/statusline`, `/voice`, `/rename` |
+| Queue | `/compact`, `/uncompact`, `/reground`, `/commit`, `/pr`, `/new` (`/clear`, `/reset`), `/context`, `/permissions`, `/add-dir`, `/mcp reconnect`, `/mode`, `/model`, `/models`, `/effort`, `/subagents`, `/plan`, `/execute`, `/goal`, `/loop`, `/duel`, `/assay`, `/refine`, `/workflow`, `/heartbeat`, `/init`, `/dispatch`, `/mcp`, `/lattice`, `/replay`, `/export`, `/usage`, `/mesh`, `/copy`, `/remember`, `/memories`, `/self-mcp`, `/checkpoint`, file commands and skills |
 | Refuse | `/resume <id>`, `/undo`, `/checkpoints`, `/claude`, `/quit` |
 
 `/usage`, `/replay`, `/export`, `/model` and `/effort` look read-only but await the session lock, so
-they are Queue, not Immediate. An unknown `/name` (no builtin, command or skill) still just prints
-`unknown command` immediately.
+they are Queue, not Immediate. An unknown `/name` (no builtin, command or skill) just prints
+`unknown command` immediately, and so does a command or skill typed mid-turn (`finish or Esc the
+current turn first`): resolving the line reads the catalog only, never the session
+(`dispatch_catalog`).
+
+The rule behind the classes is that **nothing on the render loop may await the session lock while
+a turn runs.** The turn holds it for its whole length, so a loop that waits for it stops drawing
+and reading keys (not even Esc), and deadlocks for good if the turn then asks the UI a question or
+for a permission: the turn waits for the UI, the UI for the lock. Work that must run beside a turn
+uses a handle that does not need the lock instead: `/btw` the detached `BtwAsker`, `/rename` the
+session store and id from that same asker (the write runs on a blocking thread and posts its result
+to the chat's deferred inbox), a phone's image attach `with_session` (runs when the lock is free,
+else right after the turn, before anything queued later). Regression tests hold the session lock
+the way a turn does and type these inputs (`driver::tests::*_during_a_turn_*`), and
+`tui_unknown_command_and_rename_mid_turn_leave_the_ui_responsive` does the same over a real PTY.
 
 ## 6. Definition of done
 

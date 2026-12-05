@@ -26,6 +26,16 @@ const COMPACT_FRAMING_TOKENS: usize = 600;
 /// What a part's wrapper tags and instructions cost, taken off the part's room.
 const PART_WRAPPER_TOKENS: usize = 100;
 
+/// What [`Session::install_fold`] puts in place of the first `split` messages.
+pub(crate) struct FoldInstall<'a> {
+    pub split: usize,
+    pub summary: &'a str,
+    pub before: usize,
+    pub auto: bool,
+    pub note: Option<&'a str>,
+    pub restore_files: bool,
+}
+
 /// How a summarizer call failed.
 enum SummarizerFailure {
     Provider(forge_provider::ProviderError),
@@ -57,6 +67,16 @@ async fn call_summarizer(
     idle: std::time::Duration,
     timeout: std::time::Duration,
 ) -> Result<forge_provider::ModelResponse, SummarizerFailure> {
+    // Summarizing a multi-million-token transcript on a model that prefills silently needs the same
+    // first-event and overall allowance as a normal turn, or the compaction that makes room dies
+    // as "stalled" before the provider has read the prompt.
+    let prefill_tokens = ((system.len() + payload.len()) / 3) as u64;
+    let first_event = crate::first_event_deadline(model, idle, idle.as_secs(), prefill_tokens);
+    let timeout = if first_event > idle {
+        timeout.max(first_event.saturating_mul(2))
+    } else {
+        timeout
+    };
     let messages = [Message::system(system), Message::user(payload)];
     let activity = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let activity_for_sink = std::sync::Arc::clone(&activity);
@@ -69,7 +89,7 @@ async fn call_summarizer(
     let completion = provider.complete_with(model, &messages, &[], options, &mut sink);
     match tokio::time::timeout(
         timeout,
-        stream_with_idle_timeout(completion, &activity, None, idle),
+        stream_with_first_event_timeout(completion, &activity, None, idle, first_event),
     )
     .await
     {
@@ -145,6 +165,24 @@ impl Session {
         auto: bool,
         model: Option<&str>,
     ) -> Result<(usize, usize), CoreError> {
+        let started = std::time::Instant::now();
+        let result = self.compact_for_inner(auto, model).await;
+        match &result {
+            Ok((before, after)) if before != after => forge_reporting::event(
+                "compaction",
+                Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
+            ),
+            Ok(_) => {}
+            Err(error) => crate::error_report::report_compaction_error(error),
+        }
+        result
+    }
+
+    async fn compact_for_inner(
+        &mut self,
+        auto: bool,
+        model: Option<&str>,
+    ) -> Result<(usize, usize), CoreError> {
         // Taken first so a no-op compaction cannot leave it armed for an unrelated later one.
         let directive = self.compact_directive.take();
         let before = self.transcript.len();
@@ -161,7 +199,8 @@ impl Session {
         )
         .await;
         let trigger = self.effective_compaction_trigger(model);
-        let budget = CompactionBudget::for_trigger(trigger, self.pinned_tokens());
+        let budget = CompactionBudget::for_trigger(trigger, self.pinned_tokens())
+            .with_summary_cap(self.summary_cap());
         tracing::debug!(?budget, auto, "compaction budget");
         let tail_budget = usize::try_from(self.estimated_transcript_tokens() / 4)
             .unwrap_or(usize::MAX)
@@ -178,7 +217,112 @@ impl Session {
         // The stored rows hold each tool result as the model first saw it; the in-memory copy has
         // had its older results cut to a head by the prune pass.
         let source = self.store.compaction_source(&self.id).unwrap_or_default();
-        let folded = fold_inputs(&self.transcript[..split], &source.tool_results);
+        let mut folded = fold_inputs(&self.transcript[..split], &source.tool_results);
+        // The store folds exactly the rows before the kept tail, so its view of that range is what
+        // recall can read afterwards.
+        let kept_tail = self.transcript.len() - split;
+        if let Ok(rows) = self.store.fold_preview(&self.id, kept_tail) {
+            folded.new_episodes = crate::compaction_episodes::episodes_from_fold(&rows);
+        }
+        let (model, summary) = match self.fold_summary(&folded, directive, &budget).await {
+            Ok(written) => written,
+            Err(error) => {
+                self.abandon_compaction(before);
+                return Err(error);
+            }
+        };
+
+        let note = format!("compacted {before} messages → {{after}} (summary via {model})");
+        self.install_fold(
+            FoldInstall {
+                split,
+                summary: &summary,
+                before,
+                auto,
+                note: Some(&note),
+                restore_files: true,
+            },
+            &budget,
+        )
+        .await
+    }
+
+    /// Replace the first `split` messages with `summary`, persist the fold and rebuild everything
+    /// a compaction invalidates. Shared by the model-written summary and the checkpoint fold
+    /// (`compaction_checkpoint.rs`). `note` is the scrollback line, `{after}` standing for the message count left (none: the caller says it);
+    /// `restore_files` puts the recently used files back after the fold.
+    pub(crate) async fn install_fold(
+        &mut self,
+        fold: FoldInstall<'_>,
+        budget: &CompactionBudget,
+    ) -> Result<(usize, usize), CoreError> {
+        let FoldInstall {
+            split,
+            summary,
+            before,
+            auto,
+            note,
+            restore_files,
+        } = fold;
+        let kept_tail = self.transcript.len() - split;
+        let mut compacted = Vec::with_capacity(kept_tail + 1);
+        compacted.push(Message::system(format!("{SUMMARY_PREFIX}\n{summary}")));
+        // The store must keep exactly these rows: the round-aligned tail, not a fixed count.
+        compacted.extend(self.transcript.split_off(split));
+        self.transcript = compacted;
+        self.note_transcript_folded(split);
+        // The summarised blocks are gone, so the next edit to a file reports from scratch.
+        self.lsp_baselines.clear();
+
+        // Persist: soft-delete the summarised messages and store the summary so a resumed
+        // session rehydrates the compacted view instead of the full uncompacted transcript.
+        let _ = self
+            .store
+            .compact_session_store(&self.id, summary, kept_tail);
+        self.ledger.note_compaction();
+
+        let after = self.transcript.len();
+        self.presenter
+            .emit(PresenterEvent::CompactionFinished { before, after });
+        if let Some(note) = note {
+            self.presenter.emit(PresenterEvent::Warning(
+                note.replace("{after}", &after.to_string()),
+            ));
+        }
+        // PostCompact lifecycle hook: fires after the summary is folded in (Forge extension beyond
+        // CC, which only has PreCompact).
+        self.fire_lifecycle(
+            forge_config::HookEvent::PostCompact,
+            serde_json::json!({ "before": before, "after": after,
+                "trigger": if auto { "auto" } else { "manual" } }),
+        )
+        .await;
+        self.history_epoch += 1;
+        self.cache.note_compaction();
+        // The bridge process is respawned from the compacted transcript, so what it last reported
+        // describes a context that no longer exists.
+        self.bridge_context_tokens = 0;
+        // Every task still open just lost the part of the conversation that explains it. The
+        // staleness tracker remembers that, so if one of them then stops moving the escalation can
+        // say why the model cannot work out what it meant (task_staleness.rs).
+        self.stale_tasks.note_compaction();
+        self.rehydrate_after_compaction(budget, restore_files).await;
+        self.settle_after_compaction(budget);
+        // Claude Code starts the compacted conversation with `SessionStart` (`source: compact`).
+        self.fire_session_start(Some(crate::hooks_session::SessionSource::Compact))
+            .await;
+        Ok((before, after))
+    }
+
+    /// The summary text for `folded`: the model's part, held to `budget`, then the user's own
+    /// words verbatim. Returns the model that wrote it and the text. `directive` is the user's
+    /// focus, if any; the size directive is added when the budget scales the summary down.
+    pub(crate) async fn fold_summary(
+        &mut self,
+        folded: &FoldedInput,
+        directive: Option<String>,
+        budget: &CompactionBudget,
+    ) -> Result<(String, String), CoreError> {
         let directive = match (directive, budget.summary_is_scaled()) {
             (Some(focus), true) => Some(format!(
                 "{focus}\n\n{}",
@@ -187,16 +331,9 @@ impl Session {
             (None, true) => Some(size_directive(budget.summary_tokens)),
             (directive, false) => directive,
         };
-        let written = self
-            .write_summary(&folded, directive.as_deref(), &budget)
-            .await;
-        let (model, body) = match written {
-            Ok(written) => written,
-            Err(error) => {
-                self.abandon_compaction(before);
-                return Err(error);
-            }
-        };
+        let (model, body) = self
+            .write_summary(folded, directive.as_deref(), budget)
+            .await?;
         let body = if tokens::count_message(&body) > budget.summary_hard_cap() {
             tracing::debug!(
                 tokens = tokens::count_message(&body),
@@ -213,64 +350,38 @@ impl Session {
             budget.verbatim_tokens,
             budget.verbatim_older_chars(),
         );
-        let summary = if block.is_empty() {
-            body.trim().to_string()
-        } else {
-            format!("{}\n\n{block}", body.trim())
-        };
-
-        let mut compacted = Vec::with_capacity(COMPACT_KEEP_RECENT + 1);
-        compacted.push(Message::system(format!("{SUMMARY_PREFIX}\n{summary}")));
-        // The store must keep exactly these rows: the round-aligned tail, not a fixed count.
-        let kept_tail = self.transcript.len() - split;
-        compacted.extend(self.transcript.split_off(split));
-        self.transcript = compacted;
-        // The summarised blocks are gone, so the next edit to a file reports from scratch.
-        self.lsp_baselines.clear();
-
-        // Persist: soft-delete the summarised messages and store the summary so a resumed
-        // session rehydrates the compacted view instead of the full uncompacted transcript.
-        let _ = self
-            .store
-            .compact_session_store(&self.id, &summary, kept_tail);
-        self.progress.note_compaction();
-
-        let after = self.transcript.len();
-        self.presenter
-            .emit(PresenterEvent::CompactionFinished { before, after });
-        self.presenter.emit(PresenterEvent::Warning(format!(
-            "compacted {before} messages → {after} (summary via {model})"
-        )));
-        // PostCompact lifecycle hook: fires after the summary is folded in (Forge extension beyond
-        // CC, which only has PreCompact).
-        self.fire_lifecycle(
-            forge_config::HookEvent::PostCompact,
-            serde_json::json!({ "before": before, "after": after }),
-        )
-        .await;
-        self.history_epoch += 1;
-        self.cache.note_compaction();
-        // The bridge process is respawned from the compacted transcript, so what it last reported
-        // describes a context that no longer exists.
-        self.bridge_context_tokens = 0;
-        // Every task still open just lost the part of the conversation that explains it. The
-        // staleness tracker remembers that, so if one of them then stops moving the escalation can
-        // say why the model cannot work out what it meant (task_staleness.rs).
-        self.stale_tasks.note_compaction();
-        self.rehydrate_after_compaction(&budget).await;
-        self.settle_after_compaction(&budget);
-        Ok((before, after))
+        let episodes = crate::compaction_episodes::render_episodes(
+            &folded.previous_episodes,
+            &folded.new_episodes,
+        );
+        let mut summary = body.trim().to_string();
+        for section in [episodes, block] {
+            if !section.is_empty() {
+                summary.push_str("\n\n");
+                summary.push_str(&section);
+            }
+        }
+        Ok((model, summary))
     }
 
     /// Put back what the summary cannot carry: the task list as it stands now, the memories most
     /// relevant to the work that is left, and the text of the files the session was working on.
-    /// The project instructions need nothing: the pinned block never left the request.
-    async fn rehydrate_after_compaction(&mut self, budget: &CompactionBudget) {
+    /// The project instructions need nothing: the pinned block never left the request. Directory
+    /// and path-scoped instruction files rode on tool results the summary folded away, so the next
+    /// read or edit that touches them delivers them again.
+    async fn rehydrate_after_compaction(&mut self, budget: &CompactionBudget, restore_files: bool) {
         self.refresh_pinned_tasks();
+        if let Err(error) = self.push_task_snapshot_if_changed() {
+            tracing::warn!(%error, "could not record the task list after compaction");
+        }
+        self.instruction_scope = Default::default();
         let query = self.recall_query(&self.latest_user_request());
         self.recall_pinned_memories(&query).await;
         // Before the files go back, so they get what is left rather than what was there.
         self.enforce_post_compact_headroom(budget.trigger);
+        if !restore_files {
+            return;
+        }
         if let Err(error) = self.restore_recent_files(budget) {
             tracing::warn!(%error, "could not record the files restored after compaction");
         }

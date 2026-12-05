@@ -13,6 +13,7 @@ use forge_anywhere_protocol::bridge::{
     WebSocketFrameKind,
 };
 use forge_anywhere_protocol::envelope::{HEADER_LEN, SIGNATURE_LEN, TAG_LEN};
+use forge_anywhere_protocol::wire::{self, Wire};
 use forge_anywhere_protocol::{
     CommandAcknowledgement, CommandErrorCode, CommandId, CommandResult, Envelope, EnvelopeKind,
     EnvelopeMetadata, QueuedCommandList, QueuedCommandMetadata, RecipientKind,
@@ -37,14 +38,13 @@ use super::{
 /// build offloads at its own threshold, and rejecting its frames here would break it for no gain.
 const MAX_INLINE_BODY: usize = 256 * 1024;
 
-/// What this host SENDS inline before offloading to a blob, which must be far smaller than the
-/// acceptance limit above because bodies do not travel as bytes: `body`/`bytes` are `Vec<u8>`
-/// inside a `serde_json` payload, so every byte becomes a decimal literal plus a comma —
-/// measured at 3.57x for random bytes. The relay caps an envelope at 300 KiB
-/// (`MAX_RELAY_ENVELOPE_BYTES` in forge-anywhere-service) and answers anything larger with
-/// `relay_frame_too_large`, so sending at the 256 KiB acceptance limit guaranteed rejection while
-/// offload did not engage until that same 256 KiB. Everything in between simply failed.
-const MAX_OUTBOUND_INLINE_BODY: usize = 64 * 1024;
+/// What this host SENDS inline before offloading to a blob is [`Wire::max_outbound_inline`]: far
+/// smaller than the acceptance limit above under wire v1, because there every byte becomes a
+/// decimal literal plus a comma (3.57x for random bytes) and the relay caps an envelope at 300 KiB
+/// (`MAX_RELAY_ENVELOPE_BYTES` in forge-anywhere-service). Wire v2's base64url (1.33x) lets a peer
+/// that negotiated it keep three times as much inline.
+#[cfg(test)]
+const MAX_OUTBOUND_INLINE_BODY: usize = forge_anywhere_protocol::wire::MAX_OUTBOUND_INLINE_V1;
 const MAX_BLOB_BYTES: u64 = 32 * 1024 * 1024;
 
 /// The relay service (`forge-anywhere-service/src/relay_blob.rs` `MIN_RELAY_BLOB_BYTES`) rejects
@@ -156,6 +156,8 @@ struct DurableCommandClient<'a> {
     access_token: &'a str,
     host_id: &'a str,
     worker_id: &'a str,
+    /// A test pins `[anywhere] allow_ship_over_relay`; production reads the config per command.
+    allow_ship_override: Option<bool>,
 }
 
 struct VerifiedBlob {
@@ -200,7 +202,7 @@ struct Identity {
 mod inbound_sequence;
 mod outbound_sequence;
 use inbound_sequence::{
-    accept_inbound_envelopes, validate_inbound_metadata, validate_inbound_routing,
+    accept_inbound_envelopes, validate_inbound_metadata, validate_inbound_routing, ReplayedSequence,
 };
 use outbound_sequence::reserve_outbound;
 
@@ -367,6 +369,7 @@ async fn poll_durable_commands(local_base_url: &str, worker_id: &str) -> Result<
         access_token: &access_token,
         host_id: &host_id,
         worker_id,
+        allow_ship_override: None,
     }
     .poll()
     .await
@@ -474,7 +477,10 @@ async fn connect_once(local_base_url: &str) -> Result<()> {
                             }
                         }
                         let handled = match handled {
-                            Err(error) if error.is::<UnknownSenderDevice>() => {
+                            Err(error)
+                                if error.is::<UnknownSenderDevice>()
+                                    || error.is::<ReplayedSequence>() =>
+                            {
                                 eprintln!("⚠ Forge Anywhere discarded an envelope: {error:#}");
                                 None
                             }
@@ -512,6 +518,7 @@ async fn connect_once(local_base_url: &str) -> Result<()> {
                     pending.sender_device_id,
                     pending.request.request_id,
                     response,
+                    pending.wire,
                     &mut relay_write,
                 ).await?;
             }
@@ -534,18 +541,20 @@ async fn connect_once(local_base_url: &str) -> Result<()> {
                 let Some(event) = event else {
                     bail!("local WebSocket event channel closed");
                 };
-                    let (stream_id, owner_device_id, kind, bytes, text) = match event {
+                    let (stream_id, owner_device_id, kind, bytes, text, wire) = match event {
                         LocalSocketEvent::Data { stream_id, owner_device_id, bytes, text } => {
-                            (stream_id, owner_device_id, WebSocketFrameKind::Data, bytes, text)
+                            let wire = streams.get(&stream_id).map_or(Wire::V1, |handle| handle.wire);
+                            (stream_id, owner_device_id, WebSocketFrameKind::Data, bytes, text, wire)
                         }
                         LocalSocketEvent::Closed { stream_id, owner_device_id } => {
-                            streams.remove(&stream_id);
+                            let wire = streams.remove(&stream_id).map_or(Wire::V1, |handle| handle.wire);
                             (
                                 stream_id,
                                 owner_device_id,
                                 WebSocketFrameKind::Close,
                                 Vec::new(),
                                 false,
+                                wire,
                             )
                         }
                     };
@@ -557,7 +566,7 @@ async fn connect_once(local_base_url: &str) -> Result<()> {
                         bytes,
                     bytes_blob: None,
                 };
-                if frame.bytes.len() > MAX_OUTBOUND_INLINE_BODY {
+                if frame.bytes.len() > wire.max_outbound_inline() {
                     let reference = upload_blob(
                         &store,
                         &blobs,
@@ -567,7 +576,7 @@ async fn connect_once(local_base_url: &str) -> Result<()> {
                     frame.bytes.clear();
                     frame.bytes_blob = Some(reference);
                 }
-                let plaintext = serde_json::to_vec(&frame).context("encode local WebSocket frame")?;
+                let plaintext = wire::encode_frame(&frame, wire).context("encode local WebSocket frame")?;
                 let encoded = seal_outbound(
                     &store,
                     EnvelopeKind::WebSocketFrame,
@@ -673,7 +682,14 @@ impl DurableCommandClient<'_> {
 
         let result = match decode_command_request(&verified.plaintext) {
             Ok(request) => match validate_command_request(&request) {
-                Ok(()) => match dispatch_http_inner(self.local_base_url, &request).await {
+                Ok(()) => match dispatch_http_with_policy(
+                    self.local_base_url,
+                    &request,
+                    self.allow_ship_override
+                        .unwrap_or_else(|| ship_over_relay_enabled(request.route)),
+                )
+                .await
+                {
                     Ok(response) => command_result_for_status(response.status),
                     Err(_) => CommandResult::Error {
                         code: CommandErrorCode::HostUnavailable,
@@ -833,6 +849,8 @@ where
 
     match envelope.metadata.kind {
         EnvelopeKind::BridgeRequest => {
+            // Answer in the newest encoding the controller said it reads; an old app says nothing.
+            let wire = Wire::negotiate(wire::advertised(&plaintext));
             let mut request: BridgeRequest = match serde_json::from_slice(&plaintext) {
                 Ok(request) => request,
                 Err(error) => {
@@ -859,6 +877,7 @@ where
                             501,
                             "this Forge host does not support that request yet — update Forge on the host",
                         ),
+                        wire,
                         relay_write,
                     )
                     .await?;
@@ -896,12 +915,14 @@ where
                     request,
                     sender_device_id,
                     consumed_blob_id,
+                    wire,
                 }));
             }
             let response = open_stream(
                 local_base_url,
                 &request,
                 sender_device_id,
+                wire,
                 streams,
                 local_events,
             )
@@ -915,6 +936,7 @@ where
                 sender_device_id,
                 request.request_id,
                 response,
+                wire,
                 relay_write,
             )
             .await?;
@@ -1005,6 +1027,7 @@ where
 fn unsupported_request_id(plaintext: &[u8]) -> Option<[u8; 16]> {
     #[derive(Deserialize)]
     struct RequestIdOnly {
+        #[serde(deserialize_with = "wire::fixed::deserialize")]
         request_id: [u8; 16],
     }
     serde_json::from_slice::<RequestIdOnly>(plaintext)
@@ -1017,6 +1040,8 @@ struct PendingDispatch {
     request: BridgeRequest,
     sender_device_id: [u8; 16],
     consumed_blob_id: Option<[u8; 16]>,
+    /// The encoding the controller advertised it reads, for this request's response.
+    wire: Wire,
 }
 
 async fn send_bridge_response<S>(
@@ -1025,12 +1050,13 @@ async fn send_bridge_response<S>(
     sender_device_id: [u8; 16],
     request_id: [u8; 16],
     mut response: BridgeResponse,
+    wire: Wire,
     relay_write: &mut S,
 ) -> Result<()>
 where
     S: futures::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
 {
-    if response.body.len() > MAX_OUTBOUND_INLINE_BODY {
+    if response.body.len() > wire.max_outbound_inline() {
         match upload_blob(store, blobs, sender_device_id, &response.body).await {
             Ok(reference) => {
                 response.body.clear();
@@ -1049,7 +1075,7 @@ where
             }
         }
     }
-    let plaintext = serde_json::to_vec(&response).context("encode bridge response")?;
+    let plaintext = wire::encode_response(&response, wire).context("encode bridge response")?;
     let encoded = seal_outbound(
         store,
         EnvelopeKind::BridgeResponse,
@@ -1503,6 +1529,30 @@ async fn dispatch_http_inner(
     local_base_url: &str,
     request: &BridgeRequest,
 ) -> Result<BridgeResponse> {
+    dispatch_http_with_policy(
+        local_base_url,
+        request,
+        ship_over_relay_enabled(request.route),
+    )
+    .await
+}
+
+/// `[anywhere] allow_ship_over_relay`, read per request so flipping it takes effect without a
+/// restart. Only consulted for the routes that need it.
+fn ship_over_relay_enabled(route: RouteId) -> bool {
+    needs_ship_opt_in(route)
+        && forge_config::load()
+            .map(|config| config.anywhere.allow_ship_over_relay)
+            .unwrap_or(false)
+}
+
+/// `allow_ship` is the host's `[anywhere] allow_ship_over_relay`, passed in so a test can run
+/// both settings without touching the process environment.
+async fn dispatch_http_with_policy(
+    local_base_url: &str,
+    request: &BridgeRequest,
+    allow_ship: bool,
+) -> Result<BridgeResponse> {
     if request.route == RouteId::Health {
         return Ok(BridgeResponse {
             request_id: request.request_id,
@@ -1518,13 +1568,16 @@ async fn dispatch_http_inner(
     if supplied_method != target.method {
         bail!("bridge method does not match its allowlisted route");
     }
+    if needs_ship_opt_in(request.route) && !allow_ship {
+        return Ok(ship_opt_in_refusal(request.request_id));
+    }
     let mut url = Url::parse(local_base_url).context("parse local daemon URL")?;
     let base_path = url.path().trim_end_matches('/');
     url.set_path(&format!("{base_path}{}", target.path));
     url.set_query(target.query.as_deref());
 
     let client = Client::builder()
-        .timeout(Duration::from_secs(60))
+        .timeout(local_call_timeout(request.route))
         .build()
         .context("build local bridge client")?;
     let mut outgoing = client
@@ -1538,6 +1591,7 @@ async fn dispatch_http_inner(
             outgoing = outgoing.header(name, value);
         }
     }
+    outgoing = outgoing.header(super::RELAY_REQUEST_HEADER, "1");
     let response = outgoing.send().await.context("call local Forge daemon")?;
     let status = response.status().as_u16();
     let headers = response
@@ -1577,6 +1631,11 @@ struct RouteTarget {
 
 mod routing;
 use routing::*;
+
+#[cfg(test)]
+mod ship_relay_tests;
+#[cfg(test)]
+mod wire_tests;
 
 fn bridge_error(request_id: [u8; 16], status: u16, message: &str) -> BridgeResponse {
     BridgeResponse {

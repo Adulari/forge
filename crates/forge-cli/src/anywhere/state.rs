@@ -1,5 +1,6 @@
 //! Durable local Anywhere state and crash-safe persistence.
 
+use super::key_blob::{KeyBlob, KeyBlobMismatch, KEY_BLOB_VERSION};
 use super::*;
 
 pub(crate) const STATE_VERSION: u8 = 1;
@@ -234,7 +235,26 @@ impl CommandStateStore {
     }
 }
 
-#[derive(Serialize, Deserialize, Default)]
+thread_local! {
+    static STATE_LOCK_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct StateLockMark;
+
+impl StateLockMark {
+    fn set() -> Self {
+        STATE_LOCK_HELD.with(|held| held.set(true));
+        Self
+    }
+}
+
+impl Drop for StateLockMark {
+    fn drop(&mut self) {
+        STATE_LOCK_HELD.with(|held| held.set(false));
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub(crate) struct LocalState {
     pub(crate) version: u8,
     pub(crate) account_id: Option<String>,
@@ -331,6 +351,10 @@ pub(crate) enum CommandJournalState {
 }
 
 impl LocalState {
+    fn has_key_material(&self) -> bool {
+        !KeyBlob::from_state(self).is_empty()
+    }
+
     pub(crate) fn is_logged_in(&self) -> bool {
         self.refresh_token.is_some()
     }
@@ -340,6 +364,13 @@ impl LocalState {
         self.refresh_token = None;
         self.access_expires_at_ms = None;
     }
+}
+
+/// Whether this machine is signed in to Forge Anywhere (a refresh token is stored).
+pub(crate) fn signed_in() -> bool {
+    StateStore::platform()
+        .and_then(|store| store.load())
+        .is_ok_and(|state| state.is_logged_in())
 }
 
 /// State-file operations lock and fsync; on a multi-thread runtime hand the worker back to tokio
@@ -370,13 +401,66 @@ impl StateStore {
     }
 
     pub(crate) fn load(&self) -> Result<LocalState> {
+        match self.load_inner(false) {
+            // A save stores the keys and then installs the file, so a lock-free read can land
+            // between the two. Under the lock no save is in flight, so a blob still ahead of the
+            // file is a save that was cut off: it is rolled forward and the file repaired.
+            Err(error)
+                if error.is::<KeyBlobMismatch>() && !STATE_LOCK_HELD.with(std::cell::Cell::get) =>
+            {
+                self.with_exclusive_lock(|| {
+                    let (state, rolled_forward) = self.load_inner(false)?;
+                    if rolled_forward {
+                        self.save(&state)?;
+                    }
+                    Ok(state)
+                })
+            }
+            result => result.map(|(state, _)| state),
+        }
+    }
+
+    /// Like [`load`](Self::load) but a key blob that does not belong to the state file yields the
+    /// state without any keys instead of an error. For sign-in and sign-out, which replace or
+    /// ignore the old keys and must stay possible when they cannot be read.
+    pub(crate) fn load_lenient(&self) -> Result<LocalState> {
+        match self.load() {
+            Err(error) if error.is::<KeyBlobMismatch>() => {
+                self.load_inner(true).map(|(state, _)| state)
+            }
+            result => result,
+        }
+    }
+
+    /// [`update`](Self::update) over [`load_lenient`](Self::load_lenient).
+    pub(crate) fn update_lenient<F>(&self, update: F) -> Result<LocalState>
+    where
+        F: FnOnce(&mut LocalState) -> Result<()>,
+    {
+        self.with_exclusive_lock(|| {
+            let mut state = match self.load() {
+                Err(error) if error.is::<KeyBlobMismatch>() => self.load_inner(true)?.0,
+                result => result?,
+            };
+            update(&mut state)?;
+            self.save(&state)?;
+            Ok(state)
+        })
+    }
+
+    /// Reads the state file and joins it with its keys. `skip_keys` leaves them out. The flag in
+    /// the result says the keys were one epoch ahead of the file and the state was rolled forward.
+    fn load_inner(&self, skip_keys: bool) -> Result<(LocalState, bool)> {
         let text = match std::fs::read_to_string(&self.path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(LocalState {
-                    version: STATE_VERSION,
-                    ..LocalState::default()
-                });
+                return Ok((
+                    LocalState {
+                        version: STATE_VERSION,
+                        ..LocalState::default()
+                    },
+                    false,
+                ));
             }
             Err(error) => return Err(error).context("read Forge Anywhere state"),
         };
@@ -388,10 +472,111 @@ impl StateStore {
                 state.version
             );
         }
+        let mut rolled_forward = false;
+        if !skip_keys && !state.has_key_material() {
+            let may_roll_forward = STATE_LOCK_HELD.with(std::cell::Cell::get);
+            if let Some(blob) = self.load_key_blob(&state, may_roll_forward)? {
+                if blob.version >= KEY_BLOB_VERSION && blob.key_epoch != state.key_epoch {
+                    state.key_epoch = blob.key_epoch;
+                    rolled_forward = true;
+                }
+                blob.apply(&mut state);
+            }
+        }
         if let (Some(epoch), Some(key)) = (state.key_epoch, state.account_data_key.clone()) {
             state.data_key_epochs.entry(epoch).or_insert(key);
         }
-        Ok(state)
+        Ok((state, rolled_forward))
+    }
+
+    fn key_slot(&self) -> String {
+        let digest = Sha256::digest(self.path.to_string_lossy().as_bytes());
+        format!("anywhere-keys:{}", hex::encode(&digest[..8]))
+    }
+
+    /// Every parseable copy of the key blob, read past the process-local cache: the file's
+    /// `key_epoch` and the keys come from different stores, and another process may have moved
+    /// both since this one last looked.
+    fn key_blob_copies(&self) -> Vec<KeyBlob> {
+        forge_config::secret_store::get_each(&self.key_slot())
+            .iter()
+            .filter_map(|raw| serde_json::from_str(raw).ok())
+            .collect()
+    }
+
+    /// The key blob saved for the device and epoch `state` names. A store this process cannot
+    /// reach may hold an older or newer copy, so the copy has to match; none matching is an error,
+    /// never a guess. Blobs from before the binding existed are taken when nothing better does.
+    fn load_key_blob(&self, state: &LocalState, may_roll_forward: bool) -> Result<Option<KeyBlob>> {
+        let mut copies = self.key_blob_copies();
+        if copies.is_empty() {
+            return Ok(None);
+        }
+        let chosen = copies
+            .iter()
+            .position(|blob| blob.belongs_to(state))
+            .or_else(|| copies.iter().position(|blob| blob.is_legacy_for(state)))
+            .or_else(|| {
+                may_roll_forward
+                    .then(|| copies.iter().position(|blob| blob.is_ahead_of(state)))
+                    .flatten()
+            });
+        match chosen {
+            Some(index) => Ok(Some(copies.swap_remove(index))),
+            None => {
+                let held = copies
+                    .iter()
+                    .map(|blob| {
+                        format!(
+                            "device {} epoch {}",
+                            blob.device_id.as_deref().unwrap_or("?"),
+                            blob.key_epoch.map_or("?".to_string(), |e| e.to_string())
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                Err(anyhow::Error::new(KeyBlobMismatch(format!(
+                    "the Anywhere keys in the secret store ({held}) do not belong to this state (device {} epoch {}); refusing to use keys from another \
+                     device or epoch. To recover, run `forge anywhere logout` and then \
+                     `forge anywhere login`; synced data stays in your account",
+                    state.device_id.as_deref().unwrap_or("?"),
+                    state.key_epoch.map_or("?".to_string(), |e| e.to_string())
+                ))))
+            }
+        }
+    }
+
+    /// Moves the Account Data Key epochs and the device private keys out of the plaintext state
+    /// file into the secret store (OS keyring first, encrypted file second). Idempotent, and a
+    /// no-op for a state file that no longer holds them. Falls back to leaving them in the file.
+    pub(crate) fn migrate_keys_to_secret_store(&self) -> Result<()> {
+        if !self.path.exists() {
+            return Ok(());
+        }
+        self.with_exclusive_lock(|| {
+            let state = self.load()?;
+            if state.has_key_material()
+                && (self.file_holds_keys()? || !self.key_blob_is_current(&state))
+            {
+                self.save(&state)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Whether the secret store already holds a bound copy of this state's keys. Copies from
+    /// before the binding carry no device or epoch, so they are rewritten once.
+    fn key_blob_is_current(&self, state: &LocalState) -> bool {
+        self.key_blob_copies()
+            .iter()
+            .any(|blob| blob.belongs_to(state))
+    }
+
+    fn file_holds_keys(&self) -> Result<bool> {
+        let text = std::fs::read_to_string(&self.path).context("read Forge Anywhere state")?;
+        let on_disk: LocalState =
+            serde_json::from_str(&text).context("parse Forge Anywhere state")?;
+        Ok(on_disk.has_key_material())
     }
 
     pub(crate) fn save(&self, state: &LocalState) -> Result<()> {
@@ -414,6 +599,8 @@ impl StateStore {
         let mut file = options
             .open(&temp)
             .context("create temporary Forge Anywhere state")?;
+        let stripped = self.strip_secret_keys(state);
+        let state = stripped.as_ref().unwrap_or(state);
         let bytes = serde_json::to_vec_pretty(state).context("serialize Forge Anywhere state")?;
         file.write_all(&bytes)
             .context("write Forge Anywhere state")?;
@@ -424,6 +611,32 @@ impl StateStore {
         guard.disarm();
         set_owner_file_permissions(&self.path)?;
         sync_directory(parent).context("sync Forge Anywhere state directory")
+    }
+
+    /// Stores the key material in the secret store and returns a copy of `state` without it, or
+    /// `None` when the keys must stay in the file (nothing to move, or the store is unavailable).
+    fn strip_secret_keys(&self, state: &LocalState) -> Option<LocalState> {
+        let blob = KeyBlob::from_state(state);
+        if blob.is_empty() {
+            return None;
+        }
+        let slot = self.key_slot();
+        let raw = serde_json::to_string(&blob).ok()?;
+        let stored = forge_config::secret_store::set_all(&slot, &raw).is_ok()
+            && forge_config::secret_store::get_each(&slot).contains(&raw);
+        if !stored {
+            tracing::warn!(
+                "secret store unavailable; Anywhere device keys stay in the owner-only state file"
+            );
+            return None;
+        }
+        Some(LocalState {
+            signing_private_key: None,
+            exchange_private_key: None,
+            account_data_key: None,
+            data_key_epochs: BTreeMap::new(),
+            ..state.clone()
+        })
     }
 
     pub(crate) fn update<F>(&self, update: F) -> Result<LocalState>
@@ -477,7 +690,9 @@ impl StateStore {
             .context("open Anywhere state lock")?;
         set_owner_file_permissions(&lock_path)?;
         lock.lock_exclusive().context("lock Anywhere state")?;
+        let mark = StateLockMark::set();
         let result = operation();
+        drop(mark);
         fs2::FileExt::unlock(&lock).context("unlock Anywhere state")?;
         result
     }
@@ -520,6 +735,355 @@ pub(crate) fn set_owner_directory_permissions(_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn keyed_state() -> LocalState {
+        LocalState {
+            version: STATE_VERSION,
+            account_id: Some("acct".into()),
+            signing_private_key: Some("signing-secret".into()),
+            exchange_private_key: Some("exchange-secret".into()),
+            account_data_key: Some("data-key-two".into()),
+            key_epoch: Some(2),
+            data_key_epochs: BTreeMap::from([
+                (1, "data-key-one".into()),
+                (2, "data-key-two".into()),
+            ]),
+            ..LocalState::default()
+        }
+    }
+
+    #[test]
+    fn keys_leave_the_state_file_but_load_back_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore {
+            path: dir.path().join("anywhere/state.json"),
+        };
+        store.save(&keyed_state()).unwrap();
+        let on_disk = std::fs::read_to_string(&store.path).unwrap();
+        for secret in [
+            "signing-secret",
+            "exchange-secret",
+            "data-key-one",
+            "data-key-two",
+        ] {
+            assert!(!on_disk.contains(secret), "{secret} leaked into state.json");
+        }
+        assert!(on_disk.contains("acct"));
+        let loaded = store.load().unwrap();
+        assert_eq!(
+            loaded.signing_private_key.as_deref(),
+            Some("signing-secret")
+        );
+        assert_eq!(loaded.data_key_epochs.len(), 2);
+        assert_eq!(loaded.key_epoch, Some(2));
+    }
+
+    fn store_in(dir: &tempfile::TempDir) -> StateStore {
+        StateStore {
+            path: dir.path().join("anywhere/state.json"),
+        }
+    }
+
+    fn device_state(device: &str, epoch: u32, keys: &[(u32, &str)]) -> LocalState {
+        LocalState {
+            version: STATE_VERSION,
+            account_id: Some("acct".into()),
+            device_id: Some(device.into()),
+            signing_private_key: Some(format!("signing-{device}")),
+            exchange_private_key: Some(format!("exchange-{device}")),
+            account_data_key: keys
+                .iter()
+                .find(|(e, _)| *e == epoch)
+                .map(|(_, k)| k.to_string()),
+            key_epoch: Some(epoch),
+            data_key_epochs: keys.iter().map(|(e, k)| (*e, k.to_string())).collect(),
+            ..LocalState::default()
+        }
+    }
+
+    #[test]
+    fn a_stale_cached_blob_is_never_attached_to_a_newer_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir);
+        store.save(&device_state("dev", 1, &[(1, "K1")])).unwrap();
+        let epoch_one_blob = forge_config::secret_store::get_each(&store.key_slot()).remove(0);
+
+        // Another process revokes a device: epoch 2 and the new key land in state and keyring.
+        store
+            .update(|state| {
+                state.key_epoch = Some(2);
+                state.account_data_key = Some("K2".into());
+                state.data_key_epochs.insert(2, "K2".into());
+                Ok(())
+            })
+            .unwrap();
+        // This process's read memo still answers with the epoch-1 blob it cached earlier.
+        forge_config::secret_store::staging::pin_stale_read(
+            &store.key_slot(),
+            Some(&epoch_one_blob),
+        );
+
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.key_epoch, Some(2));
+        assert_eq!(loaded.account_data_key.as_deref(), Some("K2"));
+        assert_eq!(
+            loaded.data_key_epochs.get(&2).map(String::as_str),
+            Some("K2"),
+            "epoch 2 must map to the epoch-2 key, not the revoked one"
+        );
+        store.save(&loaded).unwrap();
+        let after = store.load().unwrap();
+        assert_eq!(after.account_data_key.as_deref(), Some("K2"));
+        assert_eq!(
+            after.data_key_epochs.get(&1).map(String::as_str),
+            Some("K1")
+        );
+    }
+
+    #[test]
+    fn keys_saved_for_another_epoch_are_refused_instead_of_grafted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir);
+        store.save(&device_state("dev", 1, &[(1, "K1")])).unwrap();
+        let epoch_one_blob = forge_config::secret_store::get_each(&store.key_slot()).remove(0);
+        store
+            .save(&device_state("dev", 2, &[(1, "K1"), (2, "K2")]))
+            .unwrap();
+        for write in [
+            forge_config::secret_store::staging::write_keyring_only,
+            forge_config::secret_store::staging::write_file_only,
+        ] {
+            write(&store.key_slot(), &epoch_one_blob);
+        }
+
+        let error = store.load().err().expect("a mismatched blob must not load");
+        assert!(
+            format!("{error:#}").contains("do not belong"),
+            "a mismatch must be loud: {error:#}"
+        );
+    }
+
+    #[test]
+    fn keys_are_readable_by_a_process_that_cannot_reach_the_keyring() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir);
+        store.save(&device_state("dev", 1, &[(1, "K1")])).unwrap();
+
+        forge_config::secret_store::staging::set_keyring_reachable(&store.key_slot(), false);
+        let loaded = store.load().unwrap();
+        forge_config::secret_store::staging::set_keyring_reachable(&store.key_slot(), true);
+
+        assert_eq!(loaded.signing_private_key.as_deref(), Some("signing-dev"));
+        assert_eq!(loaded.account_data_key.as_deref(), Some("K1"));
+    }
+
+    #[test]
+    fn a_rekeyed_device_wins_over_the_stale_copy_left_in_the_keyring() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir);
+        store.save(&device_state("old", 1, &[(1, "OLD")])).unwrap();
+
+        // Logout then login from a shell with no keyring: the new keys reach only the file.
+        let slot = store.key_slot();
+        forge_config::secret_store::staging::set_keyring_reachable(&slot, false);
+        store.save(&device_state("new", 1, &[(1, "NEW")])).unwrap();
+        forge_config::secret_store::staging::set_keyring_reachable(&slot, true);
+
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.device_id.as_deref(), Some("new"));
+        assert_eq!(loaded.signing_private_key.as_deref(), Some("signing-new"));
+        assert_eq!(loaded.account_data_key.as_deref(), Some("NEW"));
+    }
+
+    #[test]
+    fn a_blob_from_before_the_binding_still_loads_and_is_rewritten_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir);
+        store.save(&device_state("dev", 1, &[(1, "K1")])).unwrap();
+        let slot = store.key_slot();
+        let legacy = serde_json::json!({
+            "signing_private_key": "signing-dev",
+            "exchange_private_key": "exchange-dev",
+            "account_data_key": "K1",
+            "data_key_epochs": { "1": "K1" },
+        })
+        .to_string();
+        forge_config::secret_store::set_all(&slot, &legacy).unwrap();
+
+        assert_eq!(
+            store.load().unwrap().account_data_key.as_deref(),
+            Some("K1")
+        );
+        assert!(!store.key_blob_is_current(&store.load().unwrap()));
+        store.migrate_keys_to_secret_store().unwrap();
+        assert!(store.key_blob_is_current(&store.load().unwrap()));
+    }
+
+    fn blob_json(
+        device: Option<&str>,
+        epoch: Option<u32>,
+        keys: &[(u32, &str)],
+        current: &str,
+    ) -> String {
+        let mut blob = serde_json::json!({
+            "signing_private_key": "signing-dev",
+            "exchange_private_key": "exchange-dev",
+            "account_data_key": current,
+            "data_key_epochs": keys.iter().map(|(e, k)| (e.to_string(), *k)).collect::<BTreeMap<_, _>>(),
+        });
+        if let Some(epoch) = epoch {
+            blob["version"] = 1.into();
+            blob["key_epoch"] = epoch.into();
+            blob["device_id"] = device.into();
+        }
+        blob.to_string()
+    }
+
+    #[test]
+    fn a_stale_legacy_copy_never_wins_over_the_legacy_copy_holding_the_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir);
+        store
+            .save(&device_state("dev", 2, &[(1, "K1"), (2, "K2")]))
+            .unwrap();
+        let slot = store.key_slot();
+        // Desktop keyring kept the epoch-1 blob; an SSH shell wrote epoch 2 to the file.
+        forge_config::secret_store::staging::write_keyring_only(
+            &slot,
+            &blob_json(None, None, &[(1, "K1")], "K1"),
+        );
+        forge_config::secret_store::staging::write_file_only(
+            &slot,
+            &blob_json(None, None, &[(1, "K1"), (2, "K2")], "K2"),
+        );
+
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.account_data_key.as_deref(), Some("K2"));
+        store.migrate_keys_to_secret_store().unwrap();
+        for copy in store.key_blob_copies() {
+            assert_eq!(
+                copy.account_data_key.as_deref(),
+                Some("K2"),
+                "K2 was destroyed"
+            );
+            assert_eq!(copy.data_key_epochs.get(&2).map(String::as_str), Some("K2"));
+        }
+    }
+
+    #[test]
+    fn a_legacy_copy_without_the_epoch_is_refused_not_grafted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir);
+        store
+            .save(&device_state("dev", 2, &[(1, "K1"), (2, "K2")]))
+            .unwrap();
+        let slot = store.key_slot();
+        let stale = blob_json(None, None, &[(1, "K1")], "K1");
+        forge_config::secret_store::staging::write_keyring_only(&slot, &stale);
+        forge_config::secret_store::staging::write_file_only(&slot, &stale);
+
+        assert!(store.load().is_err(), "K1 must not be filed under epoch 2");
+    }
+
+    #[test]
+    fn a_save_cut_off_after_the_keys_were_stored_rolls_forward_on_the_next_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir);
+        store.save(&device_state("dev", 1, &[(1, "K1")])).unwrap();
+        // Crash point: the epoch-2 keys reached the secret store, state.json never moved.
+        assert!(store
+            .strip_secret_keys(&device_state("dev", 2, &[(1, "K1"), (2, "K2")]))
+            .is_some());
+        let on_disk: LocalState =
+            serde_json::from_str(&std::fs::read_to_string(&store.path).unwrap()).unwrap();
+        assert_eq!(on_disk.key_epoch, Some(1));
+
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.key_epoch, Some(2));
+        assert_eq!(loaded.account_data_key.as_deref(), Some("K2"));
+        assert_eq!(
+            loaded.data_key_epochs.get(&1).map(String::as_str),
+            Some("K1")
+        );
+        let repaired: LocalState =
+            serde_json::from_str(&std::fs::read_to_string(&store.path).unwrap()).unwrap();
+        assert_eq!(
+            repaired.key_epoch,
+            Some(2),
+            "the file is repaired on the way"
+        );
+        assert_eq!(
+            store.load().unwrap().account_data_key.as_deref(),
+            Some("K2")
+        );
+    }
+
+    #[test]
+    fn a_cut_off_re_enrolment_leaves_sign_out_and_sign_in_possible() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir);
+        let mut old = device_state("old", 1, &[(1, "OLD")]);
+        old.refresh_token = Some("refresh".into());
+        store.save(&old).unwrap();
+        // Crash point: the new device's keys were stored, state.json still names the old device.
+        assert!(store
+            .strip_secret_keys(&device_state("new", 1, &[(1, "NEW")]))
+            .is_some());
+
+        let error = store
+            .load()
+            .err()
+            .expect("another device's keys must not load");
+        let text = format!("{error:#}");
+        assert!(text.contains("forge anywhere logout"), "{text}");
+
+        let lenient = store.load_lenient().unwrap();
+        assert_eq!(lenient.refresh_token.as_deref(), Some("refresh"));
+        assert!(lenient.signing_private_key.is_none());
+        let out = store
+            .update_lenient(|state| {
+                state.clear_tokens();
+                Ok(())
+            })
+            .unwrap();
+        assert!(!out.is_logged_in());
+
+        // Sign-in replaces the state wholesale and the new keys load again.
+        store.save(&device_state("new", 1, &[(1, "NEW")])).unwrap();
+        assert_eq!(
+            store.load().unwrap().signing_private_key.as_deref(),
+            Some("signing-new")
+        );
+    }
+
+    #[test]
+    fn the_old_plaintext_layout_still_loads_and_migrates_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore {
+            path: dir.path().join("anywhere/state.json"),
+        };
+        std::fs::create_dir_all(store.path.parent().unwrap()).unwrap();
+        std::fs::write(&store.path, serde_json::to_vec(&keyed_state()).unwrap()).unwrap();
+        assert_eq!(
+            store.load().unwrap().exchange_private_key.as_deref(),
+            Some("exchange-secret"),
+            "the legacy layout must stay readable before migration"
+        );
+        store.migrate_keys_to_secret_store().unwrap();
+        assert!(!std::fs::read_to_string(&store.path)
+            .unwrap()
+            .contains("exchange-secret"));
+        store.migrate_keys_to_secret_store().unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(
+            loaded.exchange_private_key.as_deref(),
+            Some("exchange-secret")
+        );
+        assert_eq!(
+            loaded.data_key_epochs.get(&1).map(String::as_str),
+            Some("data-key-one")
+        );
+    }
 
     #[test]
     fn remove_on_drop_cleans_up_unless_disarmed() {

@@ -294,6 +294,7 @@ fn agent_host_fn(state: Arc<WorkflowState>) -> forge_workflow::HostFunction {
             let req = subagent::AgentRequest {
                 agent: agent_name,
                 task: prompt,
+                ..Default::default()
             };
             let resolved = subagent::resolve(&req, &state.ctx.agents);
 
@@ -854,6 +855,7 @@ mod tests {
         let config = forge_config::Config::default();
         let pricing = forge_mesh::pricing::Pricing::from_config(&config);
         AgentCtx {
+            outage_deadline: None,
             provider,
             router: Arc::new(FixedRouter {
                 model: model.to_string(),
@@ -870,6 +872,7 @@ mod tests {
             repo_root: std::path::PathBuf::from("."),
             effective_pin: None,
             inherit_pin: true,
+            asker: None,
         }
     }
 

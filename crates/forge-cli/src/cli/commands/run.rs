@@ -18,28 +18,52 @@ use forge_tui::{HeadlessPresenter, Presenter, TuiPresenter};
 use crate::*;
 
 mod autonomous;
+mod bang;
+use bang::{route_bang, spawn_bang, BangRoute, BANG_BUSY_NOTE, BANG_EMPTY_NOTE};
 pub(crate) mod claude_flags;
 mod commit_prompt;
+mod delete_flow;
 mod dispatch_checks;
+mod exit_hint;
+mod hunk_revert;
+mod lsp_nav;
+mod ui_events;
+mod update_flow;
 pub(crate) use autonomous::*;
+pub(crate) use ui_events::INTERRUPTED_NOTE;
 
 mod gates;
 pub(crate) use gates::*;
+mod goal_control;
+pub(crate) use goal_control::*;
+pub(crate) mod goal_envelope;
+pub(crate) use goal_envelope::GoalRecord;
 mod goal_headless;
+pub(crate) mod goal_show;
 pub(crate) use goal_headless::*;
+mod contract_menu;
+mod goal_mission;
 mod goal_progress;
+pub(crate) mod goal_relay;
 pub(crate) use goal_progress::*;
 
 mod setup;
 mod status_cmd;
 pub(crate) use setup::*;
 
+mod catalog_startup;
 mod pin_check;
-mod session;
+mod pin_window;
+pub(crate) mod session;
 pub(crate) use session::*;
 
+mod mcp_overlay;
 mod one_shot;
+mod one_shot_hooks;
+pub(crate) mod session_mcp_off;
 pub(crate) use one_shot::*;
+pub(crate) mod print_run;
+mod stream_input;
 mod usage_json;
 
 mod plain_chat;
@@ -58,135 +82,64 @@ pub(crate) type PendingDuel = Option<(
     Vec<forge_core::worktree::WorktreeGuard>,
 )>;
 
-/// Publishes (and, on drop, retracts) this terminal-local `forge` chat process's presence into
-/// the shared store — the read-only fleet entry a `forge serve`/Anywhere client sees alongside its
-/// own driven sessions (`forge_store::Store::local_live_sessions`, `SessionRow::read_only` in
-/// `serve.rs`).
-///
-/// `store: None` (open failed, or genuinely unavailable) makes every method a silent no-op:
-/// presence is a nice-to-have surfaced through remote clients, never something the interactive
-/// loop should degrade or fail over.
-struct LocalPresenceGuard {
-    store: Option<Arc<forge_store::Store>>,
-    /// The session id currently marked `local_live` in the store, if any. A plain `Mutex` (not
-    /// async) because every access here is a quick compare-and-maybe-write, never held across an
-    /// `.await`.
-    current: std::sync::Mutex<Option<String>>,
-    /// The loopback control endpoint this terminal published, when it opened one (`[remote]
-    /// interactive_local_sessions`). Kept here rather than written once because
-    /// `set_session_local_live` deliberately clears the column, so `/new` and `/resume` have to
-    /// re-publish the SAME still-listening channel against the new session id — otherwise the
-    /// session silently reverts to read-only in the apps the moment the user starts a new chat.
-    control_url: std::sync::Mutex<Option<String>>,
-}
-
-impl LocalPresenceGuard {
-    fn new(store: Option<Arc<forge_store::Store>>) -> Self {
-        Self {
-            store,
-            current: std::sync::Mutex::new(None),
-            control_url: std::sync::Mutex::new(None),
-        }
-    }
-
-    /// Record the loopback control endpoint for this terminal and publish it for the session
-    /// currently marked live, making the session drivable (not merely visible) from the apps.
-    fn publish_control_url(&self, url: String) {
-        let mut held = self
-            .control_url
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *held = Some(url);
-        let Some(store) = &self.store else { return };
-        let current = self
-            .current
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(id) = current.as_deref() {
-            let _ = store.set_session_local_control_url(id, held.as_deref());
-        }
-    }
-
-    /// Mark `session_id` as the locally-live session, clearing the previous one first (`/new` and
-    /// `/resume` swap the id this same terminal is driving without the process restarting).
-    /// Idempotent: retargeting to the id already current is a no-op.
-    fn retarget(&self, session_id: &str) {
-        let Some(store) = &self.store else { return };
-        let mut current = self
-            .current
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if current.as_deref() == Some(session_id) {
-            return;
-        }
-        if let Some(old) = current.take() {
-            let _ = store.set_session_local_live(&old, false);
-        }
-        let _ = store.set_session_local_live(session_id, true);
-        *current = Some(session_id.to_string());
-        // `set_session_local_live` cleared the endpoint column (it may have held a dead port from
-        // a previous process). This terminal's channel is still listening and still drives this
-        // very loop, so re-publish it for the new id.
-        if let Some(url) = self
-            .control_url
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_deref()
-        {
-            let _ = store.set_session_local_control_url(session_id, Some(url));
-        }
-    }
-
-    /// Refresh the liveness heartbeat and busy flag for the currently-tracked session.
-    fn touch(&self, busy: bool) {
-        let Some(store) = &self.store else { return };
-        let current = self
-            .current
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(id) = current.as_deref() {
-            let _ = store.touch_session_local_presence(id, busy);
-        }
-    }
-}
-
-impl Drop for LocalPresenceGuard {
-    fn drop(&mut self) {
-        let Some(store) = &self.store else { return };
-        let mut current = self
-            .current
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(id) = current.take() {
-            let _ = store.set_session_local_live(&id, false);
-        }
-    }
-}
+mod local_presence;
+use local_presence::LocalPresenceGuard;
 
 mod atfiles;
+mod control_menu;
+mod turns_menu;
 pub(crate) use atfiles::*;
-mod copy;
+pub(crate) mod copy;
 pub(crate) use copy::*;
 mod pickers;
 pub(crate) use pickers::*;
+mod duel_flow;
+pub(crate) use duel_flow::*;
+mod rewind_menu;
+pub(crate) use rewind_menu::*;
+mod agents_menu;
+mod anywhere_menu;
+mod ci_menu;
 mod dispatch;
+mod dispatch_types;
+mod fork_cmd;
 mod heartbeat_cmd;
+mod host_menu;
+mod import_menu;
+mod issues_menu;
 mod mesh_overlay;
+mod model_switch;
+mod notes_menu;
+mod panes;
+mod queue_menu;
 mod refine_cmd;
+mod run_menu;
+mod ship_menu;
+mod slash_commands;
+mod workspace_menu;
 pub(crate) use dispatch::*;
 pub(crate) mod driver;
 pub(crate) use driver::*;
 mod btw;
 mod busy_commands;
 mod busy_queue;
+mod child_view;
+mod queue_edit;
+pub(crate) use queue_edit::STALE_QUEUE_EDIT_NOTE;
 mod queue_images;
+mod trust_hint;
 pub(crate) use busy_commands::*;
-pub(crate) use queue_images::queue_prompt;
+pub(crate) use queue_images::{pull_back_queued, queue_prompt};
+mod agents_cmd;
+mod catalog_dispatch;
 mod effort;
 mod output_view;
+mod skill_invoke;
 mod subagents;
+mod theme_cmd;
 pub(crate) use btw::*;
 pub(crate) use busy_queue::{InterruptNext, SteerTracker};
+pub(crate) use catalog_dispatch::dispatch_catalog;
 mod export;
 pub(crate) use export::*;
 
@@ -279,7 +232,7 @@ pub(crate) fn sync_palette_to_slash_token(app: &mut forge_tui::App) {
 /// Abort a turn and release any UI prompts that would otherwise hold its task mutex.
 pub(crate) fn abort_turn_before_quit(
     turn_handle: &mut Option<tokio::task::JoinHandle<()>>,
-    pending: &mut Option<(String, std::sync::mpsc::Sender<forge_tui::ConfirmOutcome>)>,
+    pending: &mut Option<(String, std::sync::mpsc::Sender<forge_tui::ConfirmReply>)>,
     pending_question: &mut Option<std::sync::mpsc::Sender<Vec<forge_types::Answer>>>,
     app: &mut forge_tui::App,
 ) {
@@ -320,26 +273,79 @@ pub(crate) fn emit_text(tui: Option<&mut forge_tui::Tui>, app: &mut forge_tui::A
     }
 }
 
+/// A freshly typed key voids the verdict about the old one; the next discovery re-sets it.
+pub(crate) fn clear_key_verdict(provider: &str) {
+    if let Ok(store) = crate::open_store() {
+        let _ = store.clear_provider_verdict(provider);
+    }
+}
+
+fn verdict_headline(v: &forge_store::ProviderVerdict) -> &'static str {
+    forge_provider::KeyFailure::from_word(&v.status)
+        .map_or("Key rejected", forge_provider::KeyFailure::headline)
+}
+
+fn verdict_sentence(v: &forge_store::ProviderVerdict) -> String {
+    format!(
+        "{}: {}.",
+        verdict_headline(v),
+        v.reason.trim_end_matches('.')
+    )
+}
+
 /// Every editable setting as `/config` editor rows.
+/// What the settings overlay says after saving `path`: the saved line, plus why the expert on
+/// call still cannot be used when the save left `[harness.expert]` unusable.
+pub(crate) fn config_saved_status(path: &str) -> String {
+    let problem = path
+        .starts_with("harness.expert")
+        .then(|| forge_config::load().ok())
+        .flatten()
+        .and_then(|config| forge_core::expert_config_problem(&config));
+    saved_status_with(path, problem.as_deref())
+}
+
+fn saved_status_with(path: &str, problem: Option<&str>) -> String {
+    match problem {
+        Some(why) => format!("⚠ saved {path}, expert still off: {why}"),
+        None => format!("✓ saved {path}"),
+    }
+}
+
 pub(crate) fn config_editor_rows() -> Vec<forge_tui::SettingRow> {
+    let verdicts: std::collections::HashMap<String, forge_store::ProviderVerdict> =
+        crate::open_store()
+            .ok()
+            .and_then(|store| store.provider_verdicts().ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|v| (v.provider.clone(), v))
+            .collect();
     let mut rows: Vec<forge_tui::SettingRow> = forge_config::known_key_providers()
-        .map(|provider| forge_tui::SettingRow {
-            path: format!("key.{provider}"),
-            group: "Providers & Keys".to_string(),
-            label: format!("{} API key", provider_label(provider)),
-            help: Some(format!(
+        .map(|provider| {
+            let has_key = forge_config::has_api_key(provider);
+            let verdict = verdicts.get(provider).filter(|_| has_key);
+            let base_help = format!(
                 "API key for {provider}, stored in the OS keyring. Enter to set; empty to remove."
-            )),
-            kind: forge_tui::RowKind::Secret,
-            value: if forge_config::has_api_key(provider) {
-                "● set"
-            } else {
-                "○ not set"
+            );
+            forge_tui::SettingRow {
+                path: format!("key.{provider}"),
+                group: "Providers & Keys".to_string(),
+                label: format!("{} API key", provider_label(provider)),
+                help: Some(match verdict {
+                    Some(v) => format!("{} Enter to replace the key.", verdict_sentence(v)),
+                    None => base_help,
+                }),
+                kind: forge_tui::RowKind::Secret,
+                value: match verdict {
+                    Some(v) => format!("✗ {}", verdict_headline(v)),
+                    None if has_key => "● set".to_string(),
+                    None => "○ not set".to_string(),
+                },
+                default: String::new(),
+                modified: has_key,
+                source: "keyring".to_string(),
             }
-            .to_string(),
-            default: String::new(),
-            modified: forge_config::has_api_key(provider),
-            source: "keyring".to_string(),
         })
         .collect();
     rows.extend(
@@ -386,31 +392,6 @@ pub(crate) fn config_editor_rows() -> Vec<forge_tui::SettingRow> {
             }),
     );
     rows
-}
-
-/// On a fresh machine (no keys, no bridge, no config) offer the `forge init` wizard before the
-/// first chat. Skipped for `--mock`, non-interactive shells, and once anything is configured.
-/// Declining writes an (empty) config so we don't nag on every launch.
-pub(crate) fn maybe_first_run_setup(mock: bool) -> Result<()> {
-    if mock || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        return Ok(());
-    }
-    let has_any_key = forge_config::known_key_providers().any(forge_config::has_api_key);
-    // An installed-but-logged-out bridge is not a configured provider — offering setup is exactly
-    // the right thing for that machine.
-    let any_bridge = forge_provider::CliKind::all().iter().any(|k| k.routable());
-    if !needs_onboarding(has_any_key, any_bridge, forge_config::user_config_exists()) {
-        return Ok(());
-    }
-    println!("⚒ Welcome to Forge — no providers are configured yet.");
-    let yes = prompt_line("Run guided setup now? [Y/n]: ")?;
-    if yes.is_empty() || yes.eq_ignore_ascii_case("y") || yes.eq_ignore_ascii_case("yes") {
-        setup("forge setup")?;
-    } else {
-        let _ = forge_config::write_subscriptions(&std::collections::HashMap::new());
-        println!("Skipped. Run `forge setup` anytime, or `forge auth <provider>` to add a key.");
-    }
-    Ok(())
 }
 
 /// Probe Claude's current rate limits and record them into the session store. Best-effort; the
@@ -460,21 +441,29 @@ pub(crate) async fn run_chat_tui(
     resume_mode: ResumeMode,
     fullscreen: bool,
     pin: Option<String>,
+    first_prompt: Option<String>,
 ) -> Result<()> {
     use forge_tui::{
-        handle_key, print_banner_direct, App, ChannelPresenter, ConfirmOutcome, InputOutcome,
-        KeyKind, Tui, UiMsg,
+        print_banner_direct, App, ChannelPresenter, ConfirmOutcome, InputOutcome, KeyKind, Tui,
+        UiMsg,
     };
     use std::time::{Duration, Instant};
 
+    // The vocabulary is built at the first input event, not at start-up (see `tokens`): an idle
+    // session never holds its ~45 MB.
+    forge_core::tokens::defer_warm_until_input();
     let (tx, rx) = std::sync::mpsc::channel::<UiMsg>();
     let (done_tx, done_rx) = std::sync::mpsc::channel::<u64>();
 
     // Load config once — shared between update check, session build, and TUI config below.
     let tui_config = super::load_config()?;
+    crate::startup_trace::mark("chat config loaded");
     // Fire the update check in the background so it never blocks TUI startup.
     // The notification arrives as a Warning in the TUI instead of blocking on a 3s HTTP call.
-    update_check::maybe_notify_background(&tui_config, tx.clone());
+    // A newer standalone build swaps in (and re-executes) before the terminal is taken over.
+    crate::update_auto::on_launch(&tui_config).await;
+    let (upd_tx, upd_rx) = std::sync::mpsc::channel::<update_check::UpdateEvent>();
+    update_check::spawn_checker(&tui_config, upd_tx.clone());
 
     // For Picker mode we start a fresh session; the picker fires on the first frame.
     let open_picker_on_start = matches!(resume_mode, ResumeMode::Picker);
@@ -484,6 +473,31 @@ pub(crate) async fn run_chat_tui(
     };
     let tx_mcp = tx.clone(); // clone before tx is moved into ChannelPresenter
     let tx_custom = tx.clone(); // held for the render loop's shell-backed custom-widget refresh
+
+    // Publish this terminal-local session into the shared store's presence table so a
+    // remote/Anywhere client sees it (read-only) in the fleet list alongside `forge serve`-hosted
+    // sessions — see docs/features/remote-control.md and forge_store::Store::local_live_sessions.
+    // Retargeted (below, in the render loop) on every heartbeat tick to the CURRENT session id
+    // rather than being set once, because `/new` and `/resume` retarget `session` to a different
+    // id without this function returning. Store-open failure degrades to a silent no-op
+    // (`store: None`) rather than blocking chat on a presence feature that is read-only anyway.
+    // `[remote] publish_local_sessions` is the opt-OUT: on by default, since this publishes only
+    // read-only presence for a session the shared store already holds.
+    //
+    // A resumed session is claimed NOW, ahead of the session build, which on a large transcript
+    // takes seconds. A daemon restarting in that window restored the session into its own fleet
+    // and ended up driving it beside this terminal, because no claim existed yet to stop it.
+    let local_presence = LocalPresenceGuard::new(
+        tui_config
+            .remote
+            .publish_local_sessions
+            .then(|| crate::open_store().ok().map(Arc::new))
+            .flatten(),
+    );
+    crate::startup_trace::mark("presence guard");
+    let prior_unclean_exit = resume_id
+        .as_deref()
+        .is_some_and(|id| local_presence.retarget(id));
 
     // Inline-mode banner: print BEFORE ratatui creates the inline viewport so the terminal's own
     // line-ending handling clears the full row width. ratatui's draw_lines_over_cleared uses
@@ -501,8 +515,19 @@ pub(crate) async fn run_chat_tui(
     forge_tui::theme::init(&tui_config.tui);
     let mut tui = Tui::new(fullscreen, mouse_capture, tui_config.keybinds.clone())
         .context("initializing TUI")?;
+    crate::startup_trace::mark("terminal initialised");
     let mut app = App::default();
     app.fullscreen = fullscreen;
+    app.queue_visible = true;
+    app.session_strip.enabled = tui_config.tui.session_strip;
+    app.sidebar.enabled = tui_config.tui.sidebar;
+    app.fold_tool_groups = tui_config.tui.fold_tool_groups;
+    app.apply_tui_prefs(&tui_config.tui);
+    for (action, text) in tui_config.keybinds.invalid_sequences() {
+        app.note(&format!(
+            "⚠ key sequence `{action}`: `{text}` can never fire — it needs two or more steps, a first step with Ctrl or Alt, and a leader for <leader>"
+        ));
+    }
     app.transcript_follow = true;
     // Wire statusline config from the loaded config.
     app.statusline_config = tui_config.statusline.clone();
@@ -522,6 +547,7 @@ pub(crate) async fn run_chat_tui(
     let session = {
         app.loading = Some("starting session…");
         tui.draw(&app);
+        crate::startup_trace::mark("first frame drawn");
         let pin_for_status = pin.clone();
         let build = build_session_with(
             Box::new(ChannelPresenter::new(tx)),
@@ -542,10 +568,13 @@ pub(crate) async fn run_chat_tui(
                         match msg {
                             UiMsg::Event(e) => app.apply(e),
                             UiMsg::Permission { reply, .. } => {
-                                let _ = reply.send(ConfirmOutcome::Deny);
+                                let _ = reply.send(ConfirmOutcome::Deny.into());
                             }
                             UiMsg::Question { reply, .. } => {
                                 let _ = reply.send(Vec::new());
+                            }
+                            UiMsg::ExpertAnswer { applied, .. } => {
+                                let _ = applied.send(false);
                             }
                         }
                     }
@@ -554,6 +583,7 @@ pub(crate) async fn run_chat_tui(
             }
         };
         app.loading = None;
+        crate::startup_trace::mark("session built");
         if let Some(pinned) = pin_for_status.filter(|p| p.contains("::") && !p.contains(',')) {
             app.apply(forge_tui::PresenterEvent::Routing {
                 tier: "pinned".to_string(),
@@ -561,14 +591,6 @@ pub(crate) async fn run_chat_tui(
                 rationale: "pinned by --model".to_string(),
                 effort: None,
             });
-        }
-        let mut session = session;
-        // A terminal session can list and message its peers through a running daemon; only offer
-        // the tools when one answers, so the model is never handed a tool that cannot work.
-        if !mock && crate::fleet_peers::HttpFleet::reachable().await {
-            session.set_fleet_messaging(Some(std::sync::Arc::new(
-                crate::fleet_peers::HttpFleet::local(),
-            )));
         }
         session
     };
@@ -581,6 +603,29 @@ pub(crate) async fn run_chat_tui(
     let steer = session.steer_handle();
     let session = std::sync::Arc::new(tokio::sync::Mutex::new(session));
     if !mock {
+        // A terminal session can list and message its peers through a running daemon; the tools
+        // are only offered when one answers, so the model is never handed a tool that cannot
+        // work. The probe builds an HTTP client and talks to the daemon, which held the first
+        // frame of the composer back by tens of milliseconds, so it settles beside it: the
+        // tools join the session as soon as the answer is in, well before anyone has typed a
+        // first prompt.
+        let probe_session = session.clone();
+        tokio::spawn(async move {
+            if crate::fleet_peers::HttpFleet::reachable().await {
+                probe_session
+                    .lock()
+                    .await
+                    .set_fleet_messaging(Some(std::sync::Arc::new(
+                        crate::fleet_peers::HttpFleet::local(),
+                    )));
+                probe_session
+                    .lock()
+                    .await
+                    .set_control_host(Some(std::sync::Arc::new(
+                        crate::control_http::HttpControl::local(),
+                    )));
+            }
+        });
         crate::cli::commands::models::follow_catalog(&session);
     }
     if let Some(mut rx) = mcp_done_rx {
@@ -626,7 +671,14 @@ pub(crate) async fn run_chat_tui(
                 }
             }
         });
-        if claude_quota_is_stale(&session, 300).await {
+        // A pinned session never routes on quota (a pin bypasses mesh selection), so the probe could
+        // only cost it a real model turn and a `claude` process beside its first prompt.
+        let pinned = {
+            let s = session.lock().await;
+            s.prewarm_pinned_bridge();
+            s.pinned_model().is_some()
+        };
+        if !pinned && claude_quota_is_stale(&session, 300).await {
             tokio::spawn({
                 let s = session.clone();
                 async move { refresh_claude_quota(&s).await }
@@ -634,12 +686,14 @@ pub(crate) async fn run_chat_tui(
         }
     }
 
+    crate::startup_trace::mark("background startup tasks spawned");
     let session_workspace = session.lock().await.workspace_root().to_path_buf();
     // Statusline metadata must describe the resumed session workspace, not the
     // directory from which the launcher happened to start.
     app.watch_git_location(session_workspace.clone());
     let project = forge_config::project_initialization(&session_workspace);
     app.set_project_initialized(project.initialized);
+    workspace_menu::non_git_hint(&mut app, &session_workspace);
     {
         let s = session.lock().await;
         app.temper = s.temper().label().to_string();
@@ -665,57 +719,39 @@ pub(crate) async fn run_chat_tui(
             } else {
                 e.description.clone()
             },
-            // File-based commands/skills take freeform input; no fixed usage hint.
-            usage: String::new(),
+            // File-based commands/skills take freeform input; `argument-hint:` (or declared
+            // args) is the only usage hint they have.
+            usage: if e.hint.is_empty() {
+                String::new()
+            } else {
+                format!("/{} {}", e.name, e.hint)
+            },
         })
         .collect();
     for w in catalog.warnings() {
         app.note(&format!("⚠ {w}"));
     }
-    let trust_project = session.lock().await.commands_trust_project();
+    // `hint_workspace` and `hint_rules` are what a permission prompt needs to say whether `forge
+    // trust` would spare it. The session is locked by the turn while a prompt is open, so they are
+    // read once, here, under the lock this read takes anyway.
+    let (trust_project, hint_workspace) = {
+        let s = session.lock().await;
+        (s.commands_trust_project(), s.workspace_root().to_path_buf())
+    };
+    let hint_rules = tui_config.permission_rules();
     // Git attribution: install the commit hook up front when enabled (the session keeps the
     // hook's model file current itself, before every model request).
     maybe_install_git_hook(&tui_config);
-    let (sid, session_store) = {
-        let (hooks, sid, workspace, store) = {
-            let s = session.lock().await;
-            (
-                s.hooks().to_vec(),
-                s.session_id().to_string(),
-                s.workspace_root().to_path_buf(),
-                s.store.clone(),
-            )
-        };
-        let context = forge_core::hooks::run_session_hooks_in(
-            &hooks,
-            forge_config::HookEvent::SessionStart,
-            &sid,
-            Some(&workspace),
-        )
-        .await;
-        if !context.is_empty() {
-            let mut s = session.lock().await;
-            for c in &context {
-                s.inject_hook_context(c);
-            }
-        }
-        (sid, store)
-    };
-
-    // Publish this terminal-local session into the shared store's presence table so a
-    // remote/Anywhere client sees it (read-only) in the fleet list alongside `forge serve`-hosted
-    // sessions — see docs/features/remote-control.md and forge_store::Store::local_live_sessions.
-    // Retargeted (below, in the render loop) on every heartbeat tick to the CURRENT session id
-    // rather than being set once here, because `/new` and `/resume` retarget `session` to a
-    // different id without this function returning. Store-open failure degrades to a silent no-op
-    // (`store: None`) rather than blocking chat on a presence feature that is read-only anyway.
-    // `[remote] publish_local_sessions` is the opt-OUT: on by default, since this publishes only
-    // read-only presence for a session the shared store already holds.
-    let publish_local_sessions = forge_config::load()
-        .map(|c| c.remote.publish_local_sessions)
-        .unwrap_or(true);
-    let local_presence = LocalPresenceGuard::new(publish_local_sessions.then_some(session_store));
+    // SessionStart (`startup`, or `resume` for a reopened conversation); never holds the lock
+    // while the hooks run.
+    forge_core::hooks_session::fire_session_start_shared(&session, None).await;
+    crate::startup_trace::mark("session-start hooks fired");
+    let sid = session.lock().await.session_id().to_string();
+    // A fresh session is claimed here; a resumed one already was, and this is then a no-op.
     local_presence.retarget(&sid);
+    if prior_unclean_exit {
+        app.note(&format!("⚠ {}", forge_core::UNCLEAN_EXIT_NOTICE));
+    }
 
     // On a resumed session (`--continue` / `--resume <id>`): render the FULL prior transcript into
     // scrollback (the user sees the entire original conversation, even the parts compaction folded
@@ -757,7 +793,9 @@ pub(crate) async fn run_chat_tui(
     // can choose which session to reattach to. Otherwise, if we resumed a previously-compacted
     // session, ask whether to continue compacted or reload the full history into the model's view.
     if open_picker_on_start {
-        open_sessions_picker(&mut app, "")?;
+        if let Err(error) = open_sessions_picker(&mut app, "") {
+            app.note(&format!("⚠ could not list sessions: {error:#}"));
+        }
     } else if offer_resume_choice {
         open_resume_choice_picker(&mut app);
     }
@@ -780,7 +818,7 @@ pub(crate) async fn run_chat_tui(
     let mut loop_state: Option<LoopState> = None;
     // `/goal` state: mirrors `loop_state`, driven off the tracked task plan instead of a sentinel.
     let mut goal_state: Option<GoalState> = None;
-    let mut pending: Option<(String, std::sync::mpsc::Sender<ConfirmOutcome>)> = None;
+    let mut pending: Option<(String, std::sync::mpsc::Sender<forge_tui::ConfirmReply>)> = None;
     let mut pending_question: Option<std::sync::mpsc::Sender<Vec<forge_types::Answer>>> = None;
     // `/duel`: the background task writes its finished report + still-alive worktree guards here
     // (it can't return a value through `turn_handle`, a `JoinHandle<()>`); the done-signal drain
@@ -788,6 +826,7 @@ pub(crate) async fn run_chat_tui(
     // the user picks a winner (merge) or cancels (Esc discards every candidate).
     let pending_duel: Arc<std::sync::Mutex<PendingDuel>> = Arc::new(std::sync::Mutex::new(None));
     let mut duel_state: PendingDuel = None;
+    let pending_pr: PrSlot = Arc::new(std::sync::Mutex::new(None));
     // Lens filter set by `/assay --only`/`--skip`; consumed when the AssayChoice picker resolves.
     let mut assay_lenses: Vec<forge_types::FindingCategory> = Vec::new();
     // Scope set by `/assay --diff/--branch/--since/<path>`; consumed when picker resolves.
@@ -820,10 +859,22 @@ pub(crate) async fn run_chat_tui(
     // Fixed epoch for idle animations (effort slider rainbow, etc.): unlike busy_since this
     // never resets, so idle animations always have a monotonically increasing tick.
     let anim_epoch = Instant::now();
+    crate::startup_trace::mark("entering the input loop");
     // Receivers for overlay background loads (mesh/usage open instantly; data fills in async).
     let mut mesh_load_rx: Option<tokio::sync::oneshot::Receiver<Option<forge_tui::MeshOverlay>>> =
         None;
     let mut usage_load_rx: Option<tokio::sync::oneshot::Receiver<bridge_stats::BridgeStats>> = None;
+    let mut anywhere_driver = anywhere_menu::AnywhereMenuDriver::new(mock);
+    let mut notes_driver = notes_menu::NotesMenuDriver::new();
+    let mut pane_host = panes::PaneHost::new();
+    let mut ide_slot: Option<crate::ide_host::IdeHost> = None;
+    let mut run_menu_driver = run_menu::RunMenuDriver::new();
+    let mut import_driver = import_menu::ImportMenuDriver::new();
+    let mut issues_driver = issues_menu::IssuesMenuDriver::new();
+    let mut queue_driver = queue_menu::QueueMenuDriver::new();
+    let mut ship_driver = ship_menu::ShipMenuDriver::new();
+    let mut ci_driver = ci_menu::CiMenuDriver::new();
+    let mut agents_driver = agents_menu::AgentsMenuDriver::new(mock);
     // `/voice`: the real system resources (recorder thread, download/transcribe channels) live
     // here, loop-local — NOT on `App`, which stays `Clone + Default` and only holds the
     // rendering-facing `VoiceOverlay`. See `apply_voice_start`/`start_voice_transcribe`.
@@ -859,6 +910,7 @@ pub(crate) async fn run_chat_tui(
     // turn, and this id practically never changes mid-turn anyway, so a stale reuse costs nothing).
     let mut cached_session_id = session.lock().await.session_id().to_string();
     let mut cached_model_pinned = session.lock().await.pinned_model().is_some();
+    let mut child_feed = child_view::ChildFeed::new(session.lock().await.store.clone());
     // The store seam behind the remote server's `GET /api/history` scrollback pagination
     // (docs/features/remote-control.md §2b): reads persisted transcript pages for whatever
     // session id the latest snapshot carries (it follows `/new`/resume automatically). A
@@ -902,12 +954,14 @@ pub(crate) async fn run_chat_tui(
     let mut custom_widget_last_run: std::collections::HashMap<String, Instant> =
         std::collections::HashMap::new();
     let session_started = Instant::now();
-    let mut notifier = notify::Tracker::new(tui_config.notifications.clone());
+    let mut notifier = notify::Tracker::new(tui_config.notifications.clone())
+        .with_invite(!forge_config::install_notice_seen(notify::INVITE_NOTICE));
     let mut statusline_sched = statusline_command::Scheduler::default();
     // Only redraw when state actually changed: idle frames cost nothing and the whole
     // conversation isn't rebuilt 16×/sec for no reason.
     let mut dirty = true;
     let mut quit = false;
+    let mut restart_after_exit = false;
     // Drives the input-cursor blink. The cursor stays solid while the user is actively typing and
     // only begins a calm blink after a short idle gap (like Claude Code) — measured from the last
     // input event, so it never flickers mid-keystroke.
@@ -935,7 +989,10 @@ pub(crate) async fn run_chat_tui(
     // Command lines the loop must run through the remote-prompt dispatch path next iteration:
     // `(line, from_queue)`. A busy-typed `/btw` runs now (`false`); a queued command popped at a
     // turn boundary runs idle (`true`). Never fed to the model as text.
-    let mut local_lines: Vec<(String, bool)> = Vec::new();
+    // `forge chat "prompt"` enters as a queued line: it dispatches like typed input once the loop
+    // runs, and waits behind the automatic project-setup turn when that started first.
+    let mut local_lines: Vec<(String, bool)> =
+        first_prompt.into_iter().map(|p| (p, true)).collect();
     // A queued command just ran (or an interrupt left one at the head): keep draining the queue
     // once the loop is idle, so one command cannot strand the prompts queued behind it.
     let mut pump_queue = false;
@@ -969,6 +1026,8 @@ pub(crate) async fn run_chat_tui(
     // spins every 16ms; without this compare every iteration pushed an identical frame to every
     // connected browser (~60 frames/s of JSON for nothing).
     let mut last_remote_snap: Option<remote::Snapshot> = None;
+    let mut remote_stream_pacer = remote::StreamPacer::default();
+    let mut remote_project_init = forge_config::ProjectInitCache::default();
     let mut remote_revision: u64 = 0;
     // Runtime failure from the loopback remote server, shown once after its URL was published.
     let mut remote_server_error_seen: Option<String> = None;
@@ -991,6 +1050,9 @@ pub(crate) async fn run_chat_tui(
     // full interval.
     let mut local_presence_last_touch = std::time::Instant::now();
     let mut local_presence_last_busy: Option<bool> = None;
+    // The installed binary was replaced under this process (a deploy). Said once, so the user
+    // knows this session still runs the build it started with.
+    let mut upgrade_noted = false;
     const LOCAL_PRESENCE_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(20);
 
     // Session workspace is a live binding: `/new` and `/resume` retarget it in place while this
@@ -1066,6 +1128,15 @@ pub(crate) async fn run_chat_tui(
             // working stopped heartbeating and vanished from the phone/desktop apps after a minute.
             // `touch` needs no session lock: `LocalPresenceGuard` tracks the current id itself.
             local_presence.touch(busy);
+            if !upgrade_noted && forge_types::self_exe::running_binary_replaced() {
+                upgrade_noted = true;
+                dirty = true;
+                app.note(
+                    "ℹ forge was upgraded on disk while this session was running. It keeps the \
+                     build it started with, and so do the tools it launches; restart the chat \
+                     (`forge chat --resume`) to pick up the new one.",
+                );
+            }
             // Retarget only needs the lock, and only to catch a `/new`/`/resume` id change — a
             // between-turns action, so a busy turn failing `try_lock` here loses nothing: the id it
             // would read is the one already tracked.
@@ -1130,6 +1201,43 @@ pub(crate) async fn run_chat_tui(
             }
         }
 
+        // A goal paused on a spent subscription window continues once the window has reset.
+        if turn_handle.is_none() && !busy {
+            let now = jiff::Timestamp::now().as_second();
+            if let Some(DispatchOutcome::StartGoal {
+                prompt,
+                goal,
+                gates,
+                max_tokens,
+                max_minutes,
+            }) = goal_envelope::auto_resume(&session, &mut app, now).await
+            {
+                turn_gen += 1;
+                goal_state = Some(GoalState::begin(
+                    &mut app,
+                    turn_gen,
+                    goal,
+                    gates,
+                    max_tokens,
+                    max_minutes,
+                ));
+                app.note("🎯 goal started — Esc to stop");
+                arm_run_budget(&session, goal_state.as_ref().map(|s| &s.budget));
+                turn_handle = Some(spawn_turn_with(
+                    prompt,
+                    vec![GOAL_GUIDANCE.to_string()],
+                    Some(forge_types::TaskTier::Complex),
+                    &session,
+                    &done_tx,
+                    turn_gen,
+                    &mut app,
+                    &mut busy,
+                    &mut busy_since,
+                ));
+                dirty = true;
+            }
+        }
+
         // Tick the elapsed-time counter at 1 Hz during a running turn (it shows whole seconds)
         // and redraw only when it changes, instead of forcing a full repaint every 16 ms. This
         // runs for the whole turn, not just while the activity viewer is open, because the
@@ -1141,6 +1249,13 @@ pub(crate) async fn run_chat_tui(
             if new_elapsed != app.turn_elapsed_secs {
                 dirty = true;
             }
+        }
+        if child_feed.poll(&mut app) {
+            dirty = true;
+        }
+        if std::mem::take(&mut app.ide_requested) {
+            crate::ide_host::open_from_chat(&mut ide_slot, &mut app, &mut tui);
+            dirty = true;
         }
         if dirty {
             app.busy = busy;
@@ -1163,7 +1278,13 @@ pub(crate) async fn run_chat_tui(
         // next iteration) come FIRST so an overlay commit (cursor move + synthesized Enter)
         // can't be interleaved by local typing — then the terminal's own events.
         let mut input_handled = false;
-        while let Some(ev) = next_input_event(&mut remote_keys, &mut tui)? {
+        while let Some((ev, ev_remote)) = next_input_event(&mut remote_keys, &mut tui)? {
+            set_remote_origin(ev_remote);
+            // Checked here, when the key is consumed, because the menu may have been opened at
+            // the keyboard after the key was queued: a remote key never drives a host-only menu.
+            if ev_remote && host_only_modal_open(&app) {
+                continue;
+            }
             dirty = true;
             input_handled = true;
             if iter_started.is_some() {
@@ -1172,7 +1293,28 @@ pub(crate) async fn run_chat_tui(
             // Any input counts as activity: hold the cursor solid and restart the idle timer, so
             // the blink only resumes once typing pauses.
             last_input_at = std::time::Instant::now();
+            forge_core::tokens::warm_now();
             app.cursor_hidden = false;
+            if matches!(ev, forge_tui::InputEvent::Key(KeyKind::Redraw)) {
+                tui.redraw();
+                continue;
+            }
+            if matches!(ev, forge_tui::InputEvent::Key(KeyKind::Pending)) {
+                dirty = true;
+                continue;
+            }
+            if matches!(ev, forge_tui::InputEvent::Key(KeyKind::OpenIde))
+                && !host_only_modal_open(&app)
+            {
+                crate::ide_host::open_from_chat(&mut ide_slot, &mut app, &mut tui);
+                dirty = true;
+                continue;
+            }
+            if matches!(ev, forge_tui::InputEvent::Key(KeyKind::Suspend)) {
+                tui.suspend();
+                dirty = true;
+                continue;
+            }
 
             if observer.is_some() {
                 match ev {
@@ -1183,21 +1325,21 @@ pub(crate) async fn run_chat_tui(
                         }
                     }
                     forge_tui::InputEvent::Scroll { up } => {
-                        const STEP: usize = 3;
-                        if app.output_view_scroll(up, STEP) {
+                        let step = app.scroll_step();
+                        if app.output_view_scroll(up, step) {
                             // The full-output viewer took the wheel.
                         } else if app.viewer.is_some() {
                             let key = if up { KeyKind::Up } else { KeyKind::Down };
-                            for _ in 0..STEP {
+                            for _ in 0..step {
                                 app.viewer_key(key);
                             }
                         } else if app.fullscreen {
                             if up {
-                                app.transcript_scroll_up(STEP);
+                                app.transcript_scroll_up(step);
                             } else {
                                 let body = tui.height().saturating_sub(8).max(1);
                                 let (_, max_scroll) = app.transcript_metrics(tui.width(), body);
-                                app.transcript_scroll_down(STEP, max_scroll);
+                                app.transcript_scroll_down(step, max_scroll);
                             }
                         }
                     }
@@ -1240,6 +1382,12 @@ pub(crate) async fn run_chat_tui(
 
             let key = match ev {
                 forge_tui::InputEvent::Paste(s) => {
+                    // `/notes` owns the keyboard, so a paste belongs to its field, not the composer behind it.
+                    if app.notes_overlay.open {
+                        app.notes_overlay.paste(&s);
+                        dirty = true;
+                        continue;
+                    }
                     // Pasting an image: terminals deliver an empty/whitespace bracketed-paste for
                     // image clipboard content, so on an empty payload probe the OS clipboard for an
                     // image and drop it in as an attachment block. Otherwise it's a normal text paste.
@@ -1273,11 +1421,13 @@ pub(crate) async fn run_chat_tui(
                     // Mouse wheel: the mesh inspector overlay first (it captures all input while
                     // open, same as its ↑/↓ key handling below), else the activity viewer
                     // (full-screen), else the main transcript. A few rows per notch feels natural.
-                    const STEP: usize = 3;
-                    if app.workflow.open {
+                    let step = app.scroll_step();
+                    if app.child_view_scroll(up, step) {
+                        // The subagent session view took the wheel.
+                    } else if app.workflow.open {
                         let key = if up { KeyKind::Up } else { KeyKind::Down };
                         if app.workflow.zoom.is_some() {
-                            for _ in 0..STEP {
+                            for _ in 0..step {
                                 workflow_zoom_key(&mut app, key);
                             }
                         } else {
@@ -1285,7 +1435,7 @@ pub(crate) async fn run_chat_tui(
                         }
                     } else if app.mesh_overlay.open {
                         let max = app.mesh_overlay.candidates.len().saturating_sub(1);
-                        for _ in 0..STEP {
+                        for _ in 0..step {
                             if up {
                                 app.mesh_overlay.cursor = app.mesh_overlay.cursor.saturating_sub(1);
                             } else {
@@ -1316,20 +1466,20 @@ pub(crate) async fn run_chat_tui(
                         } else {
                             app.picker.move_down();
                         }
-                    } else if app.output_view_scroll(up, STEP) {
+                    } else if app.output_view_scroll(up, step) {
                         // The full-output viewer took the wheel.
                     } else if app.viewer.is_some() {
                         let key = if up { KeyKind::Up } else { KeyKind::Down };
-                        for _ in 0..STEP {
+                        for _ in 0..step {
                             app.viewer_key(key);
                         }
                     } else if app.fullscreen {
                         if up {
-                            app.transcript_scroll_up(STEP);
+                            app.transcript_scroll_up(step);
                         } else {
                             let body = tui.height().saturating_sub(8).max(1);
                             let (_, max_scroll) = app.transcript_metrics(tui.width(), body);
-                            app.transcript_scroll_down(STEP, max_scroll);
+                            app.transcript_scroll_down(step, max_scroll);
                         }
                     }
                     continue;
@@ -1338,6 +1488,9 @@ pub(crate) async fn run_chat_tui(
                     // Full-screen mouse: drag to select text (copied on release), click the floating
                     // jump-to-bottom bar. Only meaningful in the transcript (not the activity viewer).
                     use forge_tui::MouseKind;
+                    if app.child_view_id().is_some() {
+                        continue;
+                    }
                     if app.fullscreen {
                         match kind {
                             MouseKind::Down => {
@@ -1427,11 +1580,24 @@ pub(crate) async fn run_chat_tui(
             // inside any overlay it closes that overlay like Esc. Idle with nothing open it clears
             // a draft (saved to history), or on an empty input needs a second press to quit.
             // A bare Esc no longer quits — see the idle-Esc branch below.
+            let key = if matches!(key, KeyKind::ExitOrDelete) {
+                let idle = !busy && pending.is_none() && !app.awaiting_question();
+                let overlay = app.viewer.is_some()
+                    || app.child_view_id().is_some()
+                    || any_remote_modal_open(&app);
+                let Some(key) = app.ctrl_d(idle, overlay) else {
+                    continue;
+                };
+                key
+            } else {
+                key
+            };
             let key = if matches!(key, KeyKind::Interrupt) {
                 if !busy
                     && pending.is_none()
                     && !app.awaiting_question()
                     && app.viewer.is_none()
+                    && app.child_view_id().is_none()
                     && !any_remote_modal_open(&app)
                 {
                     match app.idle_interrupt(&mut prompt_history) {
@@ -1451,6 +1617,119 @@ pub(crate) async fn run_chat_tui(
                 key
             };
 
+            match app.child_view_key(key) {
+                forge_tui::ChildKey::Inactive => {}
+                forge_tui::ChildKey::Handled => {
+                    dirty = true;
+                    continue;
+                }
+                forge_tui::ChildKey::Switch(id) => {
+                    if !child_feed.open(&mut app, &id) {
+                        app.child_view_notice("could not read that agent's session");
+                    }
+                    dirty = true;
+                    continue;
+                }
+                forge_tui::ChildKey::Submit(line) => {
+                    let agent = app.child_view_agent().unwrap_or_default();
+                    let Some(child_id) = app.child_view_id().map(str::to_owned) else {
+                        continue;
+                    };
+                    if busy {
+                        app.child_view_notice(&format!(
+                            "a turn is still running — your message to {agent} waits in the composer; press Enter once it ends"
+                        ));
+                        app.replace_input(line);
+                    } else if app.child_view_running() {
+                        app.child_view_notice(&format!(
+                            "{agent} is still working — press Enter again once it is done"
+                        ));
+                        app.replace_input(line);
+                    } else if line.starts_with('/') || line.starts_with('!') {
+                        app.child_view_notice(
+                            "commands and shell lines run in the main chat — Esc goes back",
+                        );
+                        app.replace_input(line);
+                    } else {
+                        prompt_history.record(&line);
+                        turn_gen += 1;
+                        turn_handle = Some(child_view::spawn_child_message(
+                            child_id,
+                            line,
+                            &session,
+                            &done_tx,
+                            turn_gen,
+                            &mut app,
+                            &mut busy,
+                            &mut busy_since,
+                        ));
+                    }
+                    dirty = true;
+                    continue;
+                }
+            }
+
+            // The permanent-delete confirmation is the top-most modal: it needs the typed id.
+            if app.session_delete.is_some() {
+                let outcome = app
+                    .session_delete
+                    .as_mut()
+                    .map_or(forge_tui::DeleteKeyOutcome::Nothing, |d| d.handle_key(key));
+                match outcome {
+                    forge_tui::DeleteKeyOutcome::Nothing => {}
+                    forge_tui::DeleteKeyOutcome::Cancel => app.session_delete = None,
+                    forge_tui::DeleteKeyOutcome::Confirm => {
+                        let dialog = app.session_delete.clone().unwrap_or_default();
+                        let store = match slash_commands::session_store(&session, &app.session_id) {
+                            Some((store, _)) => Some(store),
+                            None => crate::open_store().ok().map(std::sync::Arc::new),
+                        };
+                        match store {
+                            None => app.note("⚠ could not open the session store"),
+                            Some(store) => {
+                                if let Some(refusal) = delete_flow::precheck(&store, &dialog).await
+                                {
+                                    delete_flow::show_refusal(&mut app, &refusal);
+                                } else if dialog.current || dialog.id == app.session_id {
+                                    let mut dialog = dialog;
+                                    dialog.current = true;
+                                    app.picker.close();
+                                    if busy {
+                                        abort_turn_before_quit(
+                                            &mut turn_handle,
+                                            &mut pending,
+                                            &mut pending_question,
+                                            &mut app,
+                                        );
+                                        busy = false;
+                                        turn_gen += 1;
+                                        queued_prompts.clear();
+                                        app.apply(forge_tui::PresenterEvent::AssistantDone);
+                                        app.apply(forge_tui::PresenterEvent::Done {
+                                            final_text: String::new(),
+                                            stop_reason: forge_types::StopReason::Interrupted,
+                                        });
+                                    }
+                                    delete_flow::delete_current(
+                                        &mut app, &session, &mut tui, &dialog,
+                                    )
+                                    .await;
+                                } else if delete_flow::delete_other(&mut app, &store, &dialog).await
+                                {
+                                    let query = app.picker.query.clone();
+                                    app.picker.close();
+                                    if let Err(error) = open_sessions_picker(&mut app, &query) {
+                                        app.note(&format!("⚠ could not list sessions: {error:#}"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                dirty = true;
+                continue;
+            }
+
             // The workflow view is modal while open: ↑↓ move the row selection, Enter zooms into
             // the selected agent's transcript (Esc steps back out), Esc/q background the view —
             // the script keeps running and the one-line status band takes over above the input.
@@ -1469,7 +1748,12 @@ pub(crate) async fn run_chat_tui(
                             app.workflow.selected = app.workflow.rows.len().saturating_sub(1);
                         }
                         KeyKind::Enter if !app.workflow.rows.is_empty() => {
-                            app.workflow.zoom = Some(Default::default());
+                            let opened = app
+                                .selected_workflow_session()
+                                .is_some_and(|id| child_feed.open(&mut app, &id));
+                            if !opened {
+                                app.workflow.zoom = Some(Default::default());
+                            }
                         }
                         _ => {}
                     }
@@ -1489,7 +1773,80 @@ pub(crate) async fn run_chat_tui(
             // The in-loop activity viewer (full-screen mode) is modal while open: it owns every key
             // (scroll / switch entry / Esc to close). Rendered through the main terminal, so there's
             // no nested alternate screen to collide with the chat.
-            if app.viewer_key(key) {
+            if app.viewer_key(key) || app.transcript_find_key(key) {
+                dirty = true;
+                continue;
+            }
+
+            // The connect-link QR overlay owns every key while it is up.
+            if app.qr_overlay_key(key) {
+                dirty = true;
+                continue;
+            }
+
+            if app.workspace_menu.open {
+                workspace_menu::key(&mut app, &session, &mut remote_keys, key).await;
+                dirty = true;
+                continue;
+            }
+
+            // The `/anywhere` menu owns every key while open; side effects go through its driver.
+            if app.anywhere_menu.open {
+                anywhere_driver.key(&mut app, &mut tui, key)?;
+                dirty = true;
+                continue;
+            }
+            if app.import_menu.open {
+                import_driver.key(&mut app, key);
+                dirty = true;
+                continue;
+            }
+            if app.issues_menu.open {
+                issues_driver.key(&mut app, key);
+                dirty = true;
+                continue;
+            }
+            if app.queue_menu.open {
+                queue_driver.key(&mut app, key);
+                dirty = true;
+                continue;
+            }
+            if app.ci_menu.open {
+                ci_driver.key(&mut app, key);
+                dirty = true;
+                continue;
+            }
+            if app.ship_menu.open {
+                ship_driver.key(&mut app, key);
+                dirty = true;
+                continue;
+            }
+            if app.agents_menu.open {
+                agents_driver.key(&mut app, key);
+                dirty = true;
+                continue;
+            }
+
+            // `/notes` owns every key while open, same as the menu above.
+            if app.notes_overlay.open {
+                notes_driver.key(&mut app, key);
+                dirty = true;
+                continue;
+            }
+
+            // The `/run` overlay owns every key while open; it owns the action processes too.
+            if app.run_menu.open {
+                run_menu_driver.key(&mut app, &mut clipboard, key);
+                dirty = true;
+                continue;
+            }
+
+            // The diff and background-shell overlays own every key while open; Ctrl+B and Alt+1-9
+            // are the sidebar and session-strip chords.
+            let attach_blocked = busy || pending.is_some() || app.awaiting_question();
+            if pane_host.key(&mut app, &mut tui, key, attach_blocked, &mut || {
+                local_presence.touch(false)
+            })? {
                 dirty = true;
                 continue;
             }
@@ -1508,6 +1865,7 @@ pub(crate) async fn run_chat_tui(
                                     .map_err(|e| e.to_string())
                             } else {
                                 forge_config::store_api_key(provider, value.trim())
+                                    .map(|()| clear_key_verdict(provider))
                                     .map_err(|e| e.to_string())
                             }
                         } else {
@@ -1521,8 +1879,12 @@ pub(crate) async fn run_chat_tui(
                         };
                         match result {
                             Ok(()) => {
+                                if path == "tui.fold_tool_groups" {
+                                    app.fold_tool_groups = value.trim() != "false";
+                                }
+                                panes::apply_config(&mut app, &path, &value);
                                 app.config_editor.rows = config_editor_rows();
-                                app.config_editor.status = Some(format!("✓ saved {path}"));
+                                app.config_editor.status = Some(config_saved_status(&path));
                             }
                             Err(e) => app.config_editor.status = Some(format!("✗ {e}")),
                         }
@@ -1535,6 +1897,10 @@ pub(crate) async fn run_chat_tui(
                         };
                         match forge_config::reset_config_value(scope, &path) {
                             Ok(()) => {
+                                if path == "tui.fold_tool_groups" {
+                                    app.fold_tool_groups = true;
+                                }
+                                panes::apply_config(&mut app, &path, "false");
                                 app.config_editor.rows = config_editor_rows();
                                 app.config_editor.status =
                                     Some(format!("✓ reset {path} to default"));
@@ -1567,6 +1933,39 @@ pub(crate) async fn run_chat_tui(
                     }
                     forge_tui::ConfigAction::Close | forge_tui::ConfigAction::None => {}
                 }
+                dirty = true;
+                continue;
+            }
+
+            // A newer Forge: u/l/s/r go to the update card while it is on screen and the composer
+            // is empty; otherwise they stay ordinary typing.
+            if update_flow::key_goes_to_card(
+                &app,
+                busy,
+                pending.is_none() && pending_question.is_none(),
+            ) {
+                match update_flow::on_key(&mut app, &mut tui, &upd_tx, &mut clipboard, key) {
+                    update_flow::Next::Continue => {
+                        dirty = true;
+                        continue;
+                    }
+                    update_flow::Next::Restart => {
+                        restart_after_exit = true;
+                        quit = true;
+                        break;
+                    }
+                }
+            }
+
+            // A session in a non-repo directory that keeps cd-ing into one repository: Alt+G moves
+            // it there, Alt+D stops asking. Alt chords cannot start a message, so they work with
+            // a draft in the composer too.
+            if pending.is_none()
+                && pending_question.is_none()
+                && !update_flow::other_modal_open(&app)
+                && app.project_offer.captures_keys(busy)
+                && workspace_menu::project_offer_key(&session, &mut app, key)
+            {
                 dirty = true;
                 continue;
             }
@@ -1623,6 +2022,20 @@ pub(crate) async fn run_chat_tui(
                 || app.palette.open
                 || app.btw_open()
                 || app.usage_overlay.open
+                || app.anywhere_menu.open
+                || app.notes_overlay.open
+                || app.diff_overlay.open
+                || app.jobs_overlay.open
+                || app.history_overlay.open
+                || app.polish.qr.is_some()
+                || app.run_menu.open
+                || app.import_menu.open
+                || app.issues_menu.open
+                || app.queue_menu.open
+                || app.ship_menu.open
+                || app.ci_menu.open
+                || app.workspace_menu.open
+                || app.agents_menu.open
                 || app.status_open
                 || app.mesh_overlay.open
                 || app.at_picker.open
@@ -1643,6 +2056,11 @@ pub(crate) async fn run_chat_tui(
                 }
 
                 // Global action keys — work in all states (busy and idle).
+                if matches!(key, KeyKind::VerbosityCycle) {
+                    app.cycle_verbosity();
+                    dirty = true;
+                    continue;
+                }
                 if matches!(key, KeyKind::ToggleReasoning) {
                     app.show_thinking = !app.show_thinking;
                     let state = if app.show_thinking { "on" } else { "off" };
@@ -1656,10 +2074,13 @@ pub(crate) async fn run_chat_tui(
                         .run_fullscreen(|| forge_tui::run_keybind_configurator(&mut app.keybinds));
                     if let Ok(true) = result {
                         // Save changed binds
-                        let defaults = forge_config::KeybindsConfig::default();
+                        let defaults =
+                            forge_config::KeybindsConfig::defaults_for(app.keybinds.preset);
                         for (action, combo) in &app.keybinds.binds {
                             if defaults.binds.get(action.as_str()) != Some(combo) {
                                 let _ = forge_config::write_keybind(action, combo);
+                            } else {
+                                let _ = forge_config::remove_keybind(action);
                             }
                         }
                         tui.keybinds = app.keybinds.clone();
@@ -1717,7 +2138,7 @@ pub(crate) async fn run_chat_tui(
 
                 if matches!(key, KeyKind::CopyLast) {
                     // Copy last assistant response to clipboard — equivalent to /copy.
-                    match dispatch_command(
+                    match dispatch_chat_command(
                         "/copy",
                         &session,
                         Some(&mut tui),
@@ -1803,7 +2224,7 @@ pub(crate) async fn run_chat_tui(
                     // the running turn). `voice_press_at` feeds the push-to-talk tap-vs-hold
                     // decision on the matching `InputEvent::KeyUp` release, if one ever arrives.
                     voice_press_at = Some(Instant::now());
-                    if let DispatchOutcome::PendingVoice(start) = dispatch_command(
+                    if let DispatchOutcome::PendingVoice(start) = dispatch_chat_command(
                         "/voice",
                         &session,
                         Some(&mut tui),
@@ -1882,7 +2303,7 @@ pub(crate) async fn run_chat_tui(
                         turn_gen += 1;
                         busy = false;
                         loop_state = None;
-                        goal_state = None;
+                        abandon_goal(&mut goal_state, &mut app);
                         pending = None;
                         pending_question = None;
                         app.prompt = None;
@@ -1982,12 +2403,12 @@ pub(crate) async fn run_chat_tui(
                                     );
                                 }
                                 if let Err(e) = sess.run_turn_with(&p, &[], None).await {
-                                    sess.notify_error(&format!("turn failed: {e}"));
+                                    sess.notify_turn_error(&format!("turn failed: {e}"), &e);
                                 }
                             }));
                         } else {
                             loop_state = None;
-                            goal_state = None;
+                            abandon_goal(&mut goal_state, &mut app);
                             app.note("⏭ turn aborted — no prompt to retry");
                         }
                     } else {
@@ -2106,7 +2527,7 @@ pub(crate) async fn run_chat_tui(
                         };
                         app.palette.close();
                         app.input.clear();
-                        match dispatch_command(
+                        match dispatch_chat_command(
                             &line,
                             &session,
                             Some(&mut tui),
@@ -2192,7 +2613,7 @@ pub(crate) async fn run_chat_tui(
                                     args,
                                 ));
                             }
-                            DispatchOutcome::RunDuel { task } => {
+                            DispatchOutcome::RunDuel { spec } => {
                                 turn_gen += 1;
                                 turn_handle = Some(spawn_duel(
                                     &session,
@@ -2201,7 +2622,7 @@ pub(crate) async fn run_chat_tui(
                                     &mut app,
                                     &mut busy,
                                     &mut busy_since,
-                                    task,
+                                    spec,
                                     Arc::clone(&pending_duel),
                                 ));
                             }
@@ -2236,7 +2657,8 @@ pub(crate) async fn run_chat_tui(
                                 max_minutes,
                             } => {
                                 turn_gen += 1;
-                                goal_state = Some(GoalState::new(
+                                goal_state = Some(GoalState::begin(
+                                    &mut app,
                                     turn_gen,
                                     goal,
                                     gates,
@@ -2328,7 +2750,7 @@ pub(crate) async fn run_chat_tui(
                     // That keeps the text cursor moving while the palette is open, and closes the
                     // palette once the cursor leaves the command name (e.g. a space into the args).
                     _ => {
-                        let _ = forge_tui::handle_key(&mut app.input, &mut app.input_cursor, key);
+                        let _ = app.edit_key(key);
                         sync_palette_to_slash_token(&mut app);
                     }
                 }
@@ -2502,7 +2924,7 @@ pub(crate) async fn run_chat_tui(
                     | KeyKind::End => {
                         // Readline editing keeps working under the picker; it re-syncs to
                         // whatever `@token` the cursor is now in (and closes if none).
-                        let _ = handle_key(&mut app.input, &mut app.input_cursor, key);
+                        let _ = app.edit_key(key);
                         sync_at_picker_to_at_token(&mut app);
                     }
                     KeyKind::CycleTemper
@@ -2532,7 +2954,7 @@ pub(crate) async fn run_chat_tui(
             // The session/checkpoint picker is modal too: arrows navigate, typing filters, Enter
             // acts on the selection (resume / rewind), Esc cancels.
             if app.picker.open {
-                match key {
+                match app.picker.digit_shortcut(key) {
                     KeyKind::Esc => {
                         // In the models browser, Esc from a drilled-in provider steps back to the
                         // provider list rather than closing the whole picker.
@@ -2544,6 +2966,9 @@ pub(crate) async fn run_chat_tui(
                             // Step two is a drill-in: Esc goes back to the model list, matching
                             // how Esc behaves inside the models browser.
                             open_model_pin_picker(&session, &mut app, "").await?;
+                        } else if app.picker.kind == Some(forge_tui::PickerKind::RewindAction) {
+                            open_checkpoint_picker(&session, &mut app, "rewind to a message")
+                                .await?;
                         } else {
                             app.models_drilled = None;
                             app.models_pin_mode = false;
@@ -2577,23 +3002,41 @@ pub(crate) async fn run_chat_tui(
                     KeyKind::Tab if app.picker.kind == Some(forge_tui::PickerKind::Sessions) => {
                         let query = app.picker.query.clone();
                         app.show_archived = !app.show_archived;
-                        open_sessions_picker(&mut app, &query)?;
+                        if let Err(error) = open_sessions_picker(&mut app, &query) {
+                            app.note(&format!("⚠ could not list sessions: {error:#}"));
+                        }
+                    }
+                    KeyKind::DeleteWordBack
+                        if app.picker.kind == Some(forge_tui::PickerKind::Sessions) =>
+                    {
+                        if let Some(row) = app.picker.selected_row().cloned() {
+                            if !row.id.starts_with("observe:") {
+                                match crate::open_store().map(std::sync::Arc::new) {
+                                    Ok(store) => {
+                                        let current = row.id == app.session_id;
+                                        delete_flow::open(&mut app, &store, &row.id, current).await;
+                                    }
+                                    Err(error) => {
+                                        app.note(&format!("⚠ could not open the store: {error:#}"));
+                                    }
+                                }
+                            }
+                        }
                     }
                     KeyKind::DeleteForward
                         if app.picker.kind == Some(forge_tui::PickerKind::Sessions) =>
                     {
                         if let Some(row) = app.picker.selected_row() {
                             if !row.id.starts_with("observe:") {
-                                let store = crate::open_store()?;
-                                // The row's own state decides, not the view: a row is only
-                                // un-archived if it is archived.
-                                if store.session_archived(&row.id)? {
-                                    store.unarchive_session(&row.id)?;
-                                } else {
-                                    store.archive_session(&row.id)?;
-                                }
+                                let id = row.id.clone();
                                 let query = app.picker.query.clone();
-                                open_sessions_picker(&mut app, &query)?;
+                                // A store that cannot be opened or written is reported, never
+                                // fatal: `?` out of this loop ends the whole chat.
+                                let outcome = toggle_session_archive(&id)
+                                    .and_then(|()| open_sessions_picker(&mut app, &query));
+                                if let Err(error) = outcome {
+                                    app.note(&format!("⚠ could not update the session: {error:#}"));
+                                }
                             }
                         }
                     }
@@ -2615,21 +3058,32 @@ pub(crate) async fn run_chat_tui(
                                     // as tier_up above; the picker is reachable mid-turn too.
                                     let model_id =
                                         forge_provider::normalize_model_id(&row.id).into_owned();
+                                    // PreModelSwitch hooks may refuse; the session says why.
+                                    let mut pinned = true;
                                     if let Ok(mut s) = session.try_lock() {
-                                        s.pin_model(Some(model_id.clone()));
+                                        pinned = s
+                                            .request_model_switch(Some(model_id.clone()), "picker")
+                                            .await
+                                            .is_ok();
                                     } else {
                                         let s = session.clone();
                                         let m = model_id.clone();
-                                        tokio::spawn(
-                                            async move { s.lock().await.pin_model(Some(m)) },
-                                        );
+                                        tokio::spawn(async move {
+                                            let _ = s
+                                                .lock()
+                                                .await
+                                                .request_model_switch(Some(m), "picker")
+                                                .await;
+                                        });
                                     }
                                     app.models_pin_mode = false;
                                     app.models_drilled = None;
                                     app.picker.close();
-                                    app.note(&format!(
-                                        "⊕ model pinned: {model_id} (clears with /model)"
-                                    ));
+                                    if pinned {
+                                        app.note(&format!(
+                                            "⊕ model pinned: {model_id} (clears with /model)"
+                                        ));
+                                    }
                                 }
                             }
                             continue;
@@ -2681,51 +3135,41 @@ pub(crate) async fn run_chat_tui(
                                 // (won only for the winner) so future routing in this repo softly
                                 // favors it, then drop every guard (removes every worktree+branch —
                                 // the winner's diff is already applied, so its branch isn't needed).
-                                if let Some((report, guards)) = duel_state.take() {
-                                    let repo_root =
-                                        forge_core::duel::repo_root_of(&guards, &session_workspace);
-                                    let repo_key = repo_root.display().to_string();
-                                    let winner_branch = row.id.clone();
-                                    let merge_note = match forge_core::duel::merge_winner(
-                                        &repo_root,
-                                        &winner_branch,
-                                    ) {
-                                        Ok(m) if m.conflicted_files.is_empty() => {
-                                            "merged cleanly".to_string()
-                                        }
-                                        Ok(m) => format!(
-                                            "merged with conflicts in: {}",
-                                            m.conflicted_files.join(", ")
-                                        ),
-                                        Err(e) => format!("merge failed: {e}"),
-                                    };
-                                    if let Ok(store) = crate::open_store() {
-                                        for c in &report.candidates {
-                                            let won = c.branch == winner_branch;
-                                            let _ = store.record_duel_outcome(
-                                                &repo_key,
-                                                &c.model,
-                                                won,
-                                                &report.task,
-                                            );
-                                        }
-                                    }
-                                    let winner_model = report
-                                        .candidates
-                                        .iter()
-                                        .find(|c| c.branch == winner_branch)
-                                        .map(|c| c.model.clone())
-                                        .unwrap_or_else(|| "?".to_string());
-                                    app.note(&format!(
-                                        "⚔ duel winner: {winner_model} — {merge_note}"
-                                    ));
-                                    drop(guards);
+                                if app.picker.last_alt {
+                                    turn_gen += 1;
+                                    turn_handle = start_duel_pr(
+                                        &mut app,
+                                        &mut duel_state,
+                                        &session_workspace,
+                                        &done_tx,
+                                        turn_gen,
+                                        &mut busy,
+                                        &mut busy_since,
+                                        &row.id,
+                                        Arc::clone(&pending_pr),
+                                    );
+                                } else {
+                                    resolve_duel_pick(
+                                        &mut app,
+                                        &mut duel_state,
+                                        &session_workspace,
+                                        &row.id,
+                                    );
                                 }
                             } else if kind == forge_tui::PickerKind::Sessions
                                 && row.id.starts_with("observe:")
                             {
                                 let session_id = row.id.trim_start_matches("observe:").to_string();
-                                let obs_store = std::sync::Arc::new(crate::open_store()?);
+                                let obs_store = match crate::open_store() {
+                                    Ok(store) => std::sync::Arc::new(store),
+                                    Err(error) => {
+                                        app.note(&format!(
+                                            "⚠ could not observe the session: {error:#}"
+                                        ));
+                                        dirty = true;
+                                        continue;
+                                    }
+                                };
                                 let start_event_id =
                                     find_starting_event_id(&obs_store, &session_id);
                                 // `try_lock`: same reasoning as skip_model above — a turn parked
@@ -2736,8 +3180,11 @@ pub(crate) async fn run_chat_tui(
                                     dirty = true;
                                     continue;
                                 };
-                                s.reset_resumed(&session_id)
-                                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                                if let Err(error) = s.reset_resumed_hooked(&session_id).await {
+                                    app.note(&format!("⚠ could not observe the session: {error}"));
+                                    dirty = true;
+                                    continue;
+                                }
                                 let (items, view) = (
                                     s.replay_items_tail(REPLAY_TAIL_MESSAGES).0,
                                     s.view_snapshot(),
@@ -2761,9 +3208,28 @@ pub(crate) async fn run_chat_tui(
                                     last_event_id: start_event_id,
                                     last_poll: std::time::Instant::now(),
                                 });
-                            } else {
-                                picker_accept(kind, &row, &session, Some(&mut tui), &mut app)
-                                    .await?;
+                            } else if let Some(request) =
+                                match picker_accept(kind, &row, &session, Some(&mut tui), &mut app)
+                                    .await
+                                {
+                                    Ok(request) => request,
+                                    Err(error) => {
+                                        app.note(&format!("⚠ {error:#}"));
+                                        dirty = true;
+                                        None
+                                    }
+                                }
+                            {
+                                turn_gen += 1;
+                                turn_handle = Some(spawn_summarize_from(
+                                    request,
+                                    &session,
+                                    &done_tx,
+                                    turn_gen,
+                                    &mut app,
+                                    &mut busy,
+                                    &mut busy_since,
+                                ));
                             }
                         }
                     }
@@ -2855,6 +3321,21 @@ pub(crate) async fn run_chat_tui(
             // Ctrl+T expands/collapses the most recent tool card in the transcript — the keyboard
             // path to what clicking the card does, so a terminal without mouse reporting (or a
             // user whose hands are on the keys) still gets at a call's arguments and output.
+            if matches!(key, KeyKind::ExternalEditor) {
+                if pending.is_none() && !app.awaiting_question() {
+                    let editor = forge_tui::external_editor_command();
+                    let draft = app.input.clone();
+                    match tui
+                        .run_external(|| forge_tui::edit_in_external_editor(&editor, &draft))?
+                    {
+                        Ok(text) => app.replace_input(text),
+                        Err(e) => app.note(&format!("⚠ {e}")),
+                    }
+                }
+                dirty = true;
+                continue;
+            }
+
             if matches!(key, KeyKind::ToggleToolCard) {
                 if !app.toggle_last_tool_card() {
                     app.note("no tool call to expand yet");
@@ -2863,91 +3344,59 @@ pub(crate) async fn run_chat_tui(
                 continue;
             }
 
-            // Ctrl+O toggles focus on the sticky activity panel (main chat + subagents + critics).
-            // When a workflow exists this turn (running or just finished) it opens the dedicated
-            // workflow view instead — workflow rows live there, not in the activity panel.
-            if matches!(key, KeyKind::ToggleSubagentDetail) {
-                if app.workflow.exists() {
-                    app.workflow.open = true;
-                } else if app.has_activity() || !app.tasks().is_empty() {
-                    app.activity_focused = !app.activity_focused;
-                    if app.activity_focused {
-                        app.activity_idx =
-                            app.activity_idx.min(app.activity_len().saturating_sub(1));
-                    }
-                }
-                dirty = true;
-                continue;
-            }
-
-            // Ctrl+O over a bare TASK list (no subagents, no critics) expands the details panels
-            // but leaves nothing to select: `activity_len()` is 0, and `render_activity_panel`
-            // early-returns so not even the "↑↓ select · ⏎ open · esc" hint is drawn. The exclusive
-            // key-capture below then swallowed EVERY keystroke — no typing, no Enter, no visible
-            // way out; it read as a hung TUI. Consume only Esc (collapse the details) and let every
-            // other key fall through to normal input handling.
-            if app.activity_focused && app.activity_len() == 0 {
-                if matches!(key, KeyKind::Esc) {
-                    app.activity_focused = false;
+            // Ctrl+O shows the sticky agents panel (or, with a workflow this turn, the workflow
+            // view). While it has focus ↑↓ select, Enter opens the selected subagent as its own
+            // session view, Esc hides it. Handled before the global Esc so Esc steps out of the
+            // panel instead of quitting.
+            match app.activity_key(key) {
+                forge_tui::PanelKey::Unhandled => {}
+                forge_tui::PanelKey::Handled => {
                     dirty = true;
                     continue;
                 }
-            } else if app.activity_focused {
-                // While the activity panel has focus: ↑↓ move the selection (wrapping), Enter opens
-                // the selected entry's full-screen transcript viewer, Esc unfocuses. Handled before
-                // the global Esc so Esc steps out of the panel instead of quitting.
-                match key {
-                    KeyKind::Up => {
-                        let n = app.activity_len();
-                        if n > 0 {
-                            app.activity_idx = (app.activity_idx + n - 1) % n;
-                        }
+                forge_tui::PanelKey::OpenChild(id) => {
+                    if !child_feed.open(&mut app, &id) {
+                        app.note("could not read that subagent's session");
                     }
-                    KeyKind::Down => {
-                        let n = app.activity_len();
-                        if n > 0 {
-                            app.activity_idx = (app.activity_idx + 1) % n;
-                        }
-                    }
-                    KeyKind::Enter => {
-                        let idx = app.activity_idx;
-                        if app.activity_len() == 0 {
-                            // Belt-and-braces (the guard above already excludes this): never enter
-                            // a viewer with zero entries — the inline alt-screen path used to panic
-                            // on the empty view list and take the whole session with it.
-                            app.activity_focused = false;
-                        } else if app.fullscreen {
-                            // Full-screen: open the in-loop viewer (same terminal, no nested
-                            // alt-screen). The main render loop keeps draining events, so the
-                            // selected entry auto-updates while open.
-                            app.open_viewer(idx);
-                            app.activity_focused = false;
-                        } else {
-                            // Inline: the live region is tiny, so take over a separate alternate
-                            // screen for the viewer and drain events in its refresh closure.
-                            tui.run_fullscreen(|| {
-                                forge_tui::run_transcript_viewer(idx, || {
-                                    while let Ok(msg) = rx.try_recv() {
-                                        match msg {
-                                            UiMsg::Event(e) => app.apply(e),
-                                            UiMsg::Permission { reply, .. } => {
-                                                let _ = reply.send(ConfirmOutcome::Deny);
-                                            }
-                                            UiMsg::Question { reply, .. } => {
-                                                let _ = reply.send(Vec::new());
-                                            }
+                    dirty = true;
+                    continue;
+                }
+                forge_tui::PanelKey::OpenPager(idx) => {
+                    if app.fullscreen {
+                        // A critic has no session of its own; its output is the viewer's.
+                        app.open_viewer(idx);
+                        app.activity_focused = false;
+                    } else {
+                        // Inline: the live region is tiny, so take over a separate alternate
+                        // screen for the viewer and drain events in its refresh closure.
+                        tui.run_fullscreen(|| {
+                            forge_tui::run_transcript_viewer(idx, || {
+                                while let Ok(msg) = rx.try_recv() {
+                                    match msg {
+                                        UiMsg::Event(e) => app.apply(e),
+                                        UiMsg::Permission { reply, .. } => {
+                                            let _ = reply.send(ConfirmOutcome::Deny.into());
+                                        }
+                                        UiMsg::Question { reply, .. } => {
+                                            let _ = reply.send(Vec::new());
+                                        }
+                                        UiMsg::ExpertAnswer { applied, .. } => {
+                                            let _ = applied.send(false);
                                         }
                                     }
-                                    app.activity_views()
-                                })
-                            })?;
-                        }
+                                }
+                                app.activity_views()
+                            })
+                        })?;
                     }
-                    KeyKind::Esc => {
-                        app.activity_focused = false;
-                    }
-                    _ => {}
+                    dirty = true;
+                    continue;
                 }
+            }
+
+            // Tool groups: Alt+↑/↓ focus a group, Alt+O opens or folds them all, and while a group
+            // has focus ↑/↓/Enter/Space/Esc drive it (any other key lets go and falls through).
+            if app.tool_group_key(key) {
                 dirty = true;
                 continue;
             }
@@ -2969,18 +3418,74 @@ pub(crate) async fn run_chat_tui(
             // Esc / Ctrl-C: while a turn is running it INTERRUPTS the AI (stops the response,
             // keeps Forge alive); while idle it quits. Checked before any prompt handling so the
             // user can never get wedged — interrupting also clears a pending permission/question.
-            if matches!(key, KeyKind::Esc) {
+            // Esc inside a permission note closes the note; the prompt answers it below.
+            if matches!(key, KeyKind::Esc) && app.permission_note().is_none() {
                 if busy {
-                    if let Some(h) = turn_handle.take() {
-                        h.abort(); // cancel the turn task; its DoneGuard drop releases the lock
+                    // The turn may have ended since the last frame, its closing events and done
+                    // signal still queued. Show what it said first, and if it had in fact finished
+                    // there is nothing to stop: the done signal settles it below.
+                    ui_events::apply_ui_msgs(
+                        &rx,
+                        &mut app,
+                        &mut steer_tracker,
+                        &mut queued_prompts,
+                        ui_events::PromptState {
+                            pending: &mut pending,
+                            pending_question: &mut pending_question,
+                            prompt_seq: &mut prompt_seq,
+                            trust_hint: ui_events::TrustHintInputs {
+                                rules: &hint_rules,
+                                workspace: &hint_workspace,
+                            },
+                        },
+                    );
+                    if ui_events::esc_has_nothing_to_stop(
+                        app.done,
+                        turn_handle.as_ref().is_some_and(|h| h.is_finished()),
+                        loop_state.is_some() || goal_state.is_some(),
+                    ) {
+                        // Leave the rest of this batch of input for the next pass, after the done
+                        // signal has cleared `busy`: keys typed behind the Esc (`/quit`) would
+                        // otherwise still meet a turn that is already over.
+                        dirty = true;
+                        break;
                     }
+                    if let Some(mut h) = turn_handle.take() {
+                        // Cancel the turn task; its DoneGuard drop releases the lock. A task past
+                        // its last await runs on to its result event, so wait for it to stop and
+                        // take what it said: a turn that finished anyway is not interrupted.
+                        let waits = pending.is_none() && pending_question.is_none();
+                        ui_events::stop_turn_task(&mut h, waits).await;
+                        ui_events::apply_ui_msgs(
+                            &rx,
+                            &mut app,
+                            &mut steer_tracker,
+                            &mut queued_prompts,
+                            ui_events::PromptState {
+                                pending: &mut pending,
+                                pending_question: &mut pending_question,
+                                prompt_seq: &mut prompt_seq,
+                                trust_hint: ui_events::TrustHintInputs {
+                                    rules: &hint_rules,
+                                    workspace: &hint_workspace,
+                                },
+                            },
+                        );
+                        if ui_events::esc_has_nothing_to_stop(
+                            app.done,
+                            false,
+                            loop_state.is_some() || goal_state.is_some(),
+                        ) {
+                            dirty = true;
+                            break;
+                        }
+                    }
+                    ui_events::record_user_interrupt(&session, &app.session_id);
                     turn_gen += 1; // discard the aborted turn's (now stale) done-signal
-                                   // Events the aborted turn already queued would otherwise render as a ghost
-                                   // block (and get glued onto the next reply) on the next drain.
-                    while rx.try_recv().is_ok() {}
+                    while rx.try_recv().is_ok() {} // nothing more is coming; drop any leftover
                     busy = false;
                     loop_state = None; // a `/loop` in progress stops on interrupt
-                    goal_state = None; // a `/goal` in progress stops on interrupt
+                    abandon_goal(&mut goal_state, &mut app); // a `/goal` in progress stops on interrupt
                     pending = None;
                     pending_question = None;
                     app.prompt = None;
@@ -3009,7 +3514,7 @@ pub(crate) async fn run_chat_tui(
                         ));
                         app.note("⏹ interrupted — continuing with the next queued prompt");
                     } else {
-                        app.note("⏹ interrupted — stopped responding");
+                        app.note(INTERRUPTED_NOTE);
                         pump_queue = !queued_prompts.is_empty();
                     }
                     dirty = true;
@@ -3025,26 +3530,19 @@ pub(crate) async fn run_chat_tui(
             }
             if let Some((tool, reply)) = pending.take() {
                 // Answering a permission prompt.
-                let outcome = match app.permission_key(key) {
-                    Some(outcome) => outcome,
+                let answer = match app.permission_key(key) {
+                    Some(answer) => answer,
                     None => {
                         pending = Some((tool, reply));
                         dirty = true;
                         continue;
                     }
                 };
-                let _ = reply.send(outcome);
+                // MCP tools get an in-memory rule only; the session core persists the rest.
+                let mcp = tool == forge_mcp::MCP_CALL || tool.contains("__");
+                app.note_permission_answer(&tool, &answer, mcp);
+                let _ = reply.send(answer);
                 app.prompt = None;
-                if outcome == ConfirmOutcome::AlwaysAllow {
-                    // The session core persists the rule, scoped to the command it approved.
-                    // MCP tools get an in-memory rule only; the session core persists the rest.
-                    let scope = if tool == forge_mcp::MCP_CALL || tool.contains("__") {
-                        "for this session"
-                    } else {
-                        "saved to .forge/config.toml"
-                    };
-                    app.note(&format!("✓ {tool} always allowed — {scope}"));
-                }
             } else if app.awaiting_question() {
                 // Answering an `ask_user` form (the turn task is blocked in `ask_form()`): the
                 // form owns the keyboard; Submit/Cancel reply on the channel.
@@ -3067,13 +3565,20 @@ pub(crate) async fn run_chat_tui(
                 // Enter is honored here, plus ↑/↓ history recall (so a prompt queued a moment
                 // ago can be recalled); palette, commands and temper-cycling wait until the turn
                 // is idle. A `/command` is held back (it needs the idle session).
+                if matches!(key, KeyKind::Up)
+                    && app.input.is_empty()
+                    && pull_back_queued(&mut queued_prompts, &steer, &mut app)
+                {
+                    dirty = true;
+                    continue;
+                }
                 let outcome =
                     if prompt_history.handle_key(&key, &mut app.input, &mut app.input_cursor)
                         || app.try_delete_paste_block(key)
                     {
                         InputOutcome::Editing
                     } else {
-                        handle_key(&mut app.input, &mut app.input_cursor, key)
+                        app.edit_key(key)
                     };
                 if let InputOutcome::Submit(raw_line) = outcome {
                     if crate::attach_paths::apply_paths(&mut app, &raw_line) {
@@ -3082,7 +3587,10 @@ pub(crate) async fn run_chat_tui(
                     }
                     let (line, imgs) = app.resolve_paste_blocks(raw_line);
                     let trimmed = line.trim();
-                    if trimmed.is_empty() {
+                    if route_bang(&line, true) == BangRoute::Busy {
+                        app.note(BANG_BUSY_NOTE);
+                        app.replace_input(line);
+                    } else if trimmed.is_empty() {
                         // An image with no words: keep it in the input so it is not lost.
                         for img in imgs {
                             app.attach_image(img, "image");
@@ -3091,21 +3599,32 @@ pub(crate) async fn run_chat_tui(
                         let autonomous = loop_state.is_some() || goal_state.is_some();
                         match route_busy_line(trimmed, &catalog, autonomous) {
                             BusyRoute::RunNow => {
-                                prompt_history.record(&line);
-                                local_lines.push((line.clone(), false));
+                                if let Some(refusal) = origin_refusal(trimmed) {
+                                    app.note(refusal);
+                                } else {
+                                    prompt_history.record(&line);
+                                    local_lines.push((line.clone(), false));
+                                }
                             }
                             BusyRoute::Queue => {
                                 prompt_history.record(&line);
                                 queue_command(&mut queued_prompts, &mut app, &line);
                             }
-                            BusyRoute::Refuse => app.note(
+                            BusyRoute::Refuse => app.note(refuse_note(&line).unwrap_or(
                                 "⏳ that command can't run mid-turn and was not queued — finish or Esc, then retype it",
-                            ),
+                            )),
                             BusyRoute::RefuseAutonomous => app.note(REFUSE_AUTONOMOUS_NOTE),
                         }
                     } else {
                         prompt_history.record(&line);
-                        queue_prompt(&mut queued_prompts, &steer, &mut app, line, imgs);
+                        queue_prompt(
+                            &mut queued_prompts,
+                            &steer,
+                            &mut app,
+                            line,
+                            imgs,
+                            tui_config.chat.follow_up.steers(),
+                        );
                     }
                 }
                 dirty = true;
@@ -3138,7 +3657,7 @@ pub(crate) async fn run_chat_tui(
                 open_models_root(&session, &mut app).await?;
             } else if matches!(key, KeyKind::NewSession) {
                 // Ctrl-N: start a fresh session (equivalent to /new).
-                if let DispatchOutcome::Quit = dispatch_command(
+                if let DispatchOutcome::Quit = dispatch_chat_command(
                     "/new",
                     &session,
                     Some(&mut tui),
@@ -3163,7 +3682,7 @@ pub(crate) async fn run_chat_tui(
                 }
             } else if matches!(key, KeyKind::SaveCheckpoint) {
                 // Ctrl-S: save a checkpoint (equivalent to /checkpoint).
-                if let DispatchOutcome::Quit = dispatch_command(
+                if let DispatchOutcome::Quit = dispatch_chat_command(
                     "/checkpoint",
                     &session,
                     Some(&mut tui),
@@ -3188,7 +3707,7 @@ pub(crate) async fn run_chat_tui(
                 }
             } else if matches!(key, KeyKind::UndoWrite) {
                 // Ctrl-Z: undo last write (equivalent to /undo).
-                if let DispatchOutcome::Quit = dispatch_command(
+                if let DispatchOutcome::Quit = dispatch_chat_command(
                     "/undo",
                     &session,
                     Some(&mut tui),
@@ -3212,8 +3731,8 @@ pub(crate) async fn run_chat_tui(
                     break;
                 }
             } else if matches!(key, KeyKind::CompactSession) {
-                // Ctrl-L: compact the conversation (equivalent to /compact).
-                match dispatch_command(
+                // Alt-L (configurable `compact`): compact the conversation, like /compact.
+                match dispatch_chat_command(
                     "/compact",
                     &session,
                     Some(&mut tui),
@@ -3264,7 +3783,7 @@ pub(crate) async fn run_chat_tui(
                 let outcome = if app.try_delete_paste_block(key) {
                     InputOutcome::Editing
                 } else {
-                    handle_key(&mut app.input, &mut app.input_cursor, key)
+                    app.edit_key(key)
                 };
                 match outcome {
                     InputOutcome::Submit(raw_line) => {
@@ -3274,9 +3793,27 @@ pub(crate) async fn run_chat_tui(
                         }
                         let (line, mut submit_images) = app.resolve_paste_blocks(raw_line);
                         prompt_history.record(&line);
-                        // `//foo` escapes to a literal prompt `/foo`; a bare `/cmd` typed without
-                        // the palette still dispatches as a command; everything else is a prompt.
-                        if let Some(rest) = line.strip_prefix("//") {
+                        // `!cmd` runs in the shell; `//foo` escapes to a literal prompt `/foo`; a
+                        // bare `/cmd` typed without the palette still dispatches as a command;
+                        // everything else is a prompt.
+                        if let BangRoute::Run(cmd) = route_bang(&line, false) {
+                            for img in std::mem::take(&mut submit_images) {
+                                app.attach_image(img, "image");
+                            }
+                            turn_gen += 1;
+                            turn_handle = Some(spawn_bang(
+                                cmd,
+                                tui_config.tui.respond_to_bash,
+                                &session,
+                                &done_tx,
+                                turn_gen,
+                                &mut app,
+                                &mut busy,
+                                &mut busy_since,
+                            ));
+                        } else if route_bang(&line, false) == BangRoute::Empty {
+                            app.note(BANG_EMPTY_NOTE);
+                        } else if let Some(rest) = line.strip_prefix("//") {
                             let (hooks, hook_workspace, hook_runner, hook_sid) = {
                                 let mut s = session.lock().await;
                                 s.name_from_prompt(&line);
@@ -3324,7 +3861,7 @@ pub(crate) async fn run_chat_tui(
                             for img in std::mem::take(&mut submit_images) {
                                 app.attach_image(img, "image");
                             }
-                            match dispatch_command(
+                            match dispatch_chat_command(
                                 &line,
                                 &session,
                                 Some(&mut tui),
@@ -3410,7 +3947,7 @@ pub(crate) async fn run_chat_tui(
                                         args,
                                     ));
                                 }
-                                DispatchOutcome::RunDuel { task } => {
+                                DispatchOutcome::RunDuel { spec } => {
                                     turn_gen += 1;
                                     turn_handle = Some(spawn_duel(
                                         &session,
@@ -3419,7 +3956,7 @@ pub(crate) async fn run_chat_tui(
                                         &mut app,
                                         &mut busy,
                                         &mut busy_since,
-                                        task,
+                                        spec,
                                         Arc::clone(&pending_duel),
                                     ));
                                 }
@@ -3461,7 +3998,8 @@ pub(crate) async fn run_chat_tui(
                                     max_minutes,
                                 } => {
                                     turn_gen += 1;
-                                    goal_state = Some(GoalState::new(
+                                    goal_state = Some(GoalState::begin(
+                                        &mut app,
                                         turn_gen,
                                         goal,
                                         gates,
@@ -3531,6 +4069,15 @@ pub(crate) async fn run_chat_tui(
                                     }
                                 }
                             }
+                        } else if pin_check::hold_prompt_for_unavailable_model(
+                            &session, &mut app, &line,
+                        )
+                        .await
+                        {
+                            for img in std::mem::take(&mut submit_images) {
+                                app.attach_image(img, "image");
+                            }
+                            dirty = true;
                         } else {
                             let (hooks, hook_workspace, hook_runner, hook_sid) = {
                                 let mut s = session.lock().await;
@@ -3565,7 +4112,17 @@ pub(crate) async fn run_chat_tui(
                                     // Expand `@path` mentions: read those files and ride their
                                     // contents along as turn guidance, leaving the echoed line clean.
                                     attach_at_images(&prompt, None, &session, &mut app).await;
-                                    let (file_blocks, included, skipped) = expand_at_files(&prompt);
+                                    let (mut file_blocks, included, skipped) =
+                                        expand_at_files(&prompt);
+                                    file_blocks.extend(
+                                        crate::mentions::apply(
+                                            &prompt,
+                                            std::path::Path::new("."),
+                                            &session,
+                                            &mut app,
+                                        )
+                                        .await,
+                                    );
                                     if !included.is_empty() {
                                         app.note(&format!("📎 included {}", included.join(", ")));
                                     }
@@ -3634,43 +4191,37 @@ pub(crate) async fn run_chat_tui(
                 }
             }
         }
+        set_remote_origin(false);
         if quit {
             break;
         }
 
         let apply_started = iter_started.map(|_| std::time::Instant::now());
-        let mut applied = false;
-        while let Ok(msg) = rx.try_recv() {
-            dirty = true;
-            applied = true;
-            match msg {
-                UiMsg::Event(e) => {
-                    // The running turn consumed a queued prompt: it must not run again as its own
-                    // turn once this one ends (and an interrupt must still send it, busy_queue.rs).
-                    steer_tracker.observe(&e, &mut queued_prompts, &mut app);
-                    app.apply(e)
-                }
-                UiMsg::Permission {
-                    tool,
-                    side_effect,
-                    reply,
-                } => {
-                    app.open_permission(&tool, &format!("{side_effect:?}"));
-                    pending = Some((tool, reply));
-                    // New prompt, new identity: remote answers rendered against an older prompt
-                    // now carry a stale seq and are ignored instead of approving this one.
-                    prompt_seq += 1;
-                }
-                UiMsg::Question { questions, reply } => {
-                    app.open_form(questions);
-                    pending_question = Some(reply);
-                    prompt_seq += 1;
-                }
-            }
-        }
+        let applied = ui_events::apply_ui_msgs(
+            &rx,
+            &mut app,
+            &mut steer_tracker,
+            &mut queued_prompts,
+            ui_events::PromptState {
+                pending: &mut pending,
+                pending_question: &mut pending_question,
+                prompt_seq: &mut prompt_seq,
+                trust_hint: ui_events::TrustHintInputs {
+                    rules: &hint_rules,
+                    workspace: &hint_workspace,
+                },
+            },
+        );
+        dirty |= applied;
         if let Some(started) = apply_started.filter(|_| applied) {
             forge_tui::perf::record(forge_tui::perf::Metric::Apply, started.elapsed());
         }
+        // Results of background slash commands (`/doctor`, `/diff`, `/mcp reconnect`).
+        dirty |= app.drain_deferred();
+        let (update_changed, update_installed) = update_flow::drain(&mut app, &upd_rx);
+        dirty |= update_changed | update_flow::animate(&mut app);
+        upgrade_noted |= update_installed;
+        dirty |= crate::reporting::poll(&mut app);
 
         // Drain remote-control inputs (a browser sent a prompt / answer / interrupt) and inject
         // them exactly like local keystrokes. We process the whole queue each iteration so a
@@ -3693,11 +4244,12 @@ pub(crate) async fn run_chat_tui(
             remote_inputs.extend(local_lines.drain(..).map(|(text, from_queue)| {
                 let input = remote::RemoteInput::Prompt {
                     text,
-                    attachments: Vec::new(),
+                    attachments: None,
                 };
                 (input, Some(from_queue))
             }));
             for (input, local) in remote_inputs {
+                set_remote_origin(local.is_none());
                 dirty = true;
                 pump_queue |= local == Some(true);
                 // Fleet-messaging "steer" delivery — outrank the queued backlog for the target's
@@ -3707,7 +4259,32 @@ pub(crate) async fn run_chat_tui(
                 // fleet-addressable), but `RemoteInput` is one shared enum, so this normalizes
                 // Steer the same way regardless: while idle there's no backlog to outrank, so it
                 // behaves exactly like a normal Prompt.
+                let mut queue_only = false;
                 let input = match input {
+                    remote::RemoteInput::QueueMove { index, text, to } => {
+                        if queue_edit::move_queued(&mut queued_prompts, &steer, index, &text, to) {
+                            app.set_queued(&queued_prompts);
+                        } else {
+                            push_remote_note(&mut remote_notes, STALE_QUEUE_EDIT_NOTE);
+                        }
+                        continue;
+                    }
+                    remote::RemoteInput::QueueSendNow { index, text } => {
+                        if !busy {
+                            continue;
+                        }
+                        if queue_edit::move_queued(&mut queued_prompts, &steer, index, &text, 0) {
+                            app.set_queued(&queued_prompts);
+                            remote::RemoteInput::Interrupt
+                        } else {
+                            push_remote_note(&mut remote_notes, STALE_QUEUE_EDIT_NOTE);
+                            continue;
+                        }
+                    }
+                    remote::RemoteInput::Queue { text, attachments } => {
+                        queue_only = true;
+                        remote::RemoteInput::Prompt { text, attachments }
+                    }
                     remote::RemoteInput::Steer { text } if busy && !is_command_line(&text) => {
                         prompt_history.record(&text);
                         steer.push_front(text.clone());
@@ -3734,7 +4311,7 @@ pub(crate) async fn run_chat_tui(
                     remote::RemoteInput::Steer { text }
                     | remote::RemoteInput::FollowUp { text } => remote::RemoteInput::Prompt {
                         text,
-                        attachments: Vec::new(),
+                        attachments: None,
                     },
                     other => other,
                 };
@@ -3755,7 +4332,7 @@ pub(crate) async fn run_chat_tui(
                         // plain-prompt branch below, exactly where the old ambient
                         // `remote_attach_mentions` were — so a `//`-escape or `/command` typed
                         // alongside an attachment still parses the ORIGINAL text, unchanged.
-                        let has_explicit_attachments = !attachments.is_empty();
+                        let has_explicit_attachments = attachments.is_some();
                         if has_explicit_attachments {
                             remote_attach_mentions.clear();
                         }
@@ -3771,20 +4348,14 @@ pub(crate) async fn run_chat_tui(
                             attachments,
                         )
                         .await;
-                        // `/keys` is host-only BY DESIGN: it runs a blocking fullscreen
-                        // configurator loop on the host terminal — dispatching it from here
-                        // would freeze the host TUI on a screen the remote can't see or drive.
-                        if local.is_none()
-                            && matches!(
-                                forge_tui::parse_command(&text),
-                                forge_tui::CommandAction::Keys
-                            )
-                        {
-                            push_remote_note(
-                                &mut remote_notes,
-                                "⌨ /keys is host-only (a fullscreen keybind configurator on the host terminal)",
-                            );
-                            continue;
+                        // Host-only commands (`/keys`, `/anywhere`, `/delete`) never run from a
+                        // remote or fleet channel: they block the host terminal on its own stdin
+                        // or change what leaves the machine, so the keyboard here is the gate.
+                        if local.is_none() {
+                            if let Some(refusal) = remote_command_refusal(&text) {
+                                push_remote_note(&mut remote_notes, refusal);
+                                continue;
+                            }
                         }
                         // Mid-turn: queue plain prompts to run after this turn, exactly like local
                         // typing. A `/command` follows `busy_policy`: it runs beside the turn
@@ -3815,15 +4386,22 @@ pub(crate) async fn run_chat_tui(
                                 }
                             } else {
                                 prompt_history.record(&text);
-                                steer.push_behind(
-                                    text.clone(),
-                                    queue_images::prompts_ahead(&queued_prompts),
-                                );
+                                if !queue_only {
+                                    steer.push_behind(
+                                        text.clone(),
+                                        queue_images::prompts_ahead(&queued_prompts),
+                                    );
+                                }
                                 queued_prompts.push(text.clone());
                                 app.set_queued(&queued_prompts);
                                 app.note(&format!(
-                                    "⏳ queued ({} pending) — sent at this turn's next step",
-                                    queued_prompts.len()
+                                    "⏳ queued ({} pending) — {}",
+                                    queued_prompts.len(),
+                                    if queue_only {
+                                        "runs when this turn finishes"
+                                    } else {
+                                        "sent at this turn's next step"
+                                    }
                                 ));
                             }
                         } else if let Some(rest) = text.strip_prefix("//") {
@@ -3861,7 +4439,7 @@ pub(crate) async fn run_chat_tui(
                                 ));
                             }
                         } else if text.starts_with('/') {
-                            match dispatch_command(
+                            match dispatch_chat_command(
                                 &text,
                                 &session,
                                 Some(&mut tui),
@@ -3946,7 +4524,7 @@ pub(crate) async fn run_chat_tui(
                                         args,
                                     ));
                                 }
-                                DispatchOutcome::RunDuel { task } => {
+                                DispatchOutcome::RunDuel { spec } => {
                                     turn_gen += 1;
                                     turn_handle = Some(spawn_duel(
                                         &session,
@@ -3955,7 +4533,7 @@ pub(crate) async fn run_chat_tui(
                                         &mut app,
                                         &mut busy,
                                         &mut busy_since,
-                                        task,
+                                        spec,
                                         Arc::clone(&pending_duel),
                                     ));
                                 }
@@ -3997,7 +4575,8 @@ pub(crate) async fn run_chat_tui(
                                     max_minutes,
                                 } => {
                                     turn_gen += 1;
-                                    goal_state = Some(GoalState::new(
+                                    goal_state = Some(GoalState::begin(
+                                        &mut app,
                                         turn_gen,
                                         goal,
                                         gates,
@@ -4110,7 +4689,16 @@ pub(crate) async fn run_chat_tui(
                                     &mut app,
                                 )
                                 .await;
-                                let (file_blocks, included, skipped) = expand_at_files(&prompt);
+                                let (mut file_blocks, included, skipped) = expand_at_files(&prompt);
+                                file_blocks.extend(
+                                    crate::mentions::apply(
+                                        &prompt,
+                                        &hook_workspace,
+                                        &session,
+                                        &mut app,
+                                    )
+                                    .await,
+                                );
                                 if !included.is_empty() {
                                     app.note(&format!("📎 included {}", included.join(", ")));
                                 }
@@ -4159,7 +4747,12 @@ pub(crate) async fn run_chat_tui(
                         )
                         .await;
                     }
-                    remote::RemoteInput::Allow { yes, seq } => {
+                    remote::RemoteInput::Allow {
+                        yes,
+                        seq,
+                        note,
+                        scope,
+                    } => {
                         // The seq must target the prompt pending NOW: a new prompt can be
                         // installed in the SAME loop iteration (UiMsg drain runs just above),
                         // so an un-gated Allow could approve a newer, more dangerous prompt
@@ -4170,12 +4763,11 @@ pub(crate) async fn run_chat_tui(
                                 "⚠ stale answer ignored — the prompt changed; review the current one",
                             );
                         } else if let Some((tool, reply)) = pending.take() {
-                            let outcome = if yes {
-                                ConfirmOutcome::Allow
-                            } else {
-                                ConfirmOutcome::Deny
-                            };
-                            let _ = reply.send(outcome);
+                            let _ = reply.send(remote::allow_reply(
+                                yes,
+                                note.as_deref(),
+                                scope.as_deref(),
+                            ));
                             app.prompt = None;
                             if yes {
                                 app.note(&format!("✓ remote allowed {tool}"));
@@ -4209,11 +4801,12 @@ pub(crate) async fn run_chat_tui(
                             if let Some(h) = turn_handle.take() {
                                 h.abort();
                             }
+                            ui_events::record_user_interrupt(&session, &app.session_id);
                             turn_gen += 1;
                             while rx.try_recv().is_ok() {}
                             busy = false;
                             loop_state = None;
-                            goal_state = None;
+                            abandon_goal(&mut goal_state, &mut app);
                             pending = None;
                             pending_question = None;
                             app.prompt = None;
@@ -4244,7 +4837,7 @@ pub(crate) async fn run_chat_tui(
                                     "⏹ remote interrupted — continuing with the next queued prompt",
                                 );
                             } else {
-                                app.note("⏹ remote interrupted — stopped responding");
+                                app.note(INTERRUPTED_NOTE);
                                 pump_queue = !queued_prompts.is_empty();
                             }
                         }
@@ -4275,7 +4868,12 @@ pub(crate) async fn run_chat_tui(
                         //    the seq-checked Allow/Answer inputs only.
                         // 2. Esc with nothing modal open and no turn running QUITS the host
                         //    TUI locally; remotely that's an accidental one-tap host kill.
-                        if pending.is_some() || app.awaiting_question() {
+                        if host_only_modal_open(&app) {
+                            push_remote_note(
+                                &mut remote_notes,
+                                "⌨ that menu is host-only — use the keyboard on this machine",
+                            );
+                        } else if pending.is_some() || app.awaiting_question() {
                             push_remote_note(
                                 &mut remote_notes,
                                 "⚠ a prompt is pending — answer it with its buttons",
@@ -4313,10 +4911,30 @@ pub(crate) async fn run_chat_tui(
                     remote::RemoteInput::OverlayCancel => {
                         remote_keys.extend(apply_overlay_input(&mut app, RemoteOverlayOp::Cancel));
                     }
+                    remote::RemoteInput::ProjectMove { path } => {
+                        if !workspace_menu::project_offer_remote(&session, &mut app, &path, true) {
+                            push_remote_note(
+                                &mut remote_notes,
+                                "⚠ that project offer is no longer current",
+                            );
+                        }
+                    }
+                    remote::RemoteInput::ProjectDismiss { path } => {
+                        if !workspace_menu::project_offer_remote(&session, &mut app, &path, false) {
+                            push_remote_note(
+                                &mut remote_notes,
+                                "⚠ that project offer is no longer current",
+                            );
+                        }
+                    }
                     // Normalized away above (into a queue-front insert + `continue`, or a plain
                     // `Prompt`) before this match ever sees it.
-                    remote::RemoteInput::Steer { .. } | remote::RemoteInput::FollowUp { .. } => {
-                        unreachable!("Steer and FollowUp are normalized above")
+                    remote::RemoteInput::Steer { .. }
+                    | remote::RemoteInput::FollowUp { .. }
+                    | remote::RemoteInput::Queue { .. }
+                    | remote::RemoteInput::QueueMove { .. }
+                    | remote::RemoteInput::QueueSendNow { .. } => {
+                        unreachable!("queue inputs are normalized above")
                     }
                 }
             }
@@ -4367,19 +4985,11 @@ pub(crate) async fn run_chat_tui(
                 // `/duel`: a finished report is waiting in `pending_duel` — open the picker over
                 // its candidates (diffstat / test badge / duration / cost) and hold the report +
                 // worktree guards in `duel_state` until the user picks a winner or cancels.
-                if let Some((report, guards)) = pending_duel.lock().unwrap().take() {
-                    if report.candidates.is_empty() {
-                        app.note("⚔ duel produced no usable candidates");
-                    } else {
-                        let rows = duel_picker_rows(&report);
-                        app.picker.open_with(
-                            forge_tui::PickerKind::Duel,
-                            &format!("⚔ duel — pick the winner ({} candidates)", rows.len()),
-                            rows,
-                        );
-                        duel_state = Some((report, guards));
-                    }
+                let finished_duel = pending_duel.lock().unwrap().take();
+                if let Some(result) = finished_duel {
+                    open_duel_picker(&mut app, &mut duel_state, result);
                 }
+                finish_duel_pr(&mut app, &mut duel_state, &pending_pr);
                 // `/loop`: if this was a loop turn, decide whether to run another iteration —
                 // sentinel/iteration-cap policy, then (only on genuine completion) quality gates,
                 // then the token/wall-clock budget.
@@ -4452,6 +5062,46 @@ pub(crate) async fn run_chat_tui(
                 if let Some(mut gs) = goal_state.take() {
                     if gs.gen == g {
                         let next = advance_goal(&mut gs, &session, &mut app, &project_cwd).await;
+                        if let GoalNext::Relay(plan) = &next {
+                            let started = goal_relay::switch_in_place(
+                                &session,
+                                Some(&mut tui),
+                                &mut app,
+                                plan,
+                            )
+                            .await;
+                            if let Some(DispatchOutcome::StartGoal {
+                                prompt,
+                                goal,
+                                gates,
+                                max_tokens,
+                                max_minutes,
+                            }) = started
+                            {
+                                turn_gen += 1;
+                                goal_state = Some(GoalState::begin(
+                                    &mut app,
+                                    turn_gen,
+                                    goal,
+                                    gates,
+                                    max_tokens,
+                                    max_minutes,
+                                ));
+                                arm_run_budget(&session, goal_state.as_ref().map(|s| &s.budget));
+                                last_prompt = Some(prompt.clone());
+                                turn_handle = Some(spawn_turn_with(
+                                    prompt,
+                                    vec![GOAL_GUIDANCE.to_string()],
+                                    Some(forge_types::TaskTier::Complex),
+                                    &session,
+                                    &done_tx,
+                                    turn_gen,
+                                    &mut app,
+                                    &mut busy,
+                                    &mut busy_since,
+                                ));
+                            }
+                        }
                         let steer =
                             |app: &mut forge_tui::App| dequeue_prompt(&mut queued_prompts, app);
                         if let Some(step) = launch_goal_step(
@@ -4619,14 +5269,20 @@ pub(crate) async fn run_chat_tui(
                 });
             }
         }
-        if notifier.enabled() {
+        if notifier.watching() {
             let awaiting = app
                 .prompt
                 .as_deref()
                 .or(app.question_prompt.as_deref())
                 .or(app.form.as_ref().map(|_| "A question needs your answer"));
-            if let Some(alert) = notifier.observe(busy, awaiting, app.unfocused, Instant::now()) {
-                notifier.deliver(&alert);
+            let errors = app.errors_seen;
+            match notifier.observe(busy, awaiting, errors, app.unfocused, Instant::now()) {
+                Some(notify::Alert::Invite { secs }) => {
+                    forge_config::mark_install_notice_seen(notify::INVITE_NOTICE);
+                    app.note(&notify::Alert::invite_text(secs));
+                }
+                Some(alert) => notifier.deliver(&alert),
+                None => {}
             }
         }
         // Claude-Code-style `[statusline] command`: debounced, detached, result delivered through
@@ -4699,6 +5355,47 @@ pub(crate) async fn run_chat_tui(
             // Same settle-then-stop reveal as the mesh inspector; while the run is busy the
             // normal spinner tick keeps the row spinners animating past this point.
             app.workflow.anim_tick += 1;
+            dirty = true;
+        }
+        if run_menu_driver.tick(&mut app) {
+            dirty = true;
+        }
+        if workspace_menu::tick(&mut app) {
+            dirty = true;
+        }
+        if anywhere_driver.tick(&mut app) {
+            dirty = true;
+        }
+        if notes_driver.tick(&mut app) {
+            dirty = true;
+        }
+        if import_driver.tick(&mut app) {
+            dirty = true;
+        }
+        if issues_driver.tick(&mut app) {
+            dirty = true;
+        }
+        if queue_driver.tick(&mut app) {
+            dirty = true;
+        }
+        if ci_driver.tick(&mut app) {
+            dirty = true;
+        }
+        if ship_driver.tick(&mut app) {
+            dirty = true;
+        }
+        if let Some(done) = import_driver.take_switch() {
+            if busy {
+                app.note("⚠ a turn is running: run /continue-claude again when it finishes");
+            } else {
+                import_menu::switch_in_place(done, &session, &mut tui, &mut app).await;
+            }
+            dirty = true;
+        }
+        if agents_driver.tick(&mut app) {
+            dirty = true;
+        }
+        if pane_host.tick(&mut app, &session) {
             dirty = true;
         }
         if app.usage_overlay.open {
@@ -4977,8 +5674,7 @@ pub(crate) async fn run_chat_tui(
                     .read()
                     .map(|cwd| cwd.display().to_string())
                     .unwrap_or_default();
-                let project =
-                    forge_config::project_initialization(std::path::Path::new(&remote_cwd));
+                let project = remote_project_init.get(std::path::Path::new(&remote_cwd));
                 let mut snap = build_snapshot_frame(
                     &app,
                     SnapshotIdentity {
@@ -4990,6 +5686,8 @@ pub(crate) async fn run_chat_tui(
                         project_init_hint: project.hint,
                         exposure,
                         model_pinned: cached_model_pinned,
+                        worktree_setup: None,
+                        worktree_base: None,
                     },
                     remote_copy_text.clone(),
                     prompt_seq,
@@ -5001,7 +5699,10 @@ pub(crate) async fn run_chat_tui(
                 // Change-only broadcast: while busy this branch runs every 16ms, and
                 // `watch::send` notifies every subscriber unconditionally — without this
                 // compare each client got ~60 identical JSON frames/s for a whole turn.
-                if last_remote_snap.as_ref() != Some(&snap) {
+                if last_remote_snap.as_ref() != Some(&snap)
+                    && !remote_stream_pacer.hold(last_remote_snap.as_ref(), &snap)
+                {
+                    remote_stream_pacer.sent();
                     remote_revision += 1;
                     snap.revision = remote_revision;
                     last_remote_snap = Some(snap.clone());
@@ -5036,8 +5737,9 @@ pub(crate) async fn run_chat_tui(
         }
     }
     forge_tui::perf::flush();
-    {
-        let (hooks, sid, workspace) = {
+    run_menu_driver.shutdown();
+    let (resume_hint, final_session_id) = {
+        let (hooks, sid, workspace, hint) = {
             let s = session.lock().await;
             // Save the final view on clean exit so resuming this session restores the screen.
             if let Some(json) = app.view_snapshot_json() {
@@ -5047,15 +5749,30 @@ pub(crate) async fn run_chat_tui(
                 s.hooks().to_vec(),
                 s.session_id().to_string(),
                 s.workspace_root().to_path_buf(),
+                exit_hint::exit_hint(&s),
             )
         };
-        forge_core::hooks::run_session_hooks_in(
+        forge_core::hooks::run_session_hooks_with(
             &hooks,
             forge_config::HookEvent::SessionEnd,
             &sid,
             Some(&workspace),
+            "prompt_input_exit",
         )
         .await;
+        (hint, sid)
+    };
+    // The terminal is restored when the TUI drops; the hint goes after that so it lands in the
+    // scrollback the person is left with, not on the alternate screen that vanishes.
+    drop(tui);
+    if restart_after_exit {
+        let resume = resume_hint.is_some().then_some(final_session_id.as_str());
+        if let Err(e) = update_flow::exec_new_build(resume) {
+            eprintln!("could not restart Forge: {e} — start it again by hand");
+        }
+    }
+    if let Some(line) = resume_hint {
+        println!("{line}");
     }
     Ok(())
 }
@@ -5072,6 +5789,25 @@ pub(crate) use support::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saving_an_expert_setting_that_leaves_it_unusable_says_so() {
+        assert_eq!(
+            saved_status_with("harness.expert.model", None),
+            "✓ saved harness.expert.model"
+        );
+        let warned = saved_status_with(
+            "harness.expert.model",
+            Some("codex-oauth::gpt-5.6-sol needs a budget: set harness.expert.budget"),
+        );
+        assert!(warned.starts_with("⚠ saved harness.expert.model, expert still off:"));
+        assert!(warned.contains("set harness.expert.budget"));
+        assert_eq!(
+            config_saved_status("tui.theme"),
+            "✓ saved tui.theme",
+            "other settings never load the expert"
+        );
+    }
 
     #[test]
     fn plan_step_status_follows_the_task_the_step_seeded() {
@@ -5116,6 +5852,7 @@ mod tests {
             tool_name: None,
             tool_phase: None,
             nudge: false,
+            stats: forge_store::RowStats::default(),
         };
         let epoch = Some(1_000);
 
@@ -5185,6 +5922,7 @@ mod tests {
                 tool_name: None,
                 tool_phase: None,
                 nudge: true,
+                stats: forge_store::RowStats::default(),
             },
             epoch,
         );
@@ -5217,6 +5955,7 @@ mod tests {
                 tool_name: Some("read_file".into()),
                 tool_phase: Some(forge_store::ToolPhase::Result),
                 nudge: false,
+                stats: forge_store::RowStats::default(),
             },
             epoch,
         );
@@ -5238,6 +5977,7 @@ mod tests {
                 tool_name: Some("read_file".into()),
                 tool_phase: Some(forge_store::ToolPhase::Call),
                 nudge: false,
+                stats: forge_store::RowStats::default(),
             },
             epoch,
         );
@@ -5257,6 +5997,7 @@ mod tests {
                 tool_name: None,
                 tool_phase: Some(forge_store::ToolPhase::Result),
                 nudge: false,
+                stats: forge_store::RowStats::default(),
             },
             epoch,
         );
@@ -5292,6 +6033,8 @@ mod tests {
                 project_init_hint: None,
                 exposure: "loopback".into(),
                 model_pinned: false,
+                worktree_setup: None,
+                worktree_base: None,
             },
             None,
             0,
@@ -5680,10 +6423,19 @@ mod tests {
             image: true,
         }];
 
-        let mentions =
-            resolve_prompt_attachments(&session, &mut app, &mut remote_notes, &cwd, attachments)
-                .await;
-        assert!(mentions.is_empty(), "no non-image attachments in this list");
+        let mentions = resolve_prompt_attachments(
+            &session,
+            &mut app,
+            &mut remote_notes,
+            &cwd,
+            Some(attachments),
+        )
+        .await;
+        assert_eq!(
+            mentions,
+            vec![real_path.display().to_string()],
+            "the image's upload path is recorded as a mention so the stored user row keeps it"
+        );
 
         let images = session.lock().await.take_pending_images();
         assert_eq!(
@@ -5697,8 +6449,8 @@ mod tests {
             "the stale ambient image from the unrelated Attach must not leak in"
         );
 
-        // An empty attachments list (the fallback case) must leave ambient state untouched —
-        // it's a no-op, not a second discard.
+        // An absent list (older client / TUI) must leave ambient state untouched — it's a
+        // no-op, not a second discard.
         session
             .lock()
             .await
@@ -5707,16 +6459,56 @@ mod tests {
                 data_base64: "still-ambient".into(),
             }]);
         let mentions =
-            resolve_prompt_attachments(&session, &mut app, &mut remote_notes, &cwd, Vec::new())
-                .await;
+            resolve_prompt_attachments(&session, &mut app, &mut remote_notes, &cwd, None).await;
         assert!(mentions.is_empty());
         let images = session.lock().await.take_pending_images();
         assert_eq!(
             images.len(),
             1,
-            "empty list leaves ambient pending_images alone"
+            "absent list leaves ambient pending_images alone"
         );
         assert_eq!(images[0].data_base64, "still-ambient");
+
+        // An EMPTY list is authoritative: a tray item the user removed (already uploaded, so
+        // ambient on the host) must not ride this prompt.
+        session
+            .lock()
+            .await
+            .attach_images(vec![forge_types::ImageAttachment {
+                media_type: "image/gif".into(),
+                data_base64: "removed-from-tray".into(),
+            }]);
+        let mentions = resolve_prompt_attachments(
+            &session,
+            &mut app,
+            &mut remote_notes,
+            &cwd,
+            Some(Vec::new()),
+        )
+        .await;
+        assert!(mentions.is_empty());
+        assert!(
+            session.lock().await.take_pending_images().is_empty(),
+            "empty explicit list discards the ambient image"
+        );
+
+        // Loading for a busy (queued) prompt returns the image instead of attaching it, so it
+        // can travel with the queue entry.
+        let loaded = load_prompt_attachments(
+            &mut app,
+            &mut remote_notes,
+            &cwd,
+            vec![remote::PromptAttachment {
+                path: real_path.display().to_string(),
+                image: true,
+            }],
+        );
+        assert_eq!(loaded.images.len(), 1);
+        assert_eq!(loaded.mentions, vec![real_path.display().to_string()]);
+        assert!(
+            session.lock().await.take_pending_images().is_empty(),
+            "the session's ambient images stay untouched"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5760,10 +6552,10 @@ mod tests {
             &mut app,
             &mut remote_notes,
             &cwd,
-            vec![remote::PromptAttachment {
+            Some(vec![remote::PromptAttachment {
                 path: outside.display().to_string(),
                 image: false,
-            }],
+            }]),
         )
         .await;
         assert!(mentions.is_empty(), "refused path never becomes a mention");

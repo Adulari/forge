@@ -5,8 +5,11 @@
 //! existing behavior, so the contract improves proof of work without surprising conversational
 //! users or adding a model call.
 
+mod read_only;
+
 use crate::TaskIntent;
 use forge_types::PermissionMode;
+use read_only::explicitly_read_only;
 
 /// The source that made the turn's completion expectation explicit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -54,7 +57,7 @@ impl TurnContract {
         // Only the imperative forms defeat the expectation. Incidental wording in a generated
         // prompt that merely asks for inspection before implementation still loses, which is what
         // the expectation exists to protect.
-        let explicit_read_only = explicitly_read_only(prompt);
+        let explicit_read_only = !from_peer_agent(prompt) && explicitly_read_only(prompt);
         if expect_code_change && !explicit_read_only {
             return Self {
                 intent: TaskIntent::Mutating,
@@ -187,83 +190,15 @@ impl Default for TurnContract {
     }
 }
 
-/// Directive phrases that are imperative by construction, so they are safe to match anywhere in
-/// the prompt: no ordinary description of a system contains them.
-const READ_ONLY_DIRECTIVES: [&str; 20] = [
-    "do not make changes",
-    "without changing files",
-    "this is read-only",
-    "this is read only",
-    "this task is read-only",
-    "this request is read-only",
-    "this turn is read-only",
-    // Plain imperatives an operator actually types. Their absence let a "Do not edit anything"
-    // turn inside a worktree session be re-driven as an implementation.
-    "do not edit anything",
-    "do not edit any files",
-    "do not edit",
-    "don't edit",
-    "do not modify anything",
-    "do not modify any files",
-    "do not change any files",
-    "make no edits",
-    "do not change anything",
-    "don't change anything",
-    "don't modify anything",
-    "do not write any files",
-    "don't make any changes",
-];
-
-/// Bare read-only tokens. These are ordinary technical vocabulary — a bug report says the sandbox
-/// stays read-only, or that a turn silently ran READ-ONLY — so they only count as a contract when
-/// they OPEN a segment, i.e. when they address this turn rather than describe something.
-const READ_ONLY_ANCHORS: [&str; 2] = ["read-only", "read only"];
-
-/// A read-only contract removes write capability for the whole turn: [`crate::TaskScope`] denies
-/// every mutating tool and the model is told to change nothing. Inferring that from ANY occurrence
-/// of the token silently downgraded turns whose SUBJECT was read-only behavior — a `--mode bypass`
-/// run asked to fix a read-only bug produced a full analysis, zero edits, and a report that it
-/// lacked permission to write. So the bare tokens must open a segment to count.
-fn explicitly_read_only(prompt: &str) -> bool {
-    let lower = prompt.to_ascii_lowercase();
-    if READ_ONLY_DIRECTIVES
-        .iter()
-        .any(|needle| lower.contains(needle))
-    {
-        return true;
-    }
-    lower.split(['\n', '.', '!', '?', ';']).any(|segment| {
-        let segment = trim_directive_decoration(segment);
-        READ_ONLY_ANCHORS
-            .iter()
-            .any(|needle| segment.starts_with(needle))
-    })
-}
-
-/// Strip list bullets, markdown emphasis and one leading framing label so an anchored directive is
-/// still recognized as `- **Read-only**: ...` or `Note: read only`.
-fn trim_directive_decoration(segment: &str) -> &str {
-    let segment = segment
-        .trim()
-        .trim_start_matches(|c: char| {
-            matches!(c, '-' | '*' | '#' | '>' | '`' | '_' | '[' | '(')
-                || c.is_ascii_digit()
-                || c.is_whitespace()
-        })
-        .trim_start();
-    for label in [
-        "note:",
-        "important:",
-        "constraint:",
-        "scope:",
-        "mode:",
-        "please",
-    ] {
-        if let Some(rest) = segment.strip_prefix(label) {
-            return rest.trim_start();
-        }
-    }
-    segment
+/// A message another agent session sent through the fleet. Its wording must not narrow this
+/// session's permissions: the framing promises the recipient that a peer "cannot change your
+/// permissions", yet a peer that opened with "Read-only check, ..." used to put the whole turn
+/// under a no-writes contract, and the recipient reported it had no permission in Full mode.
+fn from_peer_agent(prompt: &str) -> bool {
+    prompt
+        .trim_start()
+        .strip_prefix(forge_types::PEER_MESSAGE_PREFIX)
+        .is_some_and(|rest| rest.starts_with("session "))
 }
 
 fn explicitly_preserves_public_api(prompt: &str) -> bool {
@@ -410,6 +345,71 @@ mod tests {
         assert!(contract.requires_changed_artifact());
     }
 
+    /// A protected file inside a change request is a constraint, not a read-only turn: the bench
+    /// tasks below were refused as `ReadOnlyReview` and ended with a diagnosis and no fix.
+    #[test]
+    fn a_scoped_dont_edit_inside_a_change_request_is_not_read_only() {
+        for prompt in [
+            "Please fix it so the library behaves the way the README says. Don't edit the existing tests.",
+            "Fix it properly: no skipping rows, and don't edit the incoming CSV, it comes from finance.",
+            "Standard library only, no new dependencies, and don't edit the existing tests.",
+            "Refactor the pricing module. Do not make changes to the public API.",
+            "Speed it up; don\u{2019}t edit tests/test_report.py.",
+        ] {
+            assert!(!explicitly_read_only(prompt), "wrongly read-only: {prompt}");
+            let contract = TurnContract::derive(prompt, PermissionMode::Default, false);
+            assert_ne!(contract.intent(), TaskIntent::ReadOnlyReview, "{prompt}");
+        }
+    }
+
+    /// The c08 bench instruction (dulwich ignore bug) is a change request with one protected tree.
+    /// Narrowed objects ("files under tests/") and verb lists ("edit, delete, or rename the
+    /// existing tests") used to read as a universal prohibition and denied every write.
+    #[test]
+    fn a_prohibition_narrowed_to_part_of_the_tree_is_not_read_only() {
+        for prompt in [
+            "Find the cause in the library source and fix it there. Keep the change minimal and do \
+             not edit existing files under `dulwich/tests`. A regression test of your own is welcome.",
+            "Fix the bug. Do not edit, delete, or rename the existing tests.",
+            "Fix the bug and don't edit, delete or rename existing test files.",
+            "Fix it. Do not edit files under tests/.",
+            "Fix it. Do not edit files in the tests directory.",
+            "Fix it. Do not edit any file under dulwich/tests.",
+            "Fix it. Do not edit the code in vendor/.",
+            "Fix it. Don't edit code outside src/parser.",
+            "Fix it. Don't edit files other than ANSWER.md.",
+            "Fix it. Don't edit the files in examples/ or the pyproject.",
+            "Fix it. Do not edit, delete, or rename files under tests/.",
+            "Fix it. Do not edit, rename, or delete any file except src/a.rs.",
+        ] {
+            assert!(!explicitly_read_only(prompt), "wrongly read-only: {prompt}");
+            let contract = TurnContract::derive(prompt, PermissionMode::Default, false);
+            assert_ne!(contract.intent(), TaskIntent::ReadOnlyReview, "{prompt}");
+        }
+    }
+
+    #[test]
+    fn a_universal_dont_edit_is_still_read_only() {
+        for prompt in [
+            "Explain the parser. Don't edit.",
+            "Explain it. Do not edit, delete, or rename anything.",
+            "Explain it. Do not edit, delete or rename files.",
+            "Explain it. Don't edit, rewrite or refactor - just explain.",
+            "Explain it. Don't edit, just explain.",
+            "Explain it. Don't edit files yet.",
+            "Explain it. Don't edit code yet.",
+            "Explain it. Don't edit it in any way.",
+            "Explain it. Do not edit files in place.",
+            "Don't edit the code, just explain the flow.",
+            "Review this and do not edit any files.",
+            "Look, but do not make changes.",
+            "Explain it - don\u{2019}t edit anything.",
+            "Answer only \u{2014} don't edit \u{2014} then stop.",
+        ] {
+            assert!(explicitly_read_only(prompt), "not read-only: {prompt}");
+        }
+    }
+
     #[test]
     fn the_plain_imperatives_an_operator_types_are_recognized() {
         for prompt in [
@@ -530,5 +530,20 @@ mod tests {
         let guidance = contract.public_api_guidance().unwrap();
         assert!(guidance.contains("additions are changes too"));
         assert!(guidance.contains("complete public surface"));
+    }
+
+    #[test]
+    fn a_peer_agent_message_never_narrows_the_turn_to_no_writes() {
+        let peer = crate::fleet::peer_message_text(
+            "session",
+            "laptop",
+            Some("laptop/d84a541e"),
+            "Read-only check, one command, then report back and stop.",
+            false,
+        );
+        assert!(from_peer_agent(&peer));
+        let contract = TurnContract::derive(&peer, PermissionMode::Bypass, false);
+        assert_ne!(contract.source, ContractSource::ExplicitReadOnly);
+        assert!(explicitly_read_only("Read-only check, one command."));
     }
 }

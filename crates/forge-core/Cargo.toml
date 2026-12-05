@@ -13,6 +13,7 @@ name = "forge_core"
 [dependencies]
 forge-types.workspace = true
 forge-config.workspace = true
+forge-reporting.workspace = true
 forge-index.workspace = true
 forge-lsp.workspace = true
 forge-mcp.workspace = true
@@ -29,9 +30,14 @@ toml = "1.1"
 thiserror.workspace = true
 tracing.workspace = true
 globset.workspace = true
+# Expands a shell word's wildcards the way `sh` would, so the Ask auto-allow can see which files a
+# `cat .e*` names (permission/ask_shell.rs).
+glob = "0.3"
 shell-words.workspace = true
 async-trait.workspace = true
 futures.workspace = true
+# `type: "http"` hooks (hooks_http.rs).
+reqwest.workspace = true
 similar.workspace = true
 tiktoken-rs.workspace = true
 tokio = { workspace = true }
@@ -43,10 +49,11 @@ libc.workspace = true
 hex = "0.4"
 # Wall-clock time for the per-turn `[time]` context line (clock.rs): the model was never told what
 # day it is, so it answered "today" from its training cutoff.
-chrono.workspace = true
+jiff.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true }
+forge-types = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["test-util"] }
 forge-tui.workspace = true
 # In-memory secret_store for tests (resolver=2: does not leak into production builds).
 forge-config = { workspace = true, features = ["test-secrets"] }

@@ -14,7 +14,7 @@
 //! read-only `read_file`/`list_dir`/`search`). Recursive delegation is disabled by default and
 //! bounded by `mesh.subagents.max_depth` when explicitly enabled. Named agent types load from
 //! `.forge/agents/*.md` (system prompt + optional tool subset + optional pinned tier);
-//! unknown/inline agents use the default read-only investigator and are mesh-routed.
+//! unknown/inline agents use the built-in `general-purpose` type (every tool) and are mesh-routed.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -33,24 +33,69 @@ use crate::{worktree, CoreError};
 /// The virtual tool name the parent model calls to delegate subtasks.
 pub const SPAWN_AGENTS_TOOL: &str = "spawn_agents";
 
-/// Tools a subagent may use in Phase 1: read-only investigation only. Writes/shell require an
-/// agent-type opt-in (Phase 2) plus a permitting mode; the safety denylist always applies.
-const SUBAGENT_TOOLS: &[&str] = &["read_file", "list_dir", "search"];
+/// The built-in agent type a request with no (or an unknown) `agent` resolves to: every tool, the
+/// parent's temper.
+pub const GENERAL_PURPOSE_AGENT: &str = "general-purpose";
 
 const SUBAGENT_SYSTEM: &str = "You are a focused Forge subagent working on ONE delegated \
-    subtask. Investigate with the tools you have and return a concise, self-contained answer \
-    to the task — just the result the parent agent needs, no preamble.";
+    subtask. Do the task with the tools you have, editing files and running commands when it \
+    calls for it, and return a concise, self-contained answer — just the result the parent \
+    agent needs, no preamble. If a tool call is refused, say so plainly in your answer.";
 
+/// A permission question a child raises when its tool call needs approval.
+#[derive(Debug, Clone)]
+pub struct ChildQuestion {
+    /// The child's display name, so the prompt can say who is asking.
+    pub child: String,
+    pub tool: String,
+    pub side_effect: forge_types::SideEffect,
+    pub args: serde_json::Value,
+}
+
+/// The parent surface's answer to a [`ChildQuestion`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChildAnswer {
+    Allow,
+    /// With the note the user typed, if any.
+    Deny(Option<String>),
+}
+
+/// How a child reaches someone who can approve a call the permission gate says to ask about. The
+/// parent turn is blocked inside its `spawn_agents` call, so its own prompt can host the question.
+/// Absent for headless contexts, where the call is refused with a reason instead.
+pub type ChildAsker = Arc<
+    dyn Fn(
+            ChildQuestion,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ChildAnswer> + Send>>
+        + Send
+        + Sync,
+>;
+
+mod detached;
+pub use detached::{
+    format_admission, format_subagent_list, resolve_detached_address, spawn_detached,
+    DetachedRegistry, DetachedSink,
+};
 mod execution;
+mod nested;
 pub use execution::sum_usage;
 use execution::{execute_tool, tool_result_failed};
+use nested::run_nested_spawn;
 
+mod progress;
 mod requests;
+mod resume_repair;
+pub(crate) mod structured;
+#[cfg(test)]
+mod structured_tests;
+#[cfg(test)]
+mod write_tests;
 pub use requests::{
-    cancel_subagent_spec, is_write_capable, list_subagents_spec, parse_detached_flag,
-    parse_requests, resolve, resolve_child_address, rewrite_args_for_root, send_to_agent_spec,
-    spawn_agents_spec, spawn_agents_spec_for, spawn_agents_spec_with, AdmissionHandle,
-    AgentRequest, ResolvedAgent, CANCEL_SUBAGENT_TOOL, LIST_SUBAGENTS_TOOL, SEND_TO_AGENT_TOOL,
+    cancel_subagent_spec, effective_tools, find_agent, is_write_capable, list_subagents_spec,
+    narrowed_mode, parse_detached_flag, parse_requests, resolve, resolve_child_address,
+    rewrite_args_for_root, send_to_agent_spec, spawn_agents_spec, spawn_agents_spec_for,
+    spawn_agents_spec_with, system_prompt_with_skills, AdmissionHandle, AgentRequest,
+    ResolvedAgent, CANCEL_SUBAGENT_TOOL, LIST_SUBAGENTS_TOOL, SEND_TO_AGENT_TOOL,
 };
 
 /// Shared, cheaply-cloneable machinery a subagent needs — the same backends the parent uses.
@@ -83,6 +128,11 @@ pub struct AgentCtx {
     /// than read back off `config` here, so the runtime command and the config default meet in ONE
     /// place and a child can never disagree with the session that spawned it.
     pub inherit_pin: bool,
+    /// Where a child's `Ask` decision is sent. `None` = nobody can be asked: the call is refused.
+    pub asker: Option<ChildAsker>,
+    /// The parent turn's run or turn deadline, if either is set: a child waiting out a provider
+    /// outage (`mesh.outage_wait_secs`) never waits past it. `None` = bounded by the allowance only.
+    pub outage_deadline: Option<std::time::Instant>,
 }
 
 /// The result of running one child agent.
@@ -90,6 +140,8 @@ pub struct AgentCtx {
 pub struct SubagentOutcome {
     pub final_text: String,
     pub ok: bool,
+    /// Set when the parent asked for a schema-validated result.
+    pub(crate) structured: Option<structured::StructuredResult>,
 }
 
 /// Run one child agent to completion against `child_id` (a persisted child session): route the
@@ -198,7 +250,8 @@ pub async fn run_subagent(
 ) -> Result<SubagentOutcome, CoreError> {
     let task = agent.task.as_str();
     // `decision` is a parameter (routed once by the caller); no second route_child here.
-    let transcript = vec![Message::system(&agent.system_prompt), Message::user(task)];
+    let system = child_system_prompt(ctx, agent);
+    let transcript = vec![Message::system(&system), Message::user(task)];
     ctx.store.add_message(child_id, 0, Role::User, task, None)?;
     run_agent_loop(
         ctx, child_id, agent, decision, budget, transcript, 1, on_delta,
@@ -221,20 +274,11 @@ pub async fn resume_subagent(
     budget: BudgetState,
     on_delta: &mut (dyn FnMut(StreamEvent) + Send),
 ) -> Result<SubagentOutcome, CoreError> {
+    resume_repair::close_dangling_tool_calls(&ctx.store, child_id)?;
     let stored = ctx.store.load_messages(child_id)?;
     let mut transcript = Vec::with_capacity(stored.len() + 2);
-    transcript.push(Message::system(&agent.system_prompt));
-    for m in stored {
-        let visibility = m.visibility;
-        let mut msg = match m.role {
-            Role::System => Message::system(&m.content),
-            Role::User => Message::user(&m.content),
-            Role::Assistant => Message::assistant_tool_calls(&m.content, m.tool_calls),
-            Role::Tool => Message::tool_result(m.tool_call_id.as_deref().unwrap_or(""), m.content),
-        };
-        msg.visibility = visibility;
-        transcript.push(msg);
-    }
+    transcript.push(Message::system(child_system_prompt(ctx, agent)));
+    transcript.extend(stored.into_iter().map(resume_repair::replay_message));
     transcript.push(Message::user(follow_up));
     let seq = ctx.store.next_message_seq(child_id)?;
     ctx.store
@@ -252,6 +296,10 @@ pub async fn resume_subagent(
     .await
 }
 
+fn child_system_prompt(ctx: &AgentCtx, agent: &ResolvedAgent) -> String {
+    system_prompt_with_skills(agent, &ctx.repo_root, ctx.config.commands.trust_project)
+}
+
 /// The child model↔tool loop shared by a fresh [`run_subagent`] and a [`resume_subagent`]
 /// follow-up: same toolset resolution, same failover chain, same persistence — only the
 /// starting transcript and message-seq offset differ.
@@ -267,20 +315,22 @@ async fn run_agent_loop(
     on_delta: &mut (dyn FnMut(StreamEvent) + Send),
 ) -> Result<SubagentOutcome, CoreError> {
     // The agent type may widen the toolset beyond read-only; writes/shell still pass the
-    // permission gate (where Ask→Deny in a child). The child can itself spawn subagents only
-    // while there is depth budget left (RFC subagent-orchestration Phase 3c).
-    let full = ToolRegistry::with_core_tools();
-    let can_recurse = ctx.depth < ctx.max_depth;
-    let allowed: Vec<&str> = if agent.tools.is_empty() {
-        SUBAGENT_TOOLS.to_vec()
-    } else {
-        agent
-            .tools
-            .iter()
-            .map(String::as_str)
-            .filter(|t| *t != SPAWN_AGENTS_TOOL)
-            .collect()
+    // permission gate (where Ask→Deny in a child) under the agent's temper, which can only be
+    // stricter than the parent's. The child can itself spawn subagents only while there is depth
+    // budget left (RFC subagent-orchestration Phase 3c) and its type does not disallow it.
+    let narrowed = AgentCtx {
+        mode: narrowed_mode(ctx.mode, agent.mode),
+        ..ctx.clone()
     };
+    let ctx = &narrowed;
+    let child_label = format!("{}-{}", agent.name, &child_id[..child_id.len().min(4)]);
+    let full = ToolRegistry::with_core_tools();
+    let can_recurse = ctx.depth < ctx.max_depth
+        && !agent
+            .disallowed_tools
+            .iter()
+            .any(|t| t == SPAWN_AGENTS_TOOL);
+    let allowed = effective_tools(agent, &full);
     let mut specs: Vec<ToolSpec> = allowed
         .iter()
         .filter_map(|name| full.get(name))
@@ -291,8 +341,19 @@ async fn run_agent_loop(
         })
         .collect();
     if can_recurse {
-        specs.push(spawn_agents_spec(ctx.config.mesh.subagents.max_agents));
+        let mut spec = spawn_agents_spec(ctx.config.mesh.subagents.max_agents);
+        if ctx.config.harness.subagent_output_schema {
+            structured::advertise_output_schema(&mut spec);
+        }
+        specs.push(spec);
     }
+    let (mut contract, mut schema_note) = structured::attach(
+        agent.output_schema.as_ref(),
+        ctx.config.harness.subagent_output_schema,
+        &decision.model,
+        &mut specs,
+        &mut transcript[0],
+    );
 
     let mut seq: i64 = seq_start;
     let mut next_seq = || {
@@ -311,16 +372,56 @@ async fn run_agent_loop(
     let stream_idle = std::time::Duration::from_secs(ctx.config.mesh.stream_idle_timeout_secs);
     let mut chain = decision.fallbacks.clone().into_iter();
     let mut active_model = decision.model.clone();
+    let mut outage: Option<crate::outage_wait::ChildOutage> = None;
 
-    let max_steps = ctx.config.mesh.max_steps.max(1);
-    for step in 0..max_steps {
+    let step_limit = progress::step_limit(agent.max_turns, ctx.config.mesh.max_steps);
+    let mut supervisor = progress::ChildSupervisor::new(
+        &ctx.config,
+        ctx.worktree_root
+            .clone()
+            .unwrap_or_else(|| ctx.repo_root.clone()),
+    );
+    let mut stalled: Option<String> = None;
+    'steps: for step in 0usize.. {
+        if contract
+            .as_ref()
+            .is_some_and(structured::Contract::wrap_spent)
+        {
+            break;
+        }
+        if step_limit.is_some_and(|limit| step >= limit) {
+            let armed = contract.as_mut().is_some_and(|c| {
+                c.wrap_armed() || c.arm_wrap_up(structured::WrapReason::StepLimit)
+            });
+            if !armed {
+                break;
+            }
+        }
+        let wrap_specs = structured::wrap_up_specs(
+            contract.as_ref(),
+            &mut transcript,
+            &ctx.store,
+            child_id,
+            &mut next_seq,
+        )?;
+        let wrapping = !wrap_specs.is_empty();
         // Forward the child's streamed deltas so the orchestrator can show live per-child
         // activity (RFC subagent-orchestration Phase 3b), with transparent failover.
         let mut resp = loop {
+            // A model that failed over to a bridge cannot be handed `submit_result`.
+            if let Some(note) =
+                structured::drop_for_bridge(&mut contract, &mut specs, &active_model)
+            {
+                schema_note = Some(note);
+            }
+            if wrapping && contract.is_none() {
+                // The wrap-up was the child's last call; a bridged model would get the full toolset.
+                break 'steps;
+            }
+            let step_specs: &[ToolSpec] = if wrapping { &wrap_specs } else { &specs };
             on_delta(StreamEvent::Reasoning(format!(
-                "model step {}/{}: waiting for `{active_model}`",
-                step + 1,
-                max_steps
+                "model step {}: waiting for `{active_model}`",
+                progress::step_label(step, step_limit)
             )));
             let activity = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let sink_activity = Arc::clone(&activity);
@@ -328,14 +429,27 @@ async fn run_agent_loop(
                 sink_activity.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 on_delta(ev);
             };
-            let completion = ctx
-                .provider
-                .complete(&active_model, &transcript, &specs, &mut sink);
+            // The agent type's `effort`, resolved against the routed model's own ladder.
+            let opts = forge_provider::CompletionOptions {
+                effort: agent.effort.filter(|_| !wrapping).and_then(|level| {
+                    forge_types::effort::resolve_id(&active_model, Some(level)).sent
+                }),
+                ..Default::default()
+            };
+            let completion = if opts.effort.is_some() {
+                ctx.provider
+                    .complete_with(&active_model, &transcript, step_specs, &opts, &mut sink)
+            } else {
+                ctx.provider
+                    .complete(&active_model, &transcript, step_specs, &mut sink)
+            };
             let idle = crate::effective_stream_idle(&*ctx.provider, &active_model, stream_idle);
+            let secs = ctx.config.mesh.first_event_timeout_secs;
+            let prompt = crate::completion_prefix_tokens(&transcript, step_specs);
             let first_event = if idle > stream_idle {
                 idle
             } else {
-                std::time::Duration::from_secs(ctx.config.mesh.first_event_timeout_secs)
+                crate::first_event_deadline(&active_model, idle, secs, prompt)
             };
             match crate::stream_with_first_event_timeout(
                 completion,
@@ -346,7 +460,10 @@ async fn run_agent_loop(
             )
             .await
             {
-                Ok(r) => break r,
+                Ok(r) => {
+                    outage = None;
+                    break r;
+                }
                 Err(e) if failover_enabled && e.is_retryable() => {
                     let _ = ctx.store.bench_for(
                         &active_model,
@@ -362,17 +479,50 @@ async fn run_agent_loop(
                             active_model = next;
                             continue;
                         }
-                        None => return Err(e.into()),
+                        None => {
+                            // Every model of the chain failed as an outage: wait for the provider
+                            // like the parent turn does (shared allowance and deadlines) and start
+                            // the chain again, instead of failing the parent's spawn.
+                            let allowance =
+                                std::time::Duration::from_secs(ctx.config.mesh.outage_wait_secs);
+                            let wait = if allowance.is_zero()
+                                || !crate::outage_wait::is_outage(&e)
+                                || !child_may_wait_out_outage(&decision)
+                            {
+                                None
+                            } else {
+                                outage
+                                    .get_or_insert_with(|| {
+                                        crate::outage_wait::ChildOutage::begin(
+                                            allowance,
+                                            ctx.outage_deadline,
+                                        )
+                                    })
+                                    .next_wait(&e)
+                            };
+                            let Some(wait) = wait else {
+                                return Err(e.into());
+                            };
+                            on_delta(StreamEvent::Reasoning(format!(
+                                "provider `{active_model}` is down ({e}); waiting {}s before trying again",
+                                wait.as_secs()
+                            )));
+                            tokio::time::sleep(wait).await;
+                            chain = decision.fallbacks.clone().into_iter();
+                            active_model = decision.model.clone();
+                            continue;
+                        }
                     }
                 }
                 Err(e) => return Err(e.into()),
             }
         };
-        resp.usage.cost_usd = ctx.pricing.cost_for(
-            &active_model,
-            resp.usage.input_tokens,
-            resp.usage.output_tokens,
-        );
+        // `cost_for_usage`, not the bare rate: it bills a subscription (codex) call at $0 and
+        // prices cache hits at their discounted rate, exactly like the parent turn.
+        resp.usage.cost_usd = ctx.pricing.cost_for_usage(&active_model, &resp.usage);
+        if let Some(c) = contract.as_mut().filter(|_| wrapping) {
+            c.spend_wrap_up();
+        }
 
         transcript.push(Message::assistant_tool_calls(
             &resp.content,
@@ -395,15 +545,57 @@ async fn run_agent_loop(
             .record_usage(child_id, &msg_id, &resp.usage, Some(&active_model))?;
 
         if !resp.wants_tools() {
-            final_text = resp.content;
-            break;
+            let Some(c) = contract.as_mut() else {
+                final_text = resp.content;
+                break;
+            };
+            match c.on_text(&resp.content) {
+                structured::Submit::Rejected(nudge) => {
+                    structured::push_nudge(
+                        &mut transcript,
+                        &ctx.store,
+                        child_id,
+                        next_seq(),
+                        &nudge,
+                    )?;
+                    continue;
+                }
+                structured::Submit::Accepted | structured::Submit::Exhausted(_) => {
+                    final_text = resp.content;
+                    break;
+                }
+            }
         }
 
+        let mut observations = Vec::new();
+        let mut submit_seen = false;
+        let mut finished = false;
         for call in &resp.tool_calls {
+            if let Some(c) = contract.as_mut() {
+                let taken = structured::Turn {
+                    msg_id: &msg_id,
+                    wrapping,
+                    finished,
+                    submit_seen: &mut submit_seen,
+                };
+                if let Some((text, done)) = structured::intercept(c, &ctx.store, call, taken)? {
+                    finished |= done;
+                    ctx.store.add_message_full(
+                        child_id,
+                        next_seq(),
+                        Role::Tool,
+                        &text,
+                        None,
+                        &[],
+                        Some(&call.id),
+                    )?;
+                    transcript.push(Message::tool_result(&call.id, text));
+                    continue;
+                }
+            }
             on_delta(StreamEvent::Reasoning(format!(
-                "model step {}/{}: running tool `{}`",
-                step + 1,
-                max_steps,
+                "model step {}: running tool `{}`",
+                progress::step_label(step, step_limit),
                 call.name
             )));
             let result = if call.name == SPAWN_AGENTS_TOOL && can_recurse {
@@ -411,7 +603,7 @@ async fn run_agent_loop(
                 // Grandchildren aren't shown in the live panel — they roll up into this result.
                 run_nested_spawn(ctx.clone(), child_id.to_string(), call.args.clone(), budget).await
             } else {
-                execute_tool(ctx, &full, &msg_id, call).await?
+                execute_tool(ctx, &full, &allowed, &child_label, &msg_id, call).await?
             };
             // Last outcome wins, not a permanent latch: a child that hits one failing tool call
             // but RECOVERS with a later successful one is not a failed child. (Seen live in a
@@ -420,10 +612,15 @@ async fn run_agent_loop(
             // siblings that failed without ever touching a tool showed ✓.)
             let failed = tool_result_failed(&result);
             ok = !failed;
+            let writes = full
+                .get(&call.name)
+                .is_some_and(|tool| tool.side_effect() == forge_types::SideEffect::Write);
+            observations.push(crate::loop_progress::CallObservation::for_call(
+                call, !failed, writes, &result,
+            ));
             on_delta(StreamEvent::Reasoning(format!(
-                "model step {}/{}: tool `{}` {}",
-                step + 1,
-                max_steps,
+                "model step {}: tool `{}` {}",
+                progress::step_label(step, step_limit),
                 call.name,
                 if failed {
                     "failed; continuing"
@@ -442,6 +639,40 @@ async fn run_agent_loop(
             )?;
             transcript.push(Message::tool_result(&call.id, result));
         }
+        if finished || wrapping {
+            final_text = resp.content.clone();
+            break;
+        }
+        if submit_seen && observations.is_empty() {
+            continue;
+        }
+        if let Some(headline) = supervisor.observe(
+            &resp.content,
+            &observations,
+            &mut transcript,
+            &mut *on_delta,
+        ) {
+            final_text = resp.content.clone();
+            stalled = Some(headline);
+            if contract
+                .as_mut()
+                .is_some_and(|c| c.arm_wrap_up(structured::WrapReason::Stalled))
+            {
+                continue;
+            }
+            break;
+        }
+    }
+
+    if let Some(contract) = contract {
+        return Ok(structured::outcome_from(contract, schema_note));
+    }
+    if let Some(headline) = stalled {
+        return Ok(structured::with_note(
+            progress::stalled_outcome(final_text, &headline),
+            schema_note,
+            true,
+        ));
     }
 
     // The model produced no usable final answer — either it kept calling tools until the step
@@ -450,235 +681,18 @@ async fn run_agent_loop(
     // `[agent N]` block and proceed as if the child finished its task.
     if final_text.trim().is_empty() {
         ok = false;
-        final_text = format!(
-            "error: subagent produced no usable final answer (blank output, or it hit the \
-             {max_steps}-step limit without answering)"
-        );
+        final_text = progress::no_answer_error(step_limit);
     }
 
-    Ok(SubagentOutcome { final_text, ok })
-}
-
-/// A child agent delegating further: recurse one level deeper. Grandchildren are not surfaced
-/// to the live UI (no-op lifecycle) — their results roll up into this child's tool result.
-/// `Box::pin` breaks the orchestrate→run_subagent→orchestrate async-recursion type cycle.
-/// Returns a **boxed** (concrete, non-opaque) future so it does not participate in the
-/// orchestrate→run_subagent async-`impl Future` opaque-type cycle; `+ Send` asserts Send at the
-/// boundary. Owned args so the future is `'static`.
-fn run_nested_spawn(
-    ctx: AgentCtx,
-    parent_id: String,
-    args: serde_json::Value,
-    budget: BudgetState,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>> {
-    Box::pin(async move {
-        let max = ctx.config.mesh.subagents.max_agents;
-        let requests = match parse_requests(&args, max) {
-            Ok(r) => r,
-            Err(e) => return format!("error: {e}"),
-        };
-        let deeper = AgentCtx {
-            depth: ctx.depth + 1,
-            // Nested spawns start without a pre-allocated worktree; orchestrate will create
-            // one per child if worktree_isolation is enabled.
-            worktree_root: None,
-            ..ctx.clone()
-        };
-        let concurrency = ctx.config.mesh.subagents.max_concurrency;
-        let mut noop = |_: Lifecycle| {};
-        match orchestrate(
-            &deeper,
-            &parent_id,
-            requests,
-            budget,
-            concurrency,
-            &mut noop,
-        )
-        .await
-        {
-            Ok((combined, _)) => combined,
-            Err(e) => format!("error: nested subagents failed: {e}"),
-        }
-    })
-}
-
-/// In-memory handles for currently-running detached children, so `cancel_subagent` can actually
-/// abort a live task in THIS process (the durable half — the `detached_child` store row — is
-/// what makes cancellation/status correct even when the task is NOT in this process, e.g. after
-/// a daemon restart; see [`forge_store::Store::reconcile_running_detached_children`]). Cheaply
-/// cloneable so both the direct path (held on `Session`) and the CLI-bridge path (held on
-/// `SubagentSupport`) can share one registry across every `spawn_agents`/`cancel_subagent` call
-/// in the same process.
-#[derive(Clone, Default)]
-pub struct DetachedRegistry(Arc<std::sync::Mutex<HashMap<String, tokio::task::AbortHandle>>>);
-
-impl DetachedRegistry {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn insert(&self, child_id: String, handle: tokio::task::AbortHandle) {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(child_id, handle);
-    }
-
-    /// Best-effort abort of the in-memory task for `child_id`, if this process holds it. Returns
-    /// whether a handle was found — NOT whether the task was still running (aborting an
-    /// already-completed task is a harmless no-op on tokio's side). The caller still consults the
-    /// store row for the authoritative status.
-    pub fn abort(&self, child_id: &str) -> bool {
-        match self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(child_id)
-        {
-            Some(handle) => {
-                handle.abort();
-                true
-            }
-            None => false,
-        }
-    }
-}
-
-/// Admit `requests` as DETACHED children under `parent_id`: create + register each one
-/// immediately (persisted `running` row + a live tokio task), then return their admission
-/// handles WITHOUT waiting for any of them to finish (RFC retained-async-subagents).
-///
-/// Deliberately does NOT hold the spawned tasks' `JoinHandle`s the way [`orchestrate`]'s
-/// `AbortChildrenOnDrop` guard does — that guard exists so a CANCELLED TURN cancels its blocking
-/// fan-out; a detached child's entire purpose is to outlive the turn (and the future) that
-/// admitted it. Its `AbortHandle` still goes into `registry` so an explicit `cancel_subagent`
-/// can stop it.
-///
-/// Structural depth guard: detached spawning is refused below the top level (`ctx.depth > 0`).
-/// In practice a child never reaches here today — recursive `spawn_agents` calls route through
-/// [`run_nested_spawn`], which always runs blocking `orchestrate` and never parses `detached` —
-/// but this makes the "children cannot spawn detached grandchildren" rule explicit and testable
-/// independent of that call-site wiring.
-pub async fn spawn_detached(
-    ctx: &AgentCtx,
-    registry: &DetachedRegistry,
-    parent_id: &str,
-    requests: Vec<AgentRequest>,
-    budget: BudgetState,
-) -> Result<Vec<AdmissionHandle>, CoreError> {
-    if ctx.depth > 0 {
-        return Err(CoreError::Internal(
-            "detached subagents cannot themselves spawn detached grandchildren (depth guard)"
-                .to_string(),
-        ));
-    }
-    let mode_label = format!("{:?}", ctx.mode);
-    let mut handles = Vec::with_capacity(requests.len());
-    for req in requests {
-        let resolved = resolve(&req, &ctx.agents);
-        let name = resolved.name.clone();
-        let child_cwd = ctx.repo_root.to_string_lossy();
-        let child_id = ctx
-            .store
-            .create_child_session(&child_cwd, &mode_label, parent_id)?;
-        let _ = ctx.store.set_session_title(&child_id, &name);
-        // Routed up front, same as the blocking path: deterministic, no API call, and the
-        // admission handle can report the model immediately.
-        let decision = route_child(ctx, &resolved, budget).await;
-        let model = decision.model.clone();
-        ctx.store
-            .create_detached_child(&child_id, parent_id, &name, &model)?;
-
-        let child_ctx = ctx.clone();
-        let run_child_id = child_id.clone();
-        let task = tokio::spawn(async move {
-            let mut on_delta = |_: StreamEvent| {};
-            let outcome = run_subagent(
-                &child_ctx,
-                &run_child_id,
-                &resolved,
-                decision,
-                budget,
-                &mut on_delta,
-            )
-            .await;
-            let (text, ok) = match outcome {
-                Ok(out) => (out.final_text, out.ok),
-                Err(e) => (format!("error: subagent failed: {e}"), false),
-            };
-            let _ = child_ctx
-                .store
-                .finish_detached_child(&run_child_id, ok, &text);
-        });
-        registry.insert(child_id.clone(), task.abort_handle());
-        handles.push(AdmissionHandle {
-            child_id,
-            name,
-            model,
-        });
-    }
-    Ok(handles)
-}
-
-/// Resolve a `cancel_subagent`/status-lookup address against a parent's detached children: exact
-/// name match wins (most-recent-first tiebreak), then an id-prefix match — the same resolution
-/// order [`resolve_child_address`] uses for `send_to_agent`, for a consistent addressing scheme
-/// across both subagent families.
-pub fn resolve_detached_address<'a>(
-    children: &'a [forge_store::DetachedChild],
-    address: &str,
-) -> Option<&'a forge_store::DetachedChild> {
-    if let Some(found) = children.iter().rev().find(|c| c.name == address) {
-        return Some(found);
-    }
-    let mut prefix_matches = children.iter().filter(|c| c.child_id.starts_with(address));
-    match (prefix_matches.next(), prefix_matches.next()) {
-        (Some(found), None) => Some(found),
-        _ => None,
-    }
-}
-
-/// Render the admission handles from a detached `spawn_agents` call as the tool result text the
-/// parent model reads.
-pub fn format_admission(handles: &[AdmissionHandle]) -> String {
-    let mut out = format!(
-        "admitted {} detached agent(s) — running in the background:\n",
-        handles.len()
-    );
-    for h in handles {
-        let short = &h.child_id[..h.child_id.len().min(8)];
-        out.push_str(&format!("- {} ({short}) on {}\n", h.name, h.model));
-    }
-    out.push_str(
-        "Results are delivered automatically as a labeled message once ready. Use \
-         list_subagents to check status meanwhile, or cancel_subagent to stop one early.",
-    );
-    out
-}
-
-/// Render a parent's detached children (from [`forge_store::Store::list_detached_children`]) as
-/// `list_subagents`' tool result text.
-pub fn format_subagent_list(children: &[forge_store::DetachedChild]) -> String {
-    if children.is_empty() {
-        return "no detached agents spawned this session".to_string();
-    }
-    let mut out = String::new();
-    for c in children {
-        let short = &c.child_id[..c.child_id.len().min(8)];
-        out.push_str(&format!(
-            "- {} ({short}) [{}] model={}",
-            c.name,
-            c.status.as_str(),
-            c.model
-        ));
-        if c.status.is_finished() {
-            if let Some(result) = &c.result_ref {
-                out.push_str(&format!(" — {}", summary(result)));
-            }
-        }
-        out.push('\n');
-    }
-    out.trim_end().to_string()
+    Ok(structured::with_note(
+        SubagentOutcome {
+            final_text,
+            ok,
+            structured: None,
+        },
+        schema_note,
+        false,
+    ))
 }
 
 /// A message from a child task to the orchestrator's drain loop: a live activity delta, or the
@@ -696,6 +710,7 @@ struct ChildDone {
     text: String,
     ok: bool,
     cost: f64,
+    structured: Option<structured::StructuredResult>,
 }
 
 /// A subagent lifecycle event, surfaced to whatever is driving the orchestration (the TUI
@@ -734,6 +749,10 @@ pub async fn orchestrate(
 ) -> Result<(String, bool), CoreError> {
     use tokio::sync::{mpsc, Mutex, Semaphore};
 
+    let wants = match structured::preflight(&ctx.config.harness, &requests) {
+        Ok(wants) => wants,
+        Err(message) => return Ok((message, false)),
+    };
     let mode_label = format!("{:?}", ctx.mode);
     let n = requests.len();
     let sem = Arc::new(Semaphore::new(max_concurrency.max(1)));
@@ -795,7 +814,7 @@ pub async fn orchestrate(
     // Create each child session + announce Start up front (so a UI shows the whole batch as
     // running immediately), then spawn the work bounded by a concurrency permit.
     for (i, req) in requests.into_iter().enumerate() {
-        let resolved = resolve(&req, &ctx.agents);
+        let mut resolved = resolve(&req, &ctx.agents);
         // A `?` here would abort the whole function — dropping `rx` and silently discarding the
         // results (and spend) of every sibling child already `tokio::spawn`ed above. Skip just
         // this request instead so the rest of the batch still runs and reports.
@@ -827,6 +846,15 @@ pub async fn orchestrate(
             task: &resolved.task,
             model: &child_model,
         });
+        resolved.task = crate::hooks_subagent::subagent_start_task(
+            &ctx.config.hooks,
+            parent_id,
+            &child_id,
+            &resolved.name,
+            &ctx.repo_root,
+            std::mem::take(&mut resolved.task),
+        )
+        .await;
         ids[i] = child_id.clone();
 
         // Resolve this child's provider semaphore (get-or-create), sized by `max_per_provider`.
@@ -843,10 +871,10 @@ pub async fn orchestrate(
         // Decide whether this child gets an isolated worktree. We create the WorktreeGuard here
         // (on the orchestrator task, before spawning) so any creation error is visible immediately
         // and doesn't kill an already-running child task.
-        let maybe_guard = if isolation_enabled
-            && repo_is_git
-            && is_write_capable(&resolved, &full_registry)
-        {
+        // An agent type with `isolation: worktree` is isolated even when the config is off.
+        let wants_worktree = (isolation_enabled && repo_is_git)
+            || (resolved.worktree && worktree::is_git_repo(&ctx.repo_root));
+        let maybe_guard = if wants_worktree && is_write_capable(&resolved, &full_registry) {
             let repo_root = ctx.repo_root.clone();
             let cid = child_id.clone();
             match tokio::task::spawn_blocking(move || {
@@ -891,6 +919,7 @@ pub async fn orchestrate(
                 None => None,
             };
             let _permit = sem.acquire_owned().await;
+            let _host_slot = crate::host_limits::acquire_helper_slot().await;
             // Forward streamed text/reasoning as live progress for this child's UI row.
             let mut on_delta = |ev: StreamEvent| {
                 let snippet = match ev {
@@ -908,9 +937,9 @@ pub async fn orchestrate(
                 &mut on_delta,
             )
             .await;
-            let (mut text, mut ok) = match outcome {
-                Ok(out) => (out.final_text, out.ok),
-                Err(e) => (format!("error: subagent failed: {e}"), false),
+            let (mut text, mut ok, mut structured) = match outcome {
+                Ok(out) => (out.final_text, out.ok, out.structured),
+                Err(e) => (format!("error: subagent failed: {e}"), false, None),
             };
 
             // Merge the child's worktree changes back into the main tree (serialized).
@@ -927,12 +956,20 @@ pub async fn orchestrate(
                     Ok(Ok(_)) => {}
                     Ok(Err(e)) => {
                         tracing::warn!("worktree snapshot failed for {child_id}: {e}");
-                        text.push_str(&format!("\n[worktree snapshot failed: {e}]"));
+                        structured::note_or_text(
+                            &mut text,
+                            &mut structured,
+                            format!("\n[worktree snapshot failed: {e}]"),
+                        );
                         ok = false;
                     }
                     Err(e) => {
                         tracing::warn!("worktree snapshot task failed for {child_id}: {e}");
-                        text.push_str(&format!("\n[worktree snapshot task failed: {e}]"));
+                        structured::note_or_text(
+                            &mut text,
+                            &mut structured,
+                            format!("\n[worktree snapshot task failed: {e}]"),
+                        );
                         ok = false;
                     }
                 }
@@ -953,17 +990,29 @@ pub async fn orchestrate(
                     }
                     Ok(Ok(report)) => {
                         let conflicts = report.conflicted_files.join(", ");
-                        text.push_str(&format!("\n[worktree merge conflicts in: {conflicts}]"));
+                        structured::note_or_text(
+                            &mut text,
+                            &mut structured,
+                            format!("\n[worktree merge conflicts in: {conflicts}]"),
+                        );
                         ok = false;
                     }
                     Ok(Err(e)) => {
                         tracing::warn!("merge_worktree_back failed for {child_id}: {e}");
-                        text.push_str(&format!("\n[worktree merge failed: {e}]"));
+                        structured::note_or_text(
+                            &mut text,
+                            &mut structured,
+                            format!("\n[worktree merge failed: {e}]"),
+                        );
                         ok = false;
                     }
                     Err(e) => {
                         tracing::warn!("merge_worktree_back task failed for {child_id}: {e}");
-                        text.push_str(&format!("\n[worktree merge task failed: {e}]"));
+                        structured::note_or_text(
+                            &mut text,
+                            &mut structured,
+                            format!("\n[worktree merge task failed: {e}]"),
+                        );
                         ok = false;
                     }
                 }
@@ -979,12 +1028,14 @@ pub async fn orchestrate(
                 text,
                 ok,
                 cost,
+                structured,
             }));
         }));
     }
     drop(tx); // close the channel once every task holds its own clone
 
-    let mut slots: Vec<Option<(String, String)>> = vec![None; n];
+    let mut slots: Vec<Option<(String, String, Option<structured::StructuredResult>)>> =
+        vec![None; n];
     while let Some(msg) = rx.recv().await {
         match msg {
             ChildMsg::Progress { index, snippet } => {
@@ -995,22 +1046,27 @@ pub async fn orchestrate(
             }
             ChildMsg::Done(done) => {
                 all_ok &= done.ok;
+                let one_line = match &done.structured {
+                    Some(result) => structured::preview(result),
+                    None => summary(&done.text),
+                };
                 on_event(Lifecycle::Done {
                     id: &done.id,
                     agent: &done.agent,
                     ok: done.ok,
-                    summary: &summary(&done.text),
+                    summary: &one_line,
                     cost_usd: done.cost,
                 });
-                slots[done.index] = Some((done.agent, done.text));
+                slots[done.index] = Some((done.agent, done.text, done.structured));
             }
         }
     }
 
     let mut combined = String::new();
+    let mut rows = Vec::with_capacity(n);
     for (i, slot) in slots.into_iter().enumerate() {
-        let (agent, text) = match slot {
-            Some(pair) => pair,
+        let (agent, text, result) = match slot {
+            Some(triple) => triple,
             // The child's task ended without ever sending Done — it panicked (or was aborted).
             // That MUST count as a failure: `all_ok` feeds the parent's tool-call status, and a
             // batch with a crashed child is not "ok" just because its siblings succeeded.
@@ -1019,10 +1075,15 @@ pub async fn orchestrate(
                 (
                     "?".into(),
                     "error: no result (the agent crashed before reporting)".into(),
+                    None,
                 )
             }
         };
         combined.push_str(&format!("[agent {}: {}]\n{}\n\n", i + 1, agent, text));
+        rows.push(structured::row_for(i + 1, agent, &text, result));
+    }
+    if wants.iter().any(|w| *w) {
+        return Ok((structured::envelope(&rows), all_ok));
     }
     Ok((combined.trim_end().to_string(), all_ok))
 }
@@ -1031,6 +1092,13 @@ pub async fn orchestrate(
 pub(crate) fn summary(text: &str) -> String {
     let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
     line.chars().take(120).collect()
+}
+
+/// Whether a child may sit out a provider outage. Only a model someone chose (a pin) or a routed
+/// chain with fallbacks is worth hours of waiting; an agent type's tier default was never checked
+/// for reachability (an unreachable `ollama::` default would otherwise stall the parent's turn).
+fn child_may_wait_out_outage(decision: &RoutingDecision) -> bool {
+    decision.pinned || !decision.fallbacks.is_empty()
 }
 
 #[cfg(test)]
@@ -1047,7 +1115,7 @@ mod tests {
         let reqs = parse_requests(&args, 8).unwrap();
         assert_eq!(reqs.len(), 2);
         assert_eq!(reqs[0].agent, "reviewer");
-        assert_eq!(reqs[1].agent, "general"); // omitted agent → general inline
+        assert_eq!(reqs[1].agent, "general-purpose"); // omitted agent → general-purpose
         assert_eq!(reqs[1].task, "find all call sites of foo");
     }
 
@@ -1082,12 +1150,14 @@ mod tests {
                 tier: Some(TaskTier::Complex),
                 pinned_model: Some("p::m".into()),
                 system_prompt: "You review.".into(),
+                ..Default::default()
             },
         );
         let named = resolve(
             &AgentRequest {
                 agent: "reviewer".into(),
                 task: "look at the diff".into(),
+                ..Default::default()
             },
             &agents,
         );
@@ -1100,10 +1170,11 @@ mod tests {
             &AgentRequest {
                 agent: "general".into(),
                 task: "t".into(),
+                ..Default::default()
             },
             &agents,
         );
-        assert!(unknown.tools.is_empty()); // → default read-only set
+        assert!(unknown.tools.is_empty()); // → every tool
         assert_eq!(unknown.tier, None); // → mesh-routed
         assert_eq!(unknown.system_prompt, SUBAGENT_SYSTEM);
     }
@@ -1120,6 +1191,7 @@ mod tests {
                 tier: None,
                 pinned_model: None,
                 system_prompt: String::new(),
+                ..Default::default()
             },
         );
         let with = spawn_agents_spec_with(4, &agents);
@@ -1157,6 +1229,7 @@ mod tests {
             tools: Vec::new(),
             tier: None,
             pinned_model: Some("provx::model".into()),
+            ..Default::default()
         };
         let decision = route_child(&ctx, &agent, BudgetState::default()).await;
         assert_eq!(decision.model, "provx::model");
@@ -1330,12 +1403,14 @@ mod tests {
     }
 
     #[test]
-    fn default_subagent_toolset_is_read_only() {
-        // The base child toolset is read-only. The loop may separately add spawn_agents only when
-        // the explicitly configured recursion depth allows it.
-        assert!(!SUBAGENT_TOOLS.contains(&SPAWN_AGENTS_TOOL));
-        // And the read-only set is exactly investigation tools (no write/shell).
-        assert_eq!(SUBAGENT_TOOLS, &["read_file", "list_dir", "search"]);
+    fn an_agent_without_tools_gets_every_tool_but_spawn_agents() {
+        let registry = ToolRegistry::with_core_tools();
+        let agent = ResolvedAgent::default();
+        let tools = effective_tools(&agent, &registry);
+        for name in ["read_file", "write_file", "edit_file", "shell"] {
+            assert!(tools.iter().any(|t| t == name), "{name} missing: {tools:?}");
+        }
+        assert!(!tools.iter().any(|t| t == SPAWN_AGENTS_TOOL));
     }
 
     #[test]
@@ -1416,6 +1491,7 @@ mod tests {
         let config = Config::default();
         let pricing = Pricing::from_config(&config);
         AgentCtx {
+            outage_deadline: None,
             provider,
             router,
             store,
@@ -1430,6 +1506,7 @@ mod tests {
             repo_root: std::path::PathBuf::from("."),
             effective_pin: None,
             inherit_pin: true,
+            asker: None,
         }
     }
 
@@ -1556,6 +1633,7 @@ mod tests {
             tools: Vec::new(),
             tier: None,
             pinned_model: None,
+            ..Default::default()
         }
     }
 
@@ -1580,6 +1658,7 @@ mod tests {
             tools: Vec::new(),
             tier: None,
             pinned_model: None,
+            ..Default::default()
         };
         let mut sink = |_: StreamEvent| {};
         let decision = route_child(&ctx, &agent, BudgetState::default()).await;
@@ -1598,6 +1677,136 @@ mod tests {
         assert!(
             store.current_benched().unwrap().is_benched("bad::model"),
             "the rate-limited model was benched"
+        );
+    }
+
+    /// Answers every model with a 503 until `until` on the (virtual) clock.
+    struct DownUntilProvider {
+        until: tokio::time::Instant,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl Provider for DownUntilProvider {
+        async fn complete(
+            &self,
+            _model: &str,
+            _messages: &[forge_types::Message],
+            _tools: &[ToolSpec],
+            _on_event: &mut forge_provider::EventSink<'_>,
+        ) -> Result<forge_provider::ModelResponse, forge_provider::ProviderError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if tokio::time::Instant::now() < self.until {
+                return Err(forge_provider::ProviderError::Overloaded {
+                    status: 503,
+                    reason: "no_capacity".into(),
+                    message: String::new(),
+                    retry_after: None,
+                });
+            }
+            Ok(forge_provider::ModelResponse {
+                reasoning: String::new(),
+                reasoning_items: Vec::new(),
+                content: "child done".into(),
+                tool_calls: vec![],
+                usage: forge_types::Usage::default(),
+                quotas: Vec::new(),
+            })
+        }
+    }
+
+    async fn run_child_through_outage(
+        outage_wait_secs: u64,
+        deadline: Option<std::time::Instant>,
+        down_for: std::time::Duration,
+    ) -> (Result<SubagentOutcome, CoreError>, usize, Vec<String>) {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let child = store
+            .create_child_session(".", "default", "parent")
+            .unwrap();
+        let provider = Arc::new(DownUntilProvider {
+            until: tokio::time::Instant::now() + down_for,
+            calls: Default::default(),
+        });
+        let router = Arc::new(FixedRouter {
+            model: "down::model".into(),
+            fallbacks: vec!["down::other".into()],
+        });
+        let mut ctx = ctx_with(provider.clone(), router, store);
+        ctx.config.mesh.outage_wait_secs = outage_wait_secs;
+        ctx.outage_deadline = deadline;
+        let agent = plain_agent();
+        let notes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_notes = Arc::clone(&notes);
+        let mut sink = move |ev: StreamEvent| {
+            if let StreamEvent::Reasoning(text) = ev {
+                sink_notes.lock().unwrap().push(text);
+            }
+        };
+        let decision = route_child(&ctx, &agent, BudgetState::default()).await;
+        let out = run_subagent(
+            &ctx,
+            &child,
+            &agent,
+            decision,
+            BudgetState::default(),
+            &mut sink,
+        )
+        .await;
+        let calls = provider.calls.load(std::sync::atomic::Ordering::SeqCst);
+        let notes = notes.lock().unwrap().clone();
+        (out, calls, notes)
+    }
+
+    #[test]
+    fn only_a_pinned_or_routed_child_waits_out_an_outage() {
+        let mut d = RoutingDecision {
+            effort: None,
+            tier: TaskTier::Trivial,
+            model: "ollama::llama3.2".into(),
+            rationale: "pinned by agent type 'scout'".into(),
+            fallbacks: Vec::new(),
+            pinned: false,
+            unroutable: false,
+        };
+        assert!(!child_may_wait_out_outage(&d), "a tier default fails fast");
+        d.fallbacks = vec!["groq::x".into()];
+        assert!(child_may_wait_out_outage(&d), "a routed chain may wait");
+        d.fallbacks.clear();
+        d.pinned = true;
+        assert!(child_may_wait_out_outage(&d), "a pin may wait");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_child_waits_out_a_provider_outage_instead_of_failing_the_parent() {
+        let (out, calls, notes) =
+            run_child_through_outage(8 * 3600, None, std::time::Duration::from_secs(20 * 60)).await;
+        let out = out.expect("the child rides out the outage");
+        assert_eq!(out.final_text, "child done");
+        assert!(calls > 4, "kept probing: {calls}");
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("is down") && n.contains("waiting")),
+            "{notes:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_child_gives_up_at_the_allowance_and_at_the_parent_deadline() {
+        let (out, _, _) =
+            run_child_through_outage(600, None, std::time::Duration::from_secs(3600)).await;
+        assert!(out.is_err(), "the allowance bounds the wait");
+        let soon = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let (out, calls, _) =
+            run_child_through_outage(8 * 3600, Some(soon), std::time::Duration::from_secs(3600))
+                .await;
+        assert!(out.is_err(), "the parent deadline bounds the wait");
+        assert!(calls < 40, "{calls}");
+        let (out, calls, _) =
+            run_child_through_outage(0, None, std::time::Duration::from_secs(3600)).await;
+        assert!(
+            out.is_err() && calls == 2,
+            "0 keeps the old failure: {calls}"
         );
     }
 
@@ -1650,6 +1859,7 @@ mod tests {
             tools: Vec::new(),
             tier: None,
             pinned_model: None,
+            ..Default::default()
         };
         let progress = Arc::new(std::sync::Mutex::new(Vec::new()));
         let captured = Arc::clone(&progress);
@@ -1769,6 +1979,7 @@ mod tests {
             tools: Vec::new(),
             tier: None,
             pinned_model: None,
+            ..Default::default()
         };
         let progress = Arc::new(std::sync::Mutex::new(Vec::new()));
         let captured = Arc::clone(&progress);
@@ -1815,6 +2026,129 @@ mod tests {
     }
 
     #[test]
+    fn a_childs_step_limit_is_explicit_and_never_below_one() {
+        assert_eq!(progress::step_limit(None, 0), None);
+        assert_eq!(progress::step_limit(None, 100), Some(100));
+        assert_eq!(progress::step_limit(Some(7), 0), Some(7));
+        assert_eq!(progress::step_limit(Some(7), 3), Some(3));
+        assert_eq!(progress::step_limit(Some(7), 100), Some(7));
+        assert_eq!(progress::step_limit(Some(0), 0), Some(1));
+    }
+
+    /// Reads the same file with the same arguments `loop_steps` times, then answers.
+    struct LoopingChild {
+        calls: std::sync::atomic::AtomicUsize,
+        loop_steps: usize,
+    }
+    #[async_trait::async_trait]
+    impl Provider for LoopingChild {
+        async fn complete(
+            &self,
+            _model: &str,
+            _messages: &[forge_types::Message],
+            _tools: &[ToolSpec],
+            _on_event: &mut forge_provider::EventSink<'_>,
+        ) -> Result<forge_provider::ModelResponse, forge_provider::ProviderError> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let looping = n < self.loop_steps;
+            Ok(forge_provider::ModelResponse {
+                reasoning: String::new(),
+                reasoning_items: Vec::new(),
+                content: if looping {
+                    "Still reading the manifest.".into()
+                } else {
+                    "the manifest names the crate".into()
+                },
+                tool_calls: if looping {
+                    vec![forge_types::ToolCall {
+                        id: format!("c{n}"),
+                        name: "read_file".into(),
+                        args: serde_json::json!({"path": "Cargo.toml"}),
+                    }]
+                } else {
+                    vec![]
+                },
+                usage: forge_types::Usage::default(),
+                quotas: Vec::new(),
+            })
+        }
+    }
+
+    async fn run_looping_child(
+        loop_steps: usize,
+        guard: forge_config::ProgressGuardMode,
+    ) -> (SubagentOutcome, usize) {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let child = store
+            .create_child_session(".", "default", "parent")
+            .unwrap();
+        let provider = Arc::new(LoopingChild {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            loop_steps,
+        });
+        let router = Arc::new(FixedRouter {
+            model: "good::model".into(),
+            fallbacks: vec![],
+        });
+        let mut ctx = ctx_with(provider.clone(), router, Arc::clone(&store));
+        ctx.config.mesh.progress_guard = guard;
+        let agent = ResolvedAgent {
+            name: "general".into(),
+            task: "read the manifest".into(),
+            system_prompt: "you are a subagent".into(),
+            tools: Vec::new(),
+            tier: None,
+            pinned_model: None,
+            ..Default::default()
+        };
+        let mut sink = |_: StreamEvent| {};
+        let decision = route_child(&ctx, &agent, BudgetState::default()).await;
+        let out = run_subagent(
+            &ctx,
+            &child,
+            &agent,
+            decision,
+            BudgetState::default(),
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        (
+            out,
+            provider.calls.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_child_that_stops_getting_anywhere_is_stopped_and_keeps_what_it_said() {
+        let (out, calls) = run_looping_child(50, forge_config::ProgressGuardMode::Enforce).await;
+        assert!(!out.ok, "a stalled child is not a clean answer");
+        assert!(
+            out.final_text.contains("Still reading the manifest."),
+            "{}",
+            out.final_text
+        );
+        assert!(out.final_text.contains("Stopped:"), "{}", out.final_text);
+        assert!(calls <= 6, "{calls} model calls");
+    }
+
+    #[tokio::test]
+    async fn a_child_is_never_stopped_with_the_progress_guard_off() {
+        let (out, calls) = run_looping_child(8, forge_config::ProgressGuardMode::Off).await;
+        assert!(out.ok);
+        assert_eq!(out.final_text, "the manifest names the crate");
+        assert_eq!(calls, 9);
+    }
+
+    #[tokio::test]
+    async fn a_child_with_no_step_limit_at_all_runs_to_its_answer() {
+        // `mesh.max_steps` defaults to none; a child must not be capped at one step by it.
+        let (out, _) = run_looping_child(2, forge_config::ProgressGuardMode::Enforce).await;
+        assert!(out.ok);
+        assert_eq!(out.final_text, "the manifest names the crate");
+    }
+
+    #[test]
     fn is_write_capable_detects_write_tools() {
         let registry = ToolRegistry::with_core_tools();
 
@@ -1826,6 +2160,7 @@ mod tests {
             tools: vec!["write_file".into()],
             tier: None,
             pinned_model: None,
+            ..Default::default()
         };
         assert!(is_write_capable(&write_agent, &registry));
 
@@ -1837,6 +2172,7 @@ mod tests {
             tools: vec!["read_file".into()],
             tier: None,
             pinned_model: None,
+            ..Default::default()
         };
         assert!(!is_write_capable(&read_agent, &registry));
 
@@ -1848,10 +2184,11 @@ mod tests {
             tools: vec!["shell".into()],
             tier: None,
             pinned_model: None,
+            ..Default::default()
         };
         assert!(is_write_capable(&shell_agent, &registry));
 
-        // An agent with empty tools falls back to SUBAGENT_TOOLS (read-only), so not write-capable.
+        // An agent with empty tools inherits every tool, so it is write-capable.
         let default_agent = ResolvedAgent {
             name: "general".into(),
             task: "t".into(),
@@ -1859,8 +2196,9 @@ mod tests {
             tools: Vec::new(),
             tier: None,
             pinned_model: None,
+            ..Default::default()
         };
-        assert!(!is_write_capable(&default_agent, &registry));
+        assert!(is_write_capable(&default_agent, &registry));
     }
 
     #[test]
@@ -1994,6 +2332,7 @@ mod tests {
             .map(|i| AgentRequest {
                 agent: "general".into(),
                 task: format!("t{i}"),
+                ..Default::default()
             })
             .collect();
         let mut sink = |_: Lifecycle| {};
@@ -2054,6 +2393,7 @@ mod tests {
             &AgentRequest {
                 agent: "general".into(),
                 task: "t".into(),
+                ..Default::default()
             },
             &ctx.agents,
         );
@@ -2104,6 +2444,7 @@ mod tests {
         let requests = vec![AgentRequest {
             agent: "general".into(),
             task: "t".into(),
+            ..Default::default()
         }];
         let mut sink = |_: Lifecycle| {};
         let (out, ok) = orchestrate(
@@ -2169,6 +2510,7 @@ mod tests {
             .map(|i| AgentRequest {
                 agent: "general".into(),
                 task: format!("t{i}"),
+                ..Default::default()
             })
             .collect();
 
@@ -2218,6 +2560,7 @@ mod tests {
             .map(|i| AgentRequest {
                 agent: "general".into(),
                 task: format!("t{i}"),
+                ..Default::default()
             })
             .collect();
         let mut sink = |_: Lifecycle| {};
@@ -2261,11 +2604,19 @@ mod tests {
         let requests = vec![AgentRequest {
             agent: "general".into(),
             task: "investigate something".into(),
+            ..Default::default()
         }];
 
-        let handles = spawn_detached(&ctx, &registry, &parent, requests, BudgetState::default())
-            .await
-            .expect("detached admission must not wait for the child to finish");
+        let handles = spawn_detached(
+            &ctx,
+            &registry,
+            &parent,
+            requests,
+            BudgetState::default(),
+            None,
+        )
+        .await
+        .expect("detached admission must not wait for the child to finish");
 
         assert_eq!(handles.len(), 1);
         assert_eq!(handles[0].model, "openai::gpt-test");
@@ -2295,6 +2646,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spawn_detached_reports_its_lifecycle_to_the_sink_after_the_call_returns() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let parent = store.create_session(".", "default").unwrap();
+        let provider = Arc::new(FlakyProvider {
+            bad: std::collections::HashSet::new(),
+        });
+        let router = Arc::new(FixedRouter {
+            model: "openai::gpt-test".into(),
+            fallbacks: vec![],
+        });
+        let mut ctx = ctx_with(provider, router, Arc::clone(&store));
+        ctx.depth = 0;
+        let registry = DetachedRegistry::new();
+        let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let sink_seen = Arc::clone(&seen);
+        let sink_store = Arc::clone(&store);
+        let sink_parent = parent.clone();
+        let sink: DetachedSink = Arc::new(move |ev: Lifecycle| {
+            let line = match ev {
+                Lifecycle::Start {
+                    id, agent, model, ..
+                } => format!("start {agent} {model} {}", id.len()),
+                Lifecycle::Progress { .. } => return,
+                Lifecycle::Done {
+                    agent, ok, summary, ..
+                } => {
+                    // The store already holds the result when the panel hears about it, so
+                    // `list_subagents` never lags the UI.
+                    let row = &sink_store.list_detached_children(&sink_parent).unwrap()[0];
+                    format!("done {agent} {ok} {summary} {}", row.status.as_str())
+                }
+            };
+            sink_seen.lock().unwrap().push(line);
+        });
+        let requests = vec![AgentRequest {
+            agent: "general".into(),
+            task: "investigate something".into(),
+            ..Default::default()
+        }];
+
+        let handles = spawn_detached(
+            &ctx,
+            &registry,
+            &parent,
+            requests,
+            BudgetState::default(),
+            Some(sink),
+        )
+        .await
+        .unwrap();
+        let id_len = handles[0].child_id.len();
+        assert_eq!(
+            seen.lock().unwrap().first().cloned(),
+            Some(format!("start general openai::gpt-test {id_len}")),
+            "Start is reported at admission"
+        );
+
+        for _ in 0..200 {
+            if seen.lock().unwrap().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            seen.lock().unwrap().get(1).cloned(),
+            Some("done general true child done done".to_string())
+        );
+        assert!(
+            !registry.is_running(&handles[0].child_id),
+            "a finished child leaves the in-process registry"
+        );
+    }
+
+    #[tokio::test]
     async fn spawn_detached_rejects_detached_grandchildren() {
         // Structural depth guard: a context already one level deep (as a spawned child's own
         // AgentCtx would be) must not be able to admit ITS OWN detached children.
@@ -2313,11 +2738,19 @@ mod tests {
         let requests = vec![AgentRequest {
             agent: "general".into(),
             task: "t".into(),
+            ..Default::default()
         }];
 
-        let err = spawn_detached(&ctx, &registry, &parent, requests, BudgetState::default())
-            .await
-            .expect_err("depth > 0 must refuse detached admission");
+        let err = spawn_detached(
+            &ctx,
+            &registry,
+            &parent,
+            requests,
+            BudgetState::default(),
+            None,
+        )
+        .await
+        .expect_err("depth > 0 must refuse detached admission");
         assert!(
             err.to_string().contains("depth guard") || err.to_string().contains("grandchildren"),
             "error should explain the depth guard: {err}"

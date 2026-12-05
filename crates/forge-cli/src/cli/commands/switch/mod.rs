@@ -6,7 +6,7 @@
 pub(crate) mod cc_fs;
 mod export;
 mod launch;
-mod sync;
+pub(crate) mod sync;
 #[cfg(test)]
 mod tests;
 
@@ -254,10 +254,13 @@ async fn daemon_busy(forge_id: &str) -> bool {
     let Ok(token) = crate::serve::read_daemon_token() else {
         return false;
     };
-    let Ok(http) = reqwest::Client::builder().timeout(DAEMON_PROBE).build() else {
+    let base = crate::attach::resolve_base_url(None);
+    let Ok(http) = crate::attach::local_http_builder(&base)
+        .timeout(DAEMON_PROBE)
+        .build()
+    else {
         return false;
     };
-    let base = crate::attach::resolve_base_url(None);
     crate::attach::fetch_sessions(&http, &base, &token)
         .await
         .is_ok_and(|list| {
@@ -310,7 +313,11 @@ fn path_cwd(store: &Store, path: &Path, cc_id: &str) -> String {
         .unwrap_or_default()
 }
 
-fn claude_launch(store: &Store, forge_id: &str, cc_id: &str) -> Result<(Launch, Option<String>)> {
+pub(crate) fn claude_launch(
+    store: &Store,
+    forge_id: &str,
+    cc_id: &str,
+) -> Result<(Launch, Option<String>)> {
     let meta = store.session_meta(forge_id)?.context("session vanished")?;
     let pinned = meta.pinned_model.as_deref();
     let (model, note) = match pinned {

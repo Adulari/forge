@@ -1,8 +1,14 @@
 import {
   Archive,
+  ArchiveRestore,
+  CircleCheck,
   ExternalLink,
+  GitBranch,
+  ListChecks,
   Pencil,
   Play,
+  Rocket,
+  Star,
   Trash2,
 } from "lucide-react-native";
 import { router, usePathname } from "expo-router";
@@ -10,12 +16,18 @@ import React, { useEffect, useState } from "react";
 import { StyleSheet, Text, View } from "react-native";
 
 import { ApiError } from "../../lib/api";
+import { openCi } from "../../lib/ciRequest";
+import { openShip } from "../../lib/shipRequest";
 import {
   useArchiveSession,
   useCreateSession,
   useDeleteSession,
+  useMarkSessionDone,
   useRenameSession,
+  useRestoreSession,
+  useStarSession,
 } from "../../lib/queries";
+import { usePrAvailable } from "../../lib/queriesPr";
 import { useTokens } from "../../theme/ThemeProvider";
 import { space } from "../../theme/tokens";
 import { type as typeScale } from "../../theme/typography";
@@ -32,12 +44,16 @@ export interface SessionLifecycleTarget {
   cwd: string;
   archived: boolean;
   running: boolean;
+  starred?: boolean;
+  done?: boolean;
 }
 
 export interface SessionLifecycleSheetProps {
   target: SessionLifecycleTarget | null;
   visible: boolean;
   onClose: () => void;
+  /** Opens the worktree actions (move thread, pull latest); only offered for a live session. */
+  onWorktree?: () => void;
 }
 
 function errorMessage(error: unknown, fallback: string): string {
@@ -48,6 +64,7 @@ export function SessionLifecycleSheet({
   target,
   visible,
   onClose,
+  onWorktree,
 }: SessionLifecycleSheetProps) {
   const tokens = useTokens();
   const toast = useToast();
@@ -56,6 +73,10 @@ export function SessionLifecycleSheet({
   const archiveSession = useArchiveSession();
   const renameSession = useRenameSession();
   const deleteSession = useDeleteSession();
+  const starSession = useStarSession();
+  const markDone = useMarkSessionDone();
+  const restoreSession = useRestoreSession();
+  const canShip = usePrAvailable();
   const [current, setCurrent] = useState<SessionLifecycleTarget | null>(target);
   const [mode, setMode] = useState<"actions" | "rename">("actions");
   const [title, setTitle] = useState(target?.title ?? "");
@@ -65,6 +86,8 @@ export function SessionLifecycleSheet({
   const targetCwd = target?.cwd ?? "";
   const targetArchived = target?.archived ?? false;
   const targetRunning = target?.running ?? false;
+  const targetStarred = target?.starred ?? false;
+  const targetDone = target?.done ?? false;
 
   useEffect(() => {
     if (!targetId) return;
@@ -74,10 +97,12 @@ export function SessionLifecycleSheet({
       cwd: targetCwd,
       archived: targetArchived,
       running: targetRunning,
+      starred: targetStarred,
+      done: targetDone,
     });
     setTitle(targetTitle);
     setMode("actions");
-  }, [targetArchived, targetCwd, targetId, targetRunning, targetTitle]);
+  }, [targetArchived, targetCwd, targetId, targetRunning, targetTitle, targetStarred, targetDone]);
 
   const close = () => {
     setMode("actions");
@@ -117,6 +142,47 @@ export function SessionLifecycleSheet({
     });
   };
 
+  const toggleStar = () => {
+    if (!current) return;
+    const starred = !current.starred;
+    starSession.mutate(
+      { id: current.id, starred },
+      {
+        onSuccess: () => {
+          toast.show(starred ? "session starred" : "session unstarred");
+          close();
+        },
+        onError: (error) => toast.show(errorMessage(error, "could not update session."), { tone: "danger" }),
+      },
+    );
+  };
+
+  const toggleDone = () => {
+    if (!current) return;
+    const done = !current.done;
+    markDone.mutate(
+      { id: current.id, done },
+      {
+        onSuccess: () => {
+          toast.show(done ? "marked done" : "reopened");
+          close();
+        },
+        onError: (error) => toast.show(errorMessage(error, "could not update session."), { tone: "danger" }),
+      },
+    );
+  };
+
+  const restore = () => {
+    if (!current) return;
+    restoreSession.mutate(current.id, {
+      onSuccess: () => {
+        toast.show("session restored");
+        close();
+      },
+      onError: (error) => toast.show(errorMessage(error, "could not restore session."), { tone: "danger" }),
+    });
+  };
+
   const rename = () => {
     if (!current) return;
     const nextTitle = title.trim();
@@ -145,7 +211,11 @@ export function SessionLifecycleSheet({
       },
       onError: (error) => {
         setConfirmDelete(false);
-        toast.show(errorMessage(error, "could not delete session."), { tone: "danger" });
+        const blocked = error instanceof ApiError && error.status === 409;
+        toast.show(errorMessage(error, "could not delete session."), {
+          tone: "danger",
+          duration: blocked ? 9000 : undefined,
+        });
       },
     });
   };
@@ -205,10 +275,66 @@ export function SessionLifecycleSheet({
                   onPress={open}
                 />
                 <ListRow
+                  title={current.starred ? "Unstar session" : "Star session"}
+                  subtitle={current.starred ? undefined : "Keeps it at the top and out of auto-archive"}
+                  leading={<Star size={19} color={tokens.ink2} />}
+                  onPress={toggleStar}
+                  disabled={starSession.isPending}
+                />
+                <ListRow
+                  title={current.done ? "Reopen session" : "Mark done"}
+                  subtitle={current.done ? undefined : "Moves it to the collapsed Done section"}
+                  leading={<CircleCheck size={19} color={tokens.ink2} />}
+                  onPress={toggleDone}
+                  disabled={markDone.isPending}
+                />
+                {onWorktree && current.running ? (
+                  <ListRow
+                    title="Worktree"
+                    subtitle="Move this thread to a new worktree, or pull latest"
+                    leading={<GitBranch size={19} color={tokens.ink2} />}
+                    onPress={() => {
+                      close();
+                      onWorktree();
+                    }}
+                  />
+                ) : null}
+                {canShip && !current.archived ? (
+                  <ListRow
+                    title="Ship"
+                    subtitle="Commit, push, open the PR and merge it when checks pass"
+                    leading={<Rocket size={19} color={tokens.ink2} />}
+                    onPress={() => {
+                      const id = current.id;
+                      close();
+                      openShip(id);
+                    }}
+                  />
+                ) : null}
+                <ListRow
+                  title="Local CI"
+                  subtitle="Run the repository's workflows here, before a push"
+                  leading={<ListChecks size={19} color={tokens.ink2} />}
+                  onPress={() => {
+                    const id = current.id;
+                    close();
+                    openCi(id);
+                  }}
+                />
+                <ListRow
                   title="Rename session"
                   leading={<Pencil size={19} color={tokens.ink2} />}
                   onPress={() => setMode("rename")}
                 />
+                {current.archived && !current.running ? (
+                  <ListRow
+                    title="Restore from archive"
+                    subtitle="Back in your lists, not resumed"
+                    leading={<ArchiveRestore size={19} color={tokens.ink2} />}
+                    onPress={restore}
+                    disabled={restoreSession.isPending}
+                  />
+                ) : null}
                 {!current.archived ? (
                   <ListRow
                     title="Archive session"
@@ -220,7 +346,7 @@ export function SessionLifecycleSheet({
                 ) : null}
                 {!current.running ? (
                   <ListRow
-                    title="Delete permanently…"
+                    title={current.archived ? "Delete forever…" : "Delete permanently…"}
                     subtitle="Removes the session and transcript; managed worktrees must be resolved first"
                     leading={<Trash2 size={19} color={tokens.danger} />}
                     onPress={() => {

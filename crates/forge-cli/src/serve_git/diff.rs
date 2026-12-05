@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use super::risk;
 use super::*;
 
 /// Path out of a `diff --git a/<x> b/<y>` header. Git quotes non-ASCII/space paths in this header
@@ -28,6 +29,7 @@ pub(super) fn parse_unified_diff_window(
     let limit = limit.min(MAX_DIFF_LINES);
     let mut files: Vec<GitDiffFile> = Vec::new();
     let mut current: Option<GitDiffFile> = None;
+    let mut kept_previous = false;
     for line in raw.split('\n') {
         if line.starts_with("diff --git ") {
             if let Some(file) = current.take() {
@@ -73,6 +75,8 @@ pub(super) fn parse_unified_diff_window(
         if line.starts_with("@@") {
             file.hunks.push(GitDiffHunk {
                 header: line.to_string(),
+                risk: risk::LOOK,
+                reason: String::new(),
                 lines: Vec::new(),
             });
             continue;
@@ -85,21 +89,36 @@ pub(super) fn parse_unified_diff_window(
             Some(b'+') => file.adds += 1,
             Some(b'-') => file.dels += 1,
             Some(b' ') => {}
-            // `\ No newline at end of file` and the blank line git emits after a diff.
+            // `\ No newline at end of file` belongs to the line before it: kept (a hunk patch
+            // without it will not apply) but never counted, and only when that line was kept.
+            Some(b'\\') => {
+                if kept_previous {
+                    if let Some(hunk) = file.hunks.last_mut() {
+                        hunk.lines.push(line.to_string());
+                    }
+                }
+                continue;
+            }
+            // The blank line git emits after a diff.
             _ => continue,
         }
         let index = file.total_lines;
         file.total_lines += 1;
         if index < offset || index >= offset.saturating_add(limit) {
             file.skipped_lines += 1;
+            kept_previous = false;
             continue;
         }
+        kept_previous = true;
         if let Some(hunk) = file.hunks.last_mut() {
             hunk.lines.push(line.to_string());
         }
     }
     if let Some(file) = current.take() {
         files.push(file);
+    }
+    for file in &mut files {
+        risk::classify_file(file);
     }
     if offset > 0 {
         // A hunk wholly before the window would be a bare header; drop it.
@@ -113,6 +132,15 @@ pub(super) fn parse_unified_diff_window(
 /// Render an untracked file as an all-additions diff. `git diff` cannot produce one without
 /// `--no-index` (which is not portable across the daemon's target platforms), so the content is
 /// read directly — bounded by [`MAX_UNTRACKED_BYTES`] and by [`MAX_DIFF_LINES`].
+/// An untracked entry can be a symlink, or sit under one, that points anywhere on the host;
+/// only files that resolve inside the repository are read.
+fn stays_inside(root: &Path, full: &Path) -> bool {
+    match (std::fs::canonicalize(root), std::fs::canonicalize(full)) {
+        (Ok(root), Ok(full)) => full.starts_with(root),
+        _ => false,
+    }
+}
+
 pub(super) fn untracked_diff(
     root: &Path,
     rel: &str,
@@ -121,8 +149,8 @@ pub(super) fn untracked_diff(
 ) -> Result<GitDiffFile, String> {
     let limit = limit.min(MAX_DIFF_LINES);
     let full = root.join(rel);
-    let meta = std::fs::metadata(&full).map_err(|e| e.to_string())?;
-    if !meta.is_file() {
+    let meta = std::fs::symlink_metadata(&full).map_err(|e| e.to_string())?;
+    if !meta.is_file() || !stays_inside(root, &full) {
         return Err("not a regular file".to_string());
     }
     let mut file = GitDiffFile {
@@ -158,9 +186,12 @@ pub(super) fn untracked_diff(
     if !lines.is_empty() || offset == 0 {
         file.hunks.push(GitDiffHunk {
             header: format!("@@ -0,0 +1,{} @@", file.adds),
+            risk: risk::LOOK,
+            reason: String::new(),
             lines,
         });
     }
+    risk::classify_file(&mut file);
     Ok(file)
 }
 
@@ -190,8 +221,8 @@ pub(super) fn untracked_counts(
     budget: &mut u64,
 ) -> Option<(usize, usize, bool)> {
     let full = root.join(rel);
-    let meta = std::fs::metadata(&full).ok()?;
-    if !meta.is_file() {
+    let meta = std::fs::symlink_metadata(&full).ok()?;
+    if !meta.is_file() || !stays_inside(root, &full) {
         return None;
     }
     if meta.len() > MAX_UNTRACKED_BYTES {
@@ -227,4 +258,24 @@ pub(super) fn staged_rename_source(root: &Path, new_path: &str) -> Option<String
         }
     }
     None
+}
+
+#[cfg(all(test, unix))]
+mod symlink_tests {
+    use super::*;
+
+    #[test]
+    fn untracked_symlinks_are_never_followed() {
+        let base = std::env::temp_dir().join(format!("forge-diff-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(base.join("secret.txt"), "top secret\n").unwrap();
+        std::os::unix::fs::symlink(base.join("secret.txt"), repo.join("creds.txt")).unwrap();
+        std::fs::write(repo.join("plain.txt"), "hello\n").unwrap();
+        assert!(untracked_diff(&repo, "creds.txt", 0, 100).is_err());
+        assert!(untracked_counts(&repo, "creds.txt", &mut 1_000_000).is_none());
+        assert!(untracked_diff(&repo, "plain.txt", 0, 100).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

@@ -101,11 +101,7 @@ pub fn select_rung_by_value(
         .filter(|(rung, _)| rung.to_level().is_some())
         .filter(|(rung, _)| cap.is_none_or(|cap| *rung <= cap))
         .filter_map(|(rung, score)| {
-            let quality = if code_heavy {
-                score.coding
-            } else {
-                score.intelligence
-            };
+            let quality = score.quality(code_heavy);
             published_cost_ratio(model, *rung).map(|cost| (*rung, quality, cost))
         })
         .collect();
@@ -225,11 +221,7 @@ pub fn rung_choices(
             Some(RungChoice {
                 rung: *rung,
                 level,
-                quality: if code_heavy {
-                    score.coding
-                } else {
-                    score.intelligence
-                },
+                quality: score.quality(code_heavy),
                 cost_ratio: published_cost_ratio(model, *rung)
                     .filter(|_| cheapest.is_finite())
                     .map(|c| c / cheapest),
@@ -261,6 +253,7 @@ mod tests {
                 BenchScore {
                     intelligence,
                     coding,
+                    coding_estimated: false,
                 },
             )
         })
@@ -308,6 +301,7 @@ mod tests {
                 BenchScore {
                     intelligence,
                     coding,
+                    coding_estimated: false,
                 },
             )
         })

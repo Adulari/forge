@@ -91,9 +91,19 @@ const DEFAULT_RATES: &[(&str, f64, f64)] = &[
     // priced via config. cost_for() returns 0.0 for any unlisted model (never panics).
 ];
 
+/// Bundled rates for models whose provider publishes a cached-input price too (USD per 1k tokens:
+/// input, output, cached input).
+///
+/// SubQ Savant: $0.10 / $0.50 per 1M, cached input $0.01 per 1M, flat at every context length
+/// (docs.subq.ai, 2026-12-02). `subq-savant-latest` is an alias of the same model.
+const DEFAULT_CACHED_RATES: &[(&str, f64, f64, f64)] = &[
+    ("subq::subq-savant-1.4", 0.0001, 0.0005, 0.00001),
+    ("subq::subq-savant-latest", 0.0001, 0.0005, 0.00001),
+];
+
 impl Default for Pricing {
     fn default() -> Self {
-        let rates = DEFAULT_RATES
+        let mut rates: HashMap<String, ModelRate> = DEFAULT_RATES
             .iter()
             .map(|&(id, input_per_1k, output_per_1k)| {
                 (
@@ -106,6 +116,16 @@ impl Default for Pricing {
                 )
             })
             .collect();
+        rates.extend(DEFAULT_CACHED_RATES.iter().map(|&(id, i, o, c)| {
+            (
+                id.to_string(),
+                ModelRate {
+                    input_per_1k: i,
+                    output_per_1k: o,
+                    cache_read_per_1k: Some(c),
+                },
+            )
+        }));
         Self { rates }
     }
 }
@@ -392,6 +412,9 @@ pub(crate) const NOMINAL_OUTPUT_TOKENS: u64 = 500;
 /// unknown model while still letting a real turn through. Used by the core to bound what it sends.
 pub const CONSERVATIVE_CONTEXT_WINDOW: u32 = 32_000;
 
+/// SubQ Savant's documented context window (input + `max_tokens`).
+pub const SUBQ_SAVANT_CONTEXT_WINDOW: u32 = 4_000_000;
+
 /// A provider-independent context window that Forge knows authoritatively and should prefer over
 /// missing or stale discovery metadata. Keep this deliberately narrow: most API models belong in
 /// the fetched `model_context` cache, while entries here cover documented models whose compatible
@@ -407,6 +430,10 @@ pub fn authoritative_context_limit(model: &str) -> Option<u32> {
         || model_id.eq_ignore_ascii_case("qwen3.8-max-preview")
     {
         Some(1_000_000)
+    } else if model.starts_with("subq::") && model_id.to_lowercase().starts_with("subq-savant") {
+        // SubQ's `/v1/models` carries no `context_length`; the documented window is 4M tokens,
+        // shared by input and `max_tokens`.
+        Some(SUBQ_SAVANT_CONTEXT_WINDOW)
     } else {
         None
     }
@@ -615,6 +642,32 @@ mod tests {
         }
         assert_eq!(authoritative_context_limit("qwencloud::qwen3.7-plus"), None);
         assert_eq!(authoritative_context_limit("qwencloud::qwen3.6-max"), None);
+    }
+
+    #[test]
+    fn subq_savant_has_a_four_million_window_and_published_prices() {
+        for model in ["subq::subq-savant-1.4", "subq::subq-savant-latest"] {
+            assert_eq!(
+                authoritative_context_limit(model),
+                Some(4_000_000),
+                "{model}"
+            );
+        }
+        assert_eq!(
+            authoritative_context_limit("openrouter::subq/subq-savant-1.4"),
+            None
+        );
+        let p = Pricing::default();
+        let usage = forge_types::Usage {
+            input_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+            cached_input_tokens: Some(1_000_000),
+            ..Default::default()
+        };
+        let cost = p.cost_for_usage("subq::subq-savant-1.4", &usage);
+        assert!((cost - 0.51).abs() < 1e-9, "got {cost}");
+        assert!((p.cost_for("subq::subq-savant-1.4", 1_000_000, 0) - 0.10).abs() < 1e-9);
+        assert!((p.cost_for("subq::subq-savant-1.4", 0, 1_000_000) - 0.50).abs() < 1e-9);
     }
 
     #[test]

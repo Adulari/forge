@@ -7,13 +7,13 @@
 // uses) for any forked node with a worktree; "Diff" opens `GET /api/sessions/{id}/diff` (the
 // fork's worktree against its merge-base, uncommitted edits included) in a sheet, rendered by
 // the shared read-only DiffCard.
+import { PageHeader } from "../components/ds/PageHeader";
 import { router } from "expo-router";
 import { ExternalLink, FileDiff, GitBranch, GitMerge } from "lucide-react-native";
 import React, { useCallback, useMemo, useState } from "react";
 import { ActivityIndicator, Pressable, RefreshControl, StyleSheet, Text, View } from "react-native";
 
 import { DesktopDrillDown } from "../components/fleet/DesktopDrillDown";
-import { BackLink } from "../components/ds/BackLink";
 import { Button } from "../components/ds/Button";
 import { Card } from "../components/ds/Card";
 import { ConfirmDialog } from "../components/ds/ConfirmDialog";
@@ -22,6 +22,8 @@ import { Screen } from "../components/ds/Screen";
 import { Sheet } from "../components/ds/Sheet";
 import { StatusDot } from "../components/ds/StatusDot";
 import { useToast } from "../components/ds/ToastHost";
+import { useWorkbench } from "../components/workbench/WorkbenchProvider";
+import { mergeStagedMessage } from "../lib/mergeNextStep";
 import { DiffCard } from "../components/review/DiffCard";
 import { ForkSheet } from "../components/session/ForkSheet";
 import { ApiError, type SessionDiffResponse, type SessionRow, type SessionTreeRow } from "../lib/api";
@@ -33,6 +35,7 @@ import { radii, space, type ColorTokens } from "../theme/tokens";
 import { formatCost, formatRelativeTime, monoFamily, tabularNums, type as typeScale } from "../theme/typography";
 import { useBreakpoint } from "../theme/useBreakpoint";
 import { usePullRefresh } from "../lib/usePullRefresh";
+import { SettingsShell } from "./(tabs)/settings";
 
 interface TreeRow {
   node: SessionTreeRow;
@@ -115,8 +118,17 @@ function livePath(nodes: SessionTreeRow[], live: Map<string, LiveState>): Set<st
 }
 
 export default function SessionTreeScreen() {
+  return (
+    <SettingsShell active="session-tree">
+      <SessionTreeScreenBody />
+    </SettingsShell>
+  );
+}
+
+function SessionTreeScreenBody() {
   const tokens = useTokens();
   const toast = useToast();
+  const workbench = useWorkbench();
   const { baseUrl } = useAuth();
   const query = useSessionTree();
   const pull = usePullRefresh(query.refetch);
@@ -135,12 +147,23 @@ export default function SessionTreeScreen() {
     (id: string) => {
       setMergingId(id);
       merge.mutate(id, {
-        onSuccess: (res) => toast.show(`merged branch ${res.branch}`, { tone: "success" }),
+        onSuccess: (res) =>
+          toast.show(mergeStagedMessage(res.base, res.branch), {
+            tone: "success",
+            duration: 10_000,
+            action: {
+              label: "Review",
+              onPress: () => {
+                router.push(`/session/${id}`);
+                workbench.openSurface({ kind: "git" });
+              },
+            },
+          }),
         onError: (err) => toast.show(err instanceof ApiError ? err.message : "merge failed", { tone: "danger" }),
         onSettled: () => setMergingId((current) => (current === id ? null : current)),
       });
     },
-    [merge, toast],
+    [merge, toast, workbench],
   );
   const confirmMerge = useCallback(() => {
     if (mergeTarget) runMerge(mergeTarget);
@@ -173,15 +196,14 @@ export default function SessionTreeScreen() {
 
   return (
     <DesktopDrillDown>
-      <Screen scroll refreshControl={<RefreshControl refreshing={pull.refreshing} onRefresh={pull.onRefresh} />} contentContainerStyle={styles.content}>
-        <BackLink />
+      <Screen scroll wide refreshControl={<RefreshControl refreshing={pull.refreshing} onRefresh={pull.onRefresh} />} contentContainerStyle={styles.content}>
+        <PageHeader
+          title="Session tree"
+          titleMeta={<Text style={[styles.mono, styles.headerName, { color: tokens.ink3 }]} numberOfLines={1}>{headerName}</Text>}
+          subtitle="Forks branch from any turn — the original keeps running."
+        />
         <View style={[styles.columns, isCompact ? styles.columnsStacked : styles.columnsRow]}>
           <View style={styles.treeCol}>
-            <View style={styles.heading}>
-              <Text style={[typeScale.title, styles.headingTitle, { color: tokens.ink }]}>Session tree</Text>
-              <Text style={[styles.mono, styles.headerName, { color: tokens.ink3 }]} numberOfLines={1}>{headerName}</Text>
-            </View>
-            <Text style={[typeScale.sub, { color: tokens.ink3 }]}>Forks branch from any turn — the original keeps running.</Text>
 
             {query.isLoading ? (
               <View style={styles.loading}><ActivityIndicator color={tokens.accent} /><Text style={[typeScale.sub, { color: tokens.ink3 }]}>Loading session ancestry…</Text></View>
@@ -403,7 +425,7 @@ function DetailRow({ label, value, tokens, valueColor, last = false }: { label: 
 }
 
 const styles = StyleSheet.create({
-  content: { paddingTop: space.space12, paddingBottom: space.space32, gap: space.space12, width: "100%", maxWidth: 1000, alignSelf: "center" },
+  content: { paddingTop: space.space12, paddingBottom: space.space32, gap: space.space12 },
   columns: { gap: space.space24 },
   columnsStacked: { flexDirection: "column" },
   columnsRow: { flexDirection: "row", alignItems: "flex-start" },

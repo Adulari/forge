@@ -33,7 +33,7 @@ impl App {
 
     /// Where a card's rows end, for the "is it the newest thing in the log" test: the log
     /// position just past them.
-    fn card_is_last(&self, card: &ToolCard) -> bool {
+    pub(super) fn card_is_last(&self, card: &ToolCard) -> bool {
         match self
             .pending_card_marks
             .iter()
@@ -45,9 +45,10 @@ impl App {
     }
 
     /// A finished read the next read can fold into: the newest row of the log, collapsed.
-    fn foldable_read(&self) -> Option<u64> {
+    fn foldable_read(&self, parent: Option<u64>) -> Option<u64> {
         let card = self.tool_cards.last()?;
         (card.fold.is_none()
+            && card.parent == parent
             && card.name == "read_file"
             && card.status == CardStatus::Ok
             && !card.expanded
@@ -62,8 +63,9 @@ impl App {
     /// card back: the running call shows in the composer border, and the finished row is
     /// printed once when the result lands.
     pub(super) fn open_tool_card(&mut self, origin: LineOrigin, name: String, args: String) {
+        let parent = self.running_script();
         if self.fullscreen && name == "read_file" {
-            if let Some(id) = self.foldable_read() {
+            if let Some(id) = self.foldable_read(parent) {
                 if let Some(card) = self.tool_cards.iter_mut().find(|c| c.id == id) {
                     card.fold_in(name, args);
                 }
@@ -79,12 +81,68 @@ impl App {
             self.tool_cards.push(card);
             return;
         }
+        card.batch = Some(self.group_for_new_card(id));
+        card.parent = parent;
         let lines = tool_cards::card_lines(&card, self.card_width());
         let len = lines.len();
         self.tool_cards.push(card);
         self.seal_flush_origins(&LineOrigin::default());
         self.pending_card_marks.push((self.flush.len(), id, len));
         self.tag_flush(origin, |s| s.flush.extend(lines));
+    }
+
+    /// The `run_code` call still running, which a call starting now was made by (a script's
+    /// calls run one at a time, inside it). Full-screen only.
+    fn running_script(&self) -> Option<u64> {
+        if !self.fullscreen {
+            return None;
+        }
+        self.tool_cards
+            .iter()
+            .rev()
+            .find(|c| c.fold.is_none() && c.name == "run_code" && c.status == CardStatus::Running)
+            .map(|c| c.id)
+    }
+
+    /// Put a shell diagnosis under the failed call it explains, instead of a notice that repeats
+    /// the command. False when no failed card ran that command (inline mode prints its cards
+    /// once, so it never finds one), and the caller prints the notice.
+    pub(super) fn attach_diagnosis(
+        &mut self,
+        command: &str,
+        diagnosis: &str,
+        fix: Option<&str>,
+    ) -> bool {
+        if !self.fullscreen {
+            return false;
+        }
+        let command = command.trim();
+        let ran = |args: &str| {
+            let v: serde_json::Value = serde_json::from_str(args).unwrap_or_default();
+            v.get("command")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                == Some(command)
+                || v.get("commands")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|l| l.iter().any(|c| c.as_str().map(str::trim) == Some(command)))
+        };
+        let Some(card) = self.tool_cards.iter_mut().rev().find(|c| {
+            c.fold.is_none()
+                && c.interactive
+                && c.status == CardStatus::Failed
+                && c.note.is_none()
+                && ran(&c.args)
+        }) else {
+            return false;
+        };
+        card.note = Some(tool_cards::CardNote {
+            diagnosis: sanitize_terminal_text(diagnosis),
+            fix: fix.map(sanitize_terminal_text),
+        });
+        let id = card.id;
+        self.redraw_tool_card(id);
+        true
     }
 
     /// Give the newest running call the file change it is about to make. False when no call is
@@ -98,12 +156,50 @@ impl App {
         else {
             return false;
         };
-        card.diff = Some(diff);
+        card.set_diff(diff);
         let (id, interactive) = (card.id, card.interactive);
         if interactive {
             self.redraw_tool_card(id);
         }
         true
+    }
+
+    /// Show a running call's rolling output tail under its header. False when no such card runs.
+    pub(super) fn update_card_live_tail(
+        &mut self,
+        name: &str,
+        lines: Vec<String>,
+        elapsed_ms: u64,
+    ) -> bool {
+        let Some(card) = self
+            .tool_cards
+            .iter_mut()
+            .rev()
+            .find(|c| c.fold.is_none() && c.name == name && c.status == CardStatus::Running)
+        else {
+            return false;
+        };
+        card.live = true;
+        card.live_elapsed_ms = elapsed_ms;
+        card.live_tail = lines.iter().map(|l| sanitize_terminal_text(l)).collect();
+        let (id, interactive) = (card.id, card.interactive);
+        if interactive {
+            self.redraw_tool_card(id);
+        }
+        true
+    }
+
+    /// The newest running call that is reporting live output, for the remote snapshot.
+    pub(crate) fn live_tail_remote(&self) -> Option<crate::app_remote::LiveTailRemote> {
+        self.tool_cards
+            .iter()
+            .rev()
+            .find(|c| c.fold.is_none() && c.live && c.status == CardStatus::Running)
+            .map(|c| crate::app_remote::LiveTailRemote {
+                tool: c.name.clone(),
+                lines: c.live_tail.clone(),
+                elapsed_ms: c.live_elapsed_ms,
+            })
     }
 
     /// Finish the newest still-running card for `name`. Returns false when there is no such
@@ -129,6 +225,7 @@ impl App {
         } else {
             CardStatus::Failed
         };
+        card.live_tail = Vec::new();
         card.ms = Some(card.started.elapsed().as_millis());
         card.summary = sanitize_terminal_text(summary);
         card.detail = detail.map(|d| sanitize_terminal_text(&d));
@@ -323,6 +420,10 @@ impl App {
     /// Toggle the tool card under a screen cell. Returns true when a card was hit, so the caller
     /// treats the click as a card toggle instead of the start of a text selection.
     pub fn toggle_tool_card_at(&mut self, col: u16, row: u16) -> bool {
+        // A folded group, or the header of an open one, toggles the group.
+        if self.toggle_group_at(col, row) {
+            return true;
+        }
         let Some((wrapped_row, _)) = self.pointer_to_text(col, row) else {
             return false;
         };
@@ -330,6 +431,11 @@ impl App {
         self.ensure_wrapped_main(width);
         let source = {
             let cache = self.wrap_cache.borrow();
+            let spacer = App::fold_row_at(&cache, wrapped_row)
+                .is_some_and(|f| f.kind == super::group_flow::FoldRowKind::Spacer);
+            if spacer {
+                return false;
+            }
             match cache.origins.get(wrapped_row) {
                 Some(line) => *line,
                 None => return false, // the streaming edge, below the committed log
@@ -351,16 +457,21 @@ impl App {
     /// for terminals without mouse reporting and for a quick look at what just ran. A folded
     /// user turn counts: it opens when nothing newer has a drawer.
     pub fn toggle_last_tool_card(&mut self) -> bool {
+        // With groups folding, the newest group is the target even when its newest call has no
+        // drawer of its own: opening the group is what shows it.
+        let grouped = self.fold_enabled();
         let Some(id) = self
             .tool_cards
             .iter()
             .rev()
-            .find(|c| c.has_detail())
+            .find(|c| c.has_detail() || (grouped && c.batch.is_some() && c.fold.is_none()))
             .map(|c| c.id)
         else {
             return false;
         };
-        self.toggle_tool_card(id);
+        if !self.cycle_group_of(id) {
+            self.toggle_tool_card(id);
+        }
         true
     }
 

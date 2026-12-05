@@ -1,614 +1,315 @@
-// Machined git review dock — the main diff pane (docs/design/machined
-// "Forge Machined - Desktop.dc.html" L265-308): a header carrying the path, its counts and the
-// split/unified toggle, then the file's hunks. Split = old|new columns with per-side line
-// numbers; unified = one column. Changed lines are tinted with the design's exact alphas
-// (add .09 success, del .08 danger) via `hexToRgba`, never a raw literal.
-//
-// The pane renders whatever `GET /api/git/diff` returned and nothing else: a binary file gets
-// the daemon's one-line fact and no hunks, a rename shows both names, and a diff the daemon
-// capped reports the omitted-line count rather than ending mid-file with no explanation.
-import { FileDiff, MessageSquare, MessageSquarePlus, X } from "lucide-react-native";
-import React, { useEffect, useMemo, useState } from "react";
+// Machined git review dock - the diff column (docs/design/machined "Forge Machined - Desktop.dc.html"
+// L265-308), now one scroll of collapsible file cards instead of one file at a time: a toolbar
+// (split/unified, hide whitespace, collapse/expand all) above a card per changed file. Picking a
+// file in the list opens its card and scrolls it into view. Card bodies load only while open, so
+// a hundred-file change costs a hundred headers, not a hundred diffs.
+import { ChevronsDownUp, ChevronsUpDown, FileDiff } from "lucide-react-native";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 
-import { type DiffCell, middleTruncate, type SplitRow, toSplitRows, toUnifiedRows } from "./diffModel";
-import { type GitDiffFile } from "../../lib/api";
+import { type DiffFindLine, type DiffViewMode, GitDiffCard } from "./GitDiffCard";
+import { FindBar } from "../find/FindBar";
+import { findController, findFocusProps } from "../../lib/find/findController";
+import { matchOffsets, steppedIndex } from "../../lib/find/matching";
+import { LINE_HEIGHT } from "./diffLines";
 import {
-  buildReviewLineSelection,
-  reviewDiffRevision,
-  reviewRangeLabel,
-  type ReviewCommentSide,
-  type ReviewLineSelection,
-  useReviewComments,
-} from "../../lib/reviewComments";
+  CARD_RENDER_LIMIT,
+  type DiffEntry,
+  EXPAND_ALL_LIMIT,
+  defaultExpandedKeys,
+} from "./gitDiffEntries";
 import { useTokens } from "../../theme/ThemeProvider";
-import { type ColorTokens, hexToRgba, radii, space } from "../../theme/tokens";
-import { monoFamily, tabularNums, type as typeScale } from "../../theme/typography";
+import { radii, space } from "../../theme/tokens";
+import { tabularNums, type as typeScale } from "../../theme/typography";
 import { EmptyState } from "../ds/EmptyState";
-import { ReviewCommentSheet } from "../review/ReviewCommentSheet";
 
-export type DiffViewMode = "split" | "unified";
+export type { DiffViewMode } from "./GitDiffCard";
+
+/** Below this the two columns are narrower than a typical code line, so split is not offered. */
+const SPLIT_MIN_WIDTH = 560;
+/** Where a card's first line starts below its top edge, and how much context Find leaves above a
+ * hit. Approximate: hunk headers add a row each, so a hit deep in a file can land a little low. */
+const FIND_CARD_HEADER = 40;
+const FIND_LEAD = 72;
+
+export interface GitDiffFocusRequest {
+  key: string;
+  /** Changes on every request so picking the same file twice scrolls twice. */
+  nonce: number;
+}
 
 export interface GitDiffPaneProps {
   sessionId: string;
-  /** The single file `GET /api/git/diff?path=…` returned, or null when the request came back
-   * with no files (path unchanged in the requested index/worktree). */
-  file: GitDiffFile | null;
-  /** Bucket the selection came from — decides the "in the index" / "in the working tree"
-   * wording of the no-diff case. */
-  staged: boolean;
-  hasSelection: boolean;
-  loading: boolean;
-  error: Error | null;
+  entries: DiffEntry[];
+  /** Conflicted paths have no card; with only those left the empty state says why. */
+  conflictCount: number;
+  focusRequest: GitDiffFocusRequest | null;
+  ignoreWhitespace: boolean;
+  onToggleWhitespace: () => void;
+  readOnly?: boolean;
 }
 
-const LINE_HEIGHT = 19;
-const LINE_NO_WIDTH = 30;
-const MONO_ADVANCE = 0.6;
-const HEADER_FONT_SIZE = 11.5;
-/** Chevron + counts + kind + the split/unified toggle. */
-const HEADER_CHROME_PX = 240;
-/** Below this the two columns are narrower than a typical code line, so split is not offered. */
-const SPLIT_MIN_WIDTH = 560;
-
-interface SplitBlock {
-  key: string;
-  header: string;
-  pairs: Extract<SplitRow, { kind: "pair" }>[];
-}
-
-/** Hunk headers span both columns, so the flat row list is regrouped into per-hunk blocks —
- * each block renders one full-width header above its own two-column body. */
-function toBlocks(rows: SplitRow[]): SplitBlock[] {
-  const blocks: SplitBlock[] = [];
-  for (const row of rows) {
-    if (row.kind === "hunk") {
-      blocks.push({ key: row.key, header: row.header, pairs: [] });
-      continue;
-    }
-    blocks[blocks.length - 1]?.pairs.push(row);
-  }
-  return blocks;
-}
-
-function cellColors(kind: DiffCell["kind"], tokens: ColorTokens): { fill: string; ink: string; gutterInk: string } {
-  if (kind === "add") {
-    return { fill: hexToRgba(tokens.success, 0.09), ink: tokens.ink, gutterInk: tokens.success };
-  }
-  if (kind === "del") {
-    return { fill: hexToRgba(tokens.danger, 0.08), ink: tokens.ink, gutterInk: tokens.danger };
-  }
-  return { fill: "transparent", ink: tokens.ink2, gutterInk: tokens.ink3 };
-}
-
-function DiffLine({ cell, gutterChar }: { cell: DiffCell | null; gutterChar?: boolean }) {
-  const tokens = useTokens();
-  if (!cell) {
-    // The empty side of an unpaired change: a spacer, never a fabricated blank code line.
-    return <View style={styles.line} />;
-  }
-  const { fill, ink, gutterInk } = cellColors(cell.kind, tokens);
-  const prefix = cell.kind === "add" ? "+" : cell.kind === "del" ? "−" : " ";
-  return (
-    <View style={[styles.line, { backgroundColor: fill }]}>
-      <Text style={[styles.lineNo, tabularNums, { color: gutterInk }]}>{cell.lineNo}</Text>
-      {gutterChar ? <Text style={[styles.gutterChar, { color: gutterInk }]}>{prefix}</Text> : null}
-      <Text selectable style={[styles.lineText, { color: ink }]}>
-        {cell.segments?.length
-          ? cell.segments.map((segment, index) => (
-              <Text
-                key={`${index}:${segment.text}`}
-                style={
-                  segment.changed
-                    ? {
-                        backgroundColor:
-                          cell.kind === "add"
-                            ? hexToRgba(tokens.success, 0.24)
-                            : hexToRgba(tokens.danger, 0.22),
-                      }
-                    : undefined
-                }
-              >
-                {segment.text}
-              </Text>
-            ))
-          : cell.text.length > 0
-            ? cell.text
-            : " "}
-      </Text>
-    </View>
-  );
-}
-
-function ReviewableDiffLine({
-  cell,
-  gutterChar,
-  side,
-  selected,
-  commentCount,
+function ToolbarToggle({
+  label,
+  active,
+  disabled,
+  role,
+  hint,
   onPress,
 }: {
-  cell: DiffCell | null;
-  gutterChar?: boolean;
-  side: ReviewCommentSide;
-  selected: boolean;
-  commentCount: number;
+  label: string;
+  active: boolean;
+  disabled?: boolean;
+  role: "tab" | "switch";
+  hint?: string;
   onPress: () => void;
 }) {
   const tokens = useTokens();
-  if (!cell) return <DiffLine cell={null} gutterChar={gutterChar} />;
   return (
     <Pressable
-      onPress={onPress}
-      accessibilityRole="button"
-      accessibilityLabel={`Select ${side} line ${cell.lineNo} for review`}
-      accessibilityState={{ selected }}
+      onPress={disabled ? undefined : onPress}
+      disabled={disabled}
+      accessibilityRole={role}
+      accessibilityState={role === "tab" ? { selected: active, disabled } : { checked: active, disabled }}
+      accessibilityLabel={label}
+      accessibilityHint={hint}
       style={[
-        styles.reviewableLine,
-        { borderLeftColor: selected ? tokens.accent : "transparent" },
+        styles.chip,
+        {
+          borderRadius: radii.radiusSegmentInner,
+          borderColor: active ? tokens.border : "transparent",
+          backgroundColor: active ? tokens.bg3 : "transparent",
+        },
       ]}
     >
-      <DiffLine cell={cell} gutterChar={gutterChar} />
-      {selected ? (
-        <View
-          pointerEvents="none"
-          style={[styles.selectionOverlay, { backgroundColor: hexToRgba(tokens.accent, 0.1) }]}
-        />
-      ) : null}
-      {commentCount > 0 ? (
-        <View pointerEvents="none" style={styles.commentMarker}>
-          <MessageSquare size={11} strokeWidth={1.8} color={tokens.accent} />
-          {commentCount > 1 ? (
-            <Text style={[typeScale.monoMeta, { color: tokens.accent }]}>{commentCount}</Text>
-          ) : null}
-        </View>
-      ) : null}
-    </Pressable>
-  );
-}
-
-function HunkHeader({ header }: { header: string }) {
-  const tokens = useTokens();
-  return (
-    <View style={[styles.hunkHeader, { borderTopColor: tokens.border }]}>
-      <Text selectable style={[styles.lineText, { color: tokens.info }]} numberOfLines={1}>
-        {header}
+      <Text style={[typeScale.monoMeta, { color: disabled ? tokens.ink4 : active ? tokens.ink2 : tokens.ink3 }]}>
+        {label}
       </Text>
-    </View>
-  );
-}
-
-interface DiffReviewCallbacks {
-  isSelected: (side: ReviewCommentSide, lineNo: number) => boolean;
-  commentCount: (side: ReviewCommentSide, lineNo: number) => number;
-  onSelect: (side: ReviewCommentSide, cell: DiffCell) => void;
-}
-
-function SplitBody({
-  hunkRows,
-  isSelected,
-  commentCount,
-  onSelect,
-}: { hunkRows: SplitRow[] } & DiffReviewCallbacks) {
-  const tokens = useTokens();
-  return (
-    <>
-      {toBlocks(hunkRows).map((block) => (
-        <View key={block.key}>
-          <HunkHeader header={block.header} />
-          <View style={styles.splitRow}>
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              style={[styles.column, { borderRightColor: tokens.border }]}
-            >
-              <View style={styles.columnBody}>
-                {block.pairs.map((pair) => (
-                  pair.left ? (
-                    <ReviewableDiffLine
-                      key={`l:${pair.key}`}
-                      cell={pair.left}
-                      side="old"
-                      selected={isSelected("old", pair.left.lineNo)}
-                      commentCount={commentCount("old", pair.left.lineNo)}
-                      onPress={() => onSelect("old", pair.left as DiffCell)}
-                    />
-                  ) : (
-                    <DiffLine key={`l:${pair.key}`} cell={null} />
-                  )
-                ))}
-              </View>
-            </ScrollView>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.columnLast}>
-              <View style={styles.columnBody}>
-                {block.pairs.map((pair) => (
-                  pair.right ? (
-                    <ReviewableDiffLine
-                      key={`r:${pair.key}`}
-                      cell={pair.right}
-                      side="new"
-                      selected={isSelected("new", pair.right.lineNo)}
-                      commentCount={commentCount("new", pair.right.lineNo)}
-                      onPress={() => onSelect("new", pair.right as DiffCell)}
-                    />
-                  ) : (
-                    <DiffLine key={`r:${pair.key}`} cell={null} />
-                  )
-                ))}
-              </View>
-            </ScrollView>
-          </View>
-        </View>
-      ))}
-    </>
-  );
-}
-
-function ModeToggle({
-  mode,
-  onChange,
-  splitAvailable,
-}: {
-  mode: DiffViewMode;
-  onChange: (mode: DiffViewMode) => void;
-  splitAvailable: boolean;
-}) {
-  const tokens = useTokens();
-  const options: DiffViewMode[] = ["split", "unified"];
-  return (
-    <View style={styles.toggle}>
-      {options.map((option) => {
-        const active = option === mode;
-        const disabled = option === "split" && !splitAvailable;
-        return (
-          <Pressable
-            key={option}
-            onPress={disabled ? undefined : () => onChange(option)}
-            disabled={disabled}
-            accessibilityRole="tab"
-            accessibilityState={{ selected: active, disabled }}
-            accessibilityLabel={`${option} diff`}
-            accessibilityHint={disabled ? "the pane is too narrow for two columns" : undefined}
-            style={[
-              styles.toggleChip,
-              {
-                borderRadius: radii.radiusSegmentInner,
-                borderColor: active ? tokens.border : "transparent",
-                backgroundColor: active ? tokens.bg3 : "transparent",
-              },
-            ]}
-          >
-            <Text
-              style={[
-                typeScale.monoMeta,
-                { color: disabled ? tokens.ink4 : active ? tokens.ink2 : tokens.ink3 },
-              ]}
-            >
-              {option}
-            </Text>
-          </Pressable>
-        );
-      })}
-    </View>
+    </Pressable>
   );
 }
 
 export function GitDiffPane({
   sessionId,
-  file,
-  staged,
-  hasSelection,
-  loading,
-  error,
+  entries,
+  conflictCount,
+  focusRequest,
+  ignoreWhitespace,
+  onToggleWhitespace,
+  readOnly = false,
 }: GitDiffPaneProps) {
   const tokens = useTokens();
   const [mode, setMode] = useState<DiffViewMode>("split");
   const [width, setWidth] = useState(0);
-  const [selectionAnchor, setSelectionAnchor] = useState<{
-    side: ReviewCommentSide;
-    lineNo: number;
-  } | null>(null);
-  const [lineSelection, setLineSelection] = useState<ReviewLineSelection | null>(null);
-  const [commentVisible, setCommentVisible] = useState(false);
-  const reviewComments = useReviewComments(sessionId);
-  const fileRevision = useMemo(
-    () => (file ? reviewDiffRevision(file.path, file.hunks) : ""),
-    [file],
+  const [overrides, setOverrides] = useState<Record<string, boolean>>({});
+  const [focusedKey, setFocusedKey] = useState<string | null>(null);
+  const [renderLimit, setRenderLimit] = useState(CARD_RENDER_LIMIT);
+  const scroller = useRef<ScrollView>(null);
+  const positions = useRef(new Map<string, number>());
+
+  const lineIndex = useRef(new Map<string, DiffFindLine[]>());
+  const onLines = useCallback((key: string, lines: DiffFindLine[]) => {
+    lineIndex.current.set(key, lines);
+  }, []);
+  const findRefs = useRef({ entries, scroll: (_y: number) => {}, show: (_key: string) => {} });
+
+  const defaults = useMemo(() => defaultExpandedKeys(entries), [entries]);
+  const isExpanded = useCallback(
+    (key: string) => overrides[key] ?? defaults.has(key),
+    [defaults, overrides],
   );
-  const splitRows = useMemo(() => (file ? toSplitRows(file.hunks) : []), [file]);
-  const unifiedRows = useMemo(() => (file ? toUnifiedRows(file.hunks) : []), [file]);
-  const availableLines = useMemo(() => {
-    const oldLines = new Map<number, DiffCell>();
-    const newLines = new Map<number, DiffCell>();
-    splitRows.forEach((row) => {
-      if (row.kind !== "pair") return;
-      if (row.left) oldLines.set(row.left.lineNo, row.left);
-      if (row.right) newLines.set(row.right.lineNo, row.right);
-    });
-    return {
-      old: [...oldLines.values()].map(({ lineNo, kind, text }) => ({ lineNo, kind, text })),
-      new: [...newLines.values()].map(({ lineNo, kind, text }) => ({ lineNo, kind, text })),
-    };
-  }, [splitRows]);
-  const fileComments = useMemo(
-    () =>
-      reviewComments.filter(
-        (comment) =>
-          comment.path === file?.path &&
-          comment.revision === fileRevision &&
-          comment.staged === staged,
-      ),
-    [file?.path, fileRevision, reviewComments, staged],
+
+  const toggleCard = useCallback(
+    (key: string) =>
+      setOverrides((current) => ({ ...current, [key]: !(current[key] ?? defaults.has(key)) })),
+    [defaults],
   );
 
   useEffect(() => {
-    setSelectionAnchor(null);
-    setLineSelection(null);
-    setCommentVisible(false);
-  }, [file?.path, staged]);
+    if (!focusRequest) return;
+    const index = entries.findIndex((entry) => entry.key === focusRequest.key);
+    if (index < 0) return;
+    setFocusedKey(focusRequest.key);
+    setOverrides((current) => ({ ...current, [focusRequest.key]: true }));
+    if (index >= renderLimit) setRenderLimit(index + 1);
+    const y = positions.current.get(focusRequest.key);
+    if (y != null) scroller.current?.scrollTo({ y: Math.max(0, y - space.space8), animated: true });
+    // Only a new request should move the scroll; entries/limit changes must not re-fire it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusRequest?.nonce]);
 
-  const selectLine = (side: ReviewCommentSide, cell: DiffCell) => {
-    const anchor =
-      selectionAnchor?.side === side ? selectionAnchor : { side, lineNo: cell.lineNo };
-    setSelectionAnchor(anchor);
-    setLineSelection(
-      buildReviewLineSelection(side, availableLines[side], anchor.lineNo, cell.lineNo),
-    );
-  };
-  const isSelected = (side: ReviewCommentSide, lineNo: number) =>
-    lineSelection?.side === side &&
-    lineNo >= lineSelection.startLine &&
-    lineNo <= lineSelection.endLine;
-  const commentCount = (side: ReviewCommentSide, lineNo: number) =>
-    fileComments.filter((comment) => comment.side === side && comment.endLine === lineNo).length;
-  const clearSelection = () => {
-    setSelectionAnchor(null);
-    setLineSelection(null);
-  };
+  useEffect(() => {
+    findRefs.current = {
+      entries,
+      scroll: (y) => scroller.current?.scrollTo({ y: Math.max(0, y), animated: false }),
+      show: (key) => {
+        setFocusedKey(key);
+        setOverrides((current) => ({ ...current, [key]: true }));
+      },
+    };
+  });
+
+  useEffect(() => {
+    let hits: { key: string; path: string; lineNo: number; row: number }[] = [];
+    let index = -1;
+    const activate = (next: number) => {
+      index = next;
+      const hit = hits[next];
+      if (!hit) return { count: hits.length, index };
+      findRefs.current.show(hit.key);
+      const top = positions.current.get(hit.key) ?? 0;
+      findRefs.current.scroll(top + FIND_CARD_HEADER + hit.row * LINE_HEIGHT - FIND_LEAD);
+      return { count: hits.length, index, detail: `${hit.path}:${hit.lineNo}` };
+    };
+    return findController.register({
+      id: "diff",
+      label: "diff",
+      search(query, caseSensitive) {
+        hits = [];
+        for (const entry of findRefs.current.entries) {
+          for (const line of lineIndex.current.get(entry.key) ?? []) {
+            if (matchOffsets(line.text, query, caseSensitive, 1).length > 0) {
+              hits.push({ key: entry.key, path: entry.path, lineNo: line.lineNo, row: line.row });
+            }
+          }
+        }
+        return activate(hits.length > 0 ? 0 : -1);
+      },
+      step: (direction) => activate(steppedIndex(index, hits.length, direction)),
+      clear() {
+        hits = [];
+        index = -1;
+        setFocusedKey(null);
+      },
+    });
+  }, []);
 
   const splitAvailable = width === 0 || width >= SPLIT_MIN_WIDTH;
   const effectiveMode: DiffViewMode = splitAvailable ? mode : "unified";
-  const pathBudget = Math.max(
-    12,
-    Math.floor((Math.max(width, 320) - HEADER_CHROME_PX) / (HEADER_FONT_SIZE * MONO_ADVANCE)),
+
+  const totals = useMemo(
+    () =>
+      entries.reduce(
+        (sum, entry) => ({ adds: sum.adds + entry.row.adds, dels: sum.dels + entry.row.dels }),
+        { adds: 0, dels: 0 },
+      ),
+    [entries],
   );
-
-  const headerPath = file
-    ? file.orig_path
-      ? `${middleTruncate(file.orig_path, Math.floor(pathBudget / 2))} → ${middleTruncate(file.path, Math.floor(pathBudget / 2))}`
-      : middleTruncate(file.path, pathBudget)
-    : "";
-
-  let body: React.ReactNode;
-  if (!hasSelection) {
-    body = <EmptyState icon={FileDiff} message="Select a file to review its diff." />;
-  } else if (loading) {
-    body = <Text style={[typeScale.sub, styles.notice, { color: tokens.ink3 }]}>Loading diff…</Text>;
-  } else if (error) {
-    body = <Text style={[typeScale.sub, styles.notice, { color: tokens.danger }]}>{error.message}</Text>;
-  } else if (!file) {
-    body = (
-      <Text style={[typeScale.sub, styles.notice, { color: tokens.ink3 }]}>
-        No diff for this path {staged ? "in the index" : "in the working tree"}.
-      </Text>
-    );
-  } else if (file.binary) {
-    body = (
-      <Text style={[typeScale.sub, styles.notice, { color: tokens.ink3 }]}>
-        Binary file — no text diff. {file.kind}
-        {file.orig_path ? `, renamed from ${file.orig_path}` : ""}.
-      </Text>
-    );
-  } else if (file.hunks.length === 0) {
-    body = (
-      <Text style={[typeScale.sub, styles.notice, { color: tokens.ink3 }]}>
-        {file.kind} with no content change (mode or metadata only).
-      </Text>
-    );
-  } else {
-    body = (
-      <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollBody}>
-          {effectiveMode === "split" ? (
-            <SplitBody
-              hunkRows={splitRows}
-              isSelected={isSelected}
-              commentCount={commentCount}
-              onSelect={selectLine}
-            />
-          ) : (
-            <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-              <View style={styles.columnBody}>
-                {unifiedRows.map((row) =>
-                  row.kind === "hunk" ? (
-                    <HunkHeader key={row.key} header={row.header} />
-                  ) : (
-                    <ReviewableDiffLine
-                      key={row.key}
-                      cell={row.cell}
-                      gutterChar
-                      side={row.cell.kind === "del" ? "old" : "new"}
-                      selected={isSelected(
-                        row.cell.kind === "del" ? "old" : "new",
-                        row.cell.lineNo,
-                      )}
-                      commentCount={commentCount(
-                        row.cell.kind === "del" ? "old" : "new",
-                        row.cell.lineNo,
-                      )}
-                      onPress={() =>
-                        selectLine(row.cell.kind === "del" ? "old" : "new", row.cell)
-                      }
-                    />
-                  ),
-                )}
-            </View>
-          </ScrollView>
-        )}
-        {file.skipped_lines > 0 ? (
-          <Text style={[typeScale.monoMeta, styles.notice, { color: tokens.ink4 }]}>
-            {file.skipped_lines} more line{file.skipped_lines === 1 ? "" : "s"} omitted — the daemon
-            caps a single file&apos;s diff.
-          </Text>
-        ) : null}
-      </ScrollView>
-    );
-  }
+  const openCount = entries.filter((entry) => isExpanded(entry.key)).length;
+  const allOpen = entries.length > 0 && openCount === Math.min(entries.length, EXPAND_ALL_LIMIT);
+  const toggleAll = () => {
+    const next: Record<string, boolean> = {};
+    entries.forEach((entry, index) => {
+      next[entry.key] = allOpen ? false : index < EXPAND_ALL_LIMIT;
+    });
+    setOverrides(next);
+  };
+  const visible = entries.slice(0, renderLimit);
 
   return (
-    <View style={styles.pane} onLayout={(event) => setWidth(event.nativeEvent.layout.width)}>
-      <View style={[styles.header, { borderBottomColor: tokens.border }]}>
-        {file ? (
-          <>
-            <Text style={[styles.headerPath, { color: tokens.ink }]} numberOfLines={1}>
-              {headerPath}
-            </Text>
-            <Text style={[styles.headerMeta, { color: tokens.ink3 }]}>{file.kind}</Text>
-            {file.binary ? (
-              <Text style={[styles.headerMeta, { color: tokens.ink3 }]}>bin</Text>
-            ) : (
-              <>
-                <Text style={[styles.headerMeta, tabularNums, { color: tokens.success }]}>+{file.adds}</Text>
-                <Text style={[styles.headerMeta, tabularNums, { color: tokens.danger }]}>−{file.dels}</Text>
-              </>
-            )}
-          </>
-        ) : (
-          <Text style={[styles.headerPath, { color: tokens.ink3 }]} numberOfLines={1}>
-            {hasSelection ? "…" : "no file selected"}
-          </Text>
-        )}
-        <View style={styles.headerSpacer} />
-        <ModeToggle mode={effectiveMode} onChange={setMode} splitAvailable={splitAvailable} />
-      </View>
-      {lineSelection ? (
-        <View
-          style={[
-            styles.selectionBar,
-            { backgroundColor: tokens.bg2, borderBottomColor: tokens.border },
-          ]}
+    <View style={styles.pane} onLayout={(event) => setWidth(event.nativeEvent.layout.width)} {...findFocusProps("diff")}>
+      <FindBar targetId="diff" />
+      <View style={[styles.toolbar, { borderBottomColor: tokens.border }]}>
+        <Text style={[styles.summary, tabularNums, { color: tokens.ink2 }]} numberOfLines={1}>
+          {entries.length} file{entries.length === 1 ? "" : "s"}
+        </Text>
+        <Text style={[styles.summary, tabularNums, { color: tokens.success }]}>+{totals.adds}</Text>
+        <Text style={[styles.summary, tabularNums, { color: tokens.danger }]}>−{totals.dels}</Text>
+        <View style={styles.spacer} />
+        <Pressable
+          onPress={toggleAll}
+          disabled={entries.length === 0}
+          accessibilityRole="button"
+          accessibilityLabel={allOpen ? "Collapse all files" : "Expand all files"}
+          accessibilityHint={entries.length > EXPAND_ALL_LIMIT ? `Opens the first ${EXPAND_ALL_LIMIT} files` : undefined}
+          hitSlop={6}
+          style={styles.iconAction}
         >
-          <MessageSquarePlus size={14} strokeWidth={1.8} color={tokens.accent} />
-          <Text style={[typeScale.monoMeta, styles.selectionLabel, { color: tokens.ink2 }]}>
-            {reviewRangeLabel(
-              lineSelection.side,
-              lineSelection.startLine,
-              lineSelection.endLine,
-            )}{" "}
-            · {lineSelection.lines.length} line{lineSelection.lines.length === 1 ? "" : "s"}
-          </Text>
-          <Text style={[typeScale.monoMeta, styles.selectionHint, { color: tokens.ink4 }]}>
-            tap another line to extend
-          </Text>
-          <Pressable
-            onPress={() => setCommentVisible(true)}
-            accessibilityRole="button"
-            accessibilityLabel="Comment on selected lines"
-            style={[
-              styles.selectionAction,
-              { borderColor: tokens.border, borderRadius: radii.radius4 },
-            ]}
-          >
-            <Text style={[typeScale.monoMeta, { color: tokens.accent }]}>comment</Text>
-          </Pressable>
-          <Pressable
-            onPress={clearSelection}
-            accessibilityRole="button"
-            accessibilityLabel="Clear selected lines"
-            hitSlop={8}
-            style={styles.selectionClose}
-          >
-            <X size={14} strokeWidth={1.8} color={tokens.ink3} />
-          </Pressable>
+          {allOpen ? (
+            <ChevronsDownUp size={14} strokeWidth={1.75} color={tokens.ink3} />
+          ) : (
+            <ChevronsUpDown size={14} strokeWidth={1.75} color={tokens.ink3} />
+          )}
+        </Pressable>
+        <ToolbarToggle
+          label="hide whitespace"
+          role="switch"
+          active={ignoreWhitespace}
+          onPress={onToggleWhitespace}
+        />
+        <View style={styles.toggleGroup}>
+          <ToolbarToggle label="split" role="tab" active={effectiveMode === "split"} disabled={!splitAvailable} hint={splitAvailable ? undefined : "the pane is too narrow for two columns"} onPress={() => setMode("split")} />
+          <ToolbarToggle label="unified" role="tab" active={effectiveMode === "unified"} onPress={() => setMode("unified")} />
         </View>
-      ) : null}
-      {body}
-      <ReviewCommentSheet
-        visible={commentVisible && file != null}
-        sessionId={sessionId}
-        path={file?.path ?? ""}
-        revision={fileRevision}
-        staged={staged}
-        selection={lineSelection}
-        onClose={() => setCommentVisible(false)}
-        onAdded={clearSelection}
-      />
+      </View>
+      {entries.length === 0 ? (
+        <EmptyState
+          icon={FileDiff}
+          message={
+            conflictCount > 0
+              ? "Conflicted files have no diff. Resolve them, then review what is left."
+              : "No changes to review."
+          }
+        />
+      ) : (
+        <ScrollView ref={scroller} style={styles.scroll} contentContainerStyle={styles.stack}>
+          {visible.map((entry) => (
+            <View
+              key={entry.key}
+              onLayout={(event) => positions.current.set(entry.key, event.nativeEvent.layout.y)}
+            >
+              <GitDiffCard
+                sessionId={sessionId}
+                entry={entry}
+                expanded={isExpanded(entry.key)}
+                focused={focusedKey === entry.key}
+                onToggle={toggleCard}
+                mode={effectiveMode}
+                ignoreWhitespace={ignoreWhitespace}
+                width={width}
+                onLines={onLines}
+                readOnly={readOnly}
+              />
+            </View>
+          ))}
+          {entries.length > visible.length ? (
+            <Pressable
+              onPress={() => setRenderLimit((limit) => limit + CARD_RENDER_LIMIT)}
+              accessibilityRole="button"
+              accessibilityLabel={`Show ${entries.length - visible.length} more files`}
+              style={[styles.more, { borderColor: tokens.border, borderRadius: radii.radius4 }]}
+            >
+              <Text style={[typeScale.monoMeta, { color: tokens.ink2 }]}>
+                show {entries.length - visible.length} more files
+              </Text>
+            </Pressable>
+          ) : null}
+        </ScrollView>
+      )}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
   pane: { flex: 1, minWidth: 0 },
-  header: {
-    height: 34,
+  toolbar: {
+    minHeight: 34,
     flexShrink: 0,
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
-    gap: 9,
-    paddingHorizontal: space.space16,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-  },
-  headerPath: { fontSize: HEADER_FONT_SIZE, lineHeight: 16, fontFamily: monoFamily.regular, flexShrink: 1 },
-  headerMeta: { fontSize: 9.5, lineHeight: 13, fontFamily: monoFamily.regular },
-  headerSpacer: { flex: 1 },
-  toggle: { flexDirection: "row", gap: space.space4 },
-  toggleChip: { paddingHorizontal: 6, paddingVertical: 1, borderWidth: 1 },
-  scroll: { flex: 1 },
-  scrollBody: { paddingBottom: space.space12 },
-  splitRow: { flexDirection: "row" },
-  column: { flex: 1, borderRightWidth: StyleSheet.hairlineWidth },
-  columnLast: { flex: 1 },
-  columnBody: { minWidth: "100%", paddingVertical: space.space4 },
-  reviewableLine: { position: "relative", borderLeftWidth: 2 },
-  selectionOverlay: {
-    position: "absolute",
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-  },
-  commentMarker: {
-    position: "absolute",
-    right: space.space4,
-    top: 3,
-    minWidth: 16,
-    height: 14,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 1,
-  },
-  line: {
-    height: LINE_HEIGHT,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    paddingHorizontal: 14,
-    minWidth: "100%",
-  },
-  lineNo: { width: LINE_NO_WIDTH, fontSize: 10.5, lineHeight: 14, fontFamily: monoFamily.regular, textAlign: "right" },
-  gutterChar: { fontSize: 11, lineHeight: 15, fontFamily: monoFamily.regular, width: 7 },
-  lineText: { fontSize: 11, lineHeight: 15, fontFamily: monoFamily.regular },
-  hunkHeader: {
-    height: LINE_HEIGHT,
-    justifyContent: "center",
-    paddingHorizontal: 14,
-    borderTopWidth: StyleSheet.hairlineWidth,
-  },
-  selectionBar: {
-    minHeight: 32,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
+    columnGap: 9,
+    rowGap: 4,
+    paddingVertical: 4,
     paddingHorizontal: space.space12,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  selectionLabel: { flexShrink: 0 },
-  selectionHint: { flex: 1 },
-  selectionAction: {
-    borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: space.space8,
-    paddingVertical: 3,
-  },
-  selectionClose: { width: 24, height: 24, alignItems: "center", justifyContent: "center" },
-  notice: { paddingHorizontal: space.space16, paddingVertical: space.space12 },
+  summary: { fontSize: 10.5, lineHeight: 14 },
+  spacer: { flex: 1 },
+  iconAction: { width: 22, height: 22, alignItems: "center", justifyContent: "center" },
+  toggleGroup: { flexDirection: "row", gap: space.space4 },
+  chip: { paddingHorizontal: 6, paddingVertical: 1, borderWidth: 1 },
+  scroll: { flex: 1 },
+  stack: { padding: space.space8, gap: space.space8 },
+  more: { alignSelf: "center", borderWidth: 1, paddingHorizontal: space.space12, paddingVertical: 6 },
 });

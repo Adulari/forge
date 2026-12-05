@@ -90,12 +90,46 @@ transcript shrink (compaction), a workspace change (the session moved into or ou
 they were spawned in), a dead process, or the idle reaper. The reaper tears a parked
 process down after 20 minutes idle (`FORGE_BRIDGE_IDLE_TTL_SECS` overrides).
 
+**Prewarm.** A first turn would otherwise start `claude`, which starts `forge mcp-serve`, and wait
+for the tool server to report connected before the prompt can be written (1.0-1.5 s of "nothing
+happens"). A new conversation pinned to exactly one `claude-cli::` model starts that process when
+the TUI starts, or as soon as a one-shot `forge run` has built its session, so the turn's hooks and
+routing run beside it (`Session::prewarm_pinned_bridge` -> `Provider::prewarm` -> `CliProvider::prewarm_live`)
+and parks it in the conversation's slot marked `unused`: handshaken, holding no history. The first
+turn takes it over like a fresh spawn (full transcript), provided the model, effort, epoch and
+workspace match; otherwise it is torn down and the turn spawns as before. The warm-up holds the slot
+and marks the owner as warming, so a prompt typed before it finishes waits for it rather than being
+turned away as `Busy` or spawning a second process. Conversations with history are not warmed (they
+resume claude's session). The idle reaper covers a warmed process nobody uses.
+
+**Teardown is bounded by exit, not by a fixed sleep.** SIGTERM goes to the process group, then Forge
+polls for the group to be gone and sends SIGKILL after the 2 s grace at the latest. Interrupted
+turns used to pay the whole grace before the replacement process could spawn.
+
 **Respawn restores claude's own history.** claude's `session_id` is captured from the stream
 (`system/init`, `result`) into the live session and the shared resume state. A respawn for the
 same owner/model/epoch passes `--resume <id>` and sends only `render_resume_delta` of the messages
 claude has not seen, instead of the flattened transcript (which on big sessions was a 1M+ token
 text blob with a cold cache). If the resumed process dies or stalls before any output and before
 any tool ran, the resume state is cleared and Forge respawns fresh with the full transcript.
+
+**A later Forge process resumes too.** The resume state used to live only in the provider, so
+`forge run --resume <id>` (and a restarted daemon) started a fresh claude session and rendered the
+transcript as text. Forge's transcript of a bridged turn holds the replies, not the tool calls that
+ran inside claude, so the model lost every file it had read and every command it had run and read
+them again: in the multi-turn benchmark 57 of 76 `read_file` calls of `claude-cli::sonnet`
+re-read a file an earlier prompt had already read or written. After each successful claude call the
+provider now writes `<data dir>/bridge-sessions/<conversation id>.json` (claude's session id, the
+sent mark, the pinned fingerprint, the model, the workspace and a digest of every message after the
+leading system run), and removes it when the next call starts, so a failed call or a process that
+dies mid-turn leaves nothing behind. A new process resumes that session only when the conversation,
+workspace and model match and the transcript still holds every message claude was given, unchanged
+and in order (`resume::prefix_digest`; the in-process `epoch` is not comparable across processes).
+Anything else starts fresh, as before. A warmed (`unused`) process gives way to the resumed session.
+The sent mark of a first request no longer includes the last message of the leading system run,
+which is rendered again for every request and could differ. Code:
+`crates/forge-provider/src/cli_provider/resume_store.rs`. Claude only: a resumed `codex exec`
+needs its thread's running usage total carried across processes as well.
 
 **Context size comes from claude, not from Forge's transcript.** The bridge runs the whole tool loop
 inside claude, so every file read and build log lives in claude's own window while Forge's transcript
@@ -132,6 +166,58 @@ claude verifies context across two turns. Measured fixed overhead removed: **≈
 per-re-drive latency saving that compounds with re-drive count, **not a headline multiplier**;
 token cost is unchanged (both transports already send deltas — one-shot via `--resume`, persistent
 via in-process context).
+
+**Startup and per-request overhead (2026-10).** Measured against `claude -p` on the same model
+with a local fake Anthropic API (debug build):
+
+- `forge mcp-serve` answered claude's MCP handshake after ~0.94 s: ~0.55 s re-resolving every
+  provider key over the secret store, ~0.3 s building subagent support (provider, router, a parent
+  session row). claude hands its MCP servers its whole environment, so the parent now passes the
+  *names* of the keys it resolved (`FORGE_BRIDGE_PROVIDER_KEYS`, claude only; codex curates its MCP
+  environment) and the child adopts them, registering them so its shell tool still strips them from
+  commands. Subagent support is built on the first `spawn_agents`/`send_to_agent` call. Handshake:
+  ~0.1 s. claude spawn → first request: 1.9 s → 1.5 s.
+- Every claude process Forge drives gets `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` (unless set): Forge owns
+  memory, and claude's auto-memory instructions (~2.3k chars per request) pointed at a directory its
+  disabled Write tool cannot reach, plus the project's `MEMORY.md` index (up to 25 KB).
+- When no project instruction file exists, Forge falls back to `~/.claude/CLAUDE.md`, which the
+  bridged claude also loads as user memory from the mirrored config dir. That copy is no longer sent
+  a second time (`lean_context::claude_md_covers`).
+- The quota probe (`bridge_stats::probe_claude_limits`) ran `claude --print .` with the user's whole
+  setup: every `~/.claude.json` MCP server, the SessionStart hooks, CLAUDE.md, the skill listing and
+  all tool schemas — a 107 KB request (~27k Haiku tokens) and ~1 GB of short-lived processes per
+  probe. It now runs in the bridge home with `--strict-mcp-config --tools "" --no-session-persistence`
+  and `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`: a 17 KB request.
+- Recap, next-prompt suggestion and memory capture each routed a side-call model on the turn task
+  after `Done`. With a real catalog that held the spinner ("Finishing") and the next queued prompt
+  for ~1 s per turn in release (10.8 s in a debug build). On an interactive surface they now choose
+  their model once, on a detached task (`post_turn_calls.rs`); under a single-model pin the choice
+  skips catalog ranking entirely.
+- `--model claude-cli::<unknown>` exits 1 before spawning: in stream-json mode claude silently runs
+  its default model for an unknown `--model`.
+- Bridged write prompts carry the call's arguments and diff, so the prompt names the file and shows
+  the change, as a native write does.
+
+## claude bridge authentication
+
+The bridged `claude` runs with its own `CLAUDE_CONFIG_DIR` (`~/.config/forge/claude-bridge-home`, a
+hook-free mirror of your claude config; see `crates/forge-provider/src/claude_bridge_home.rs`).
+Because that dir differs from yours, Claude Code's refresh lock for your interactive login does not
+cover it. Sharing `.credentials.json` with the bridge therefore let the bridged claude refresh and
+rotate the single-use refresh token on its own, which invalidated your main `~/.claude` login about
+once a day. So the bridge never sees `.credentials.json`:
+
+- It authenticates with `CLAUDE_CODE_OAUTH_TOKEN`, from the environment or from the Forge secret
+  `claude_oauth_token` (`forge auth claude_oauth_token`, token from `claude setup-token`). An
+  `ANTHROPIC_API_KEY` in the environment also works (no refresh involved).
+- Without either, the bridge is a configuration gap, not an outage: routing and failover skip
+  `claude-cli` quietly (nothing is benched), a pinned `claude-cli` model fails with the setup hint,
+  and an attended session prints the hint once at startup.
+- The bridge home no longer links `.credentials.json` or `backups/`, and claude's own `.claude.json`
+  there is preserved across rebuilds instead of being recreated on every spawn. An older Forge's
+  credentials link or copy is removed on the next start (your real file is never touched).
+- Using your main config dir when no token is set was rejected: it would let your personal hooks fire
+  in bridged turns, and no CLI flag isolates them without also dropping Forge's MCP server.
 
 ## codex — blocked upstream (investigated 2026-06-27, codex 0.141)
 

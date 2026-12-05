@@ -64,6 +64,119 @@ pub(crate) async fn announce_backoff(
     }
 }
 
+/// Most retries a pinned turn spends on an overloaded provider, whatever the budget says: a
+/// gateway answering `Retry-After: 1` would otherwise allow hundreds of attempts.
+pub(crate) const OVERLOAD_MAX_ATTEMPTS: u32 = 40;
+const OVERLOAD_MIN_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+const OVERLOAD_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// How long to wait before retrying an overloaded provider: its `Retry-After` clamped to
+/// 1s..=120s (`0` or a huge value is the server's problem, not a schedule), else the blind
+/// schedule.
+pub(crate) fn overload_delay(
+    attempt: u32,
+    retry_after: Option<std::time::Duration>,
+    jitter: f64,
+) -> std::time::Duration {
+    match retry_after {
+        Some(ra) => ra.clamp(OVERLOAD_MIN_WAIT, OVERLOAD_MAX_WAIT),
+        None => crate::pinned_backoff_delay(attempt, None, jitter),
+    }
+}
+
+/// `2m10s` / `45s` / `10m`: whole seconds, for a status line.
+pub(crate) fn short_duration(d: std::time::Duration) -> String {
+    let secs = d.as_secs();
+    match (secs / 60, secs % 60) {
+        (0, s) => format!("{s}s"),
+        (m, 0) => format!("{m}m"),
+        (m, s) => format!("{m}m{s}s"),
+    }
+}
+
+/// What a pinned turn tells the user before sleeping on a provider outage:
+/// "m: provider busy (503 no provider route), retrying in 20s (attempt 3, 2m10s of 10m budget
+/// used)". A wait of a few seconds or more is always announced, so an unattended run's
+/// stream-json shows why it is quiet; shorter ones are shown on the first retry and every fifth,
+/// so a `Retry-After: 1` gateway does not flood the chat. The provider's whole answer goes to the
+/// log.
+pub(crate) fn announce_outage_wait(
+    session: &mut Session,
+    active_model: &str,
+    err: &forge_provider::ProviderError,
+    wait: OutageWait,
+) {
+    tracing::warn!(model = %active_model, attempt = wait.attempt, error = %err, "pinned model provider unavailable");
+    let long = wait.delay >= std::time::Duration::from_secs(3);
+    if !long && wait.attempt != 1 && !wait.attempt.is_multiple_of(5) {
+        return;
+    }
+    let what = match err {
+        forge_provider::ProviderError::Overloaded { status, reason, .. } => {
+            format!("provider busy ({status} {reason})")
+        }
+        forge_provider::ProviderError::Unavailable(message) => {
+            let message: String = message.chars().take(90).collect();
+            format!("provider unreachable ({})", message.trim())
+        }
+        other => other.to_string(),
+    };
+    session.presenter.emit(PresenterEvent::Warning(format!(
+        "{active_model}: {what}, retrying in {}s (attempt {}, {} of {} budget used)",
+        wait.delay.as_secs().max(1),
+        wait.attempt,
+        short_duration(wait.waited),
+        short_duration(wait.budget),
+    )));
+}
+
+/// One backoff step of a pinned outage wait: how long this sleep is, which attempt it is, and how
+/// much of the budget the sleeps so far (including this one) have spent.
+#[derive(Clone, Copy)]
+pub(crate) struct OutageWait {
+    pub(crate) delay: std::time::Duration,
+    pub(crate) attempt: u32,
+    pub(crate) waited: std::time::Duration,
+    pub(crate) budget: std::time::Duration,
+}
+
+#[cfg(test)]
+mod overload_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn retry_after_is_clamped_to_a_sane_range() {
+        let d = |ra: Option<u64>| overload_delay(1, ra.map(Duration::from_secs), 0.5);
+        assert_eq!(d(Some(0)), Duration::from_secs(1));
+        assert_eq!(d(Some(1)), Duration::from_secs(1));
+        assert_eq!(d(Some(30)), Duration::from_secs(30));
+        assert_eq!(d(Some(86_400)), Duration::from_secs(120));
+        assert!(
+            d(None) >= Duration::from_secs(3),
+            "blind schedule when none"
+        );
+    }
+
+    #[test]
+    fn durations_read_as_minutes_and_seconds() {
+        let d = |s| short_duration(Duration::from_secs(s));
+        assert_eq!(
+            (d(45).as_str(), d(130).as_str(), d(600).as_str()),
+            ("45s", "2m10s", "10m")
+        );
+    }
+
+    #[test]
+    fn the_attempt_cap_bounds_the_worst_case_regardless_of_budget() {
+        let worst = Duration::from_secs(1) * OVERLOAD_MAX_ATTEMPTS;
+        assert!(
+            worst <= Duration::from_secs(120),
+            "{worst:?} of floor-rate retries"
+        );
+    }
+}
+
 /// The provider's reason for a failure, short enough for a status line: `Bedrock: Too many tokens,
 /// please wait before trying again.` The full text goes to the log, never the chat.
 pub(crate) fn provider_reason(model: &str, err: &forge_provider::ProviderError) -> String {
