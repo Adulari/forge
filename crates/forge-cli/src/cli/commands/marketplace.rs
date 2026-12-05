@@ -710,7 +710,7 @@ mod tests {
     async fn clone_refuses_option_and_helper_urls_before_running_git() {
         for bad in [
             "ext::sh -c touch /tmp/x",
-            "file:///tmp/repo",
+            "ssh://-oProxyCommand=x/r",
             "https://-oProxyCommand=x/r",
         ] {
             let err = git_clone(bad, None, None).await.err().expect("refused");
