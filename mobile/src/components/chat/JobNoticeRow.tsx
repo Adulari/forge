@@ -108,6 +108,12 @@ export function JobNoticeRows({ content }: { content: string }) {
               {`${item.count} earlier job notice${item.count === 1 ? "" : "s"} dropped`}
             </Text>
           </View>
+        ) : item.type === "match" ? (
+          <View key={index} style={styles.row}>
+            <Text style={[type.meta, styles.dropped, { color: tokens.ink3 }]} selectable>
+              {`job ${item.pid} matched "${item.pattern}" · ${item.line}`}
+            </Text>
+          </View>
         ) : (
           <JobExitRow key={index} notice={item} />
         ),

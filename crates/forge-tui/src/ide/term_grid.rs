@@ -1231,7 +1231,7 @@ mod tests {
             data.extend_from_slice(line.as_bytes());
         }
         let mut g = TermGrid::new(120, 40);
-        let start = std::time::Instant::now();
+        let start = forge_types::test_cpu::ThreadCpu::now();
         for chunk in data.chunks(4096) {
             g.feed(chunk);
         }

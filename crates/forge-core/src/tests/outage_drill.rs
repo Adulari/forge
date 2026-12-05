@@ -581,7 +581,7 @@ async fn t7d_a_prompt_waiting_out_a_bench_survives_the_turn_being_dropped() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn t7b_a_permanent_exclusion_at_turn_start_is_refused_at_once() {
     let provider = Arc::new(OutageProvider::new(0, Duration::ZERO, Fault::Refused));
     let mut d = drill(
@@ -592,7 +592,7 @@ async fn t7b_a_permanent_exclusion_at_turn_start_is_refused_at_once() {
     d.store
         .exclude_model("drill::flash", "no tool support")
         .unwrap();
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let out = d.session.run_turn("continue").await.unwrap();
     assert_eq!(out.stop_reason, StopReason::NoOutput);
     assert!(started.elapsed() < Duration::from_secs(1));

@@ -183,15 +183,17 @@ async fn a_stalled_diagnosis_never_holds_the_turn() {
     );
     let started = std::time::Instant::now();
     let answer = tokio::time::timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(60),
         session.run_turn("run the failing test and repair it"),
     )
     .await
     .expect("the optional diagnosis held the turn hostage")
     .unwrap();
     assert_eq!(answer, "done");
+    // A turn that waited on the stalled diagnosis would end when `SHELL_DIAGNOSE_MAX_SECS` cuts it
+    // off, so that bound (not a tight one a busy runner can overrun) separates the two outcomes.
     assert!(
-        started.elapsed() < Duration::from_secs(5),
+        started.elapsed() < Duration::from_secs(crate::SHELL_DIAGNOSE_MAX_SECS),
         "the turn waited on the diagnosis: {:?}",
         started.elapsed()
     );

@@ -160,7 +160,7 @@ mod tests {
         let old = std::iter::repeat_n(format!("{line}x"), 5)
             .collect::<Vec<_>>()
             .join("\n");
-        let started = std::time::Instant::now();
+        let started = forge_types::test_cpu::ThreadCpu::now();
         let _ = closest_match(&content, &old);
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),

@@ -25,6 +25,10 @@ All notable changes to Forge are documented here. The format follows
 - When both Forge and Claude Code have turns the other has not seen, `forge switch`, `/claude`, `/continue-claude` and the daemon routes no longer hop in place and leave each side without the other's turns. Going to Forge imports Claude Code's version as a new linked Forge session; going to Claude Code writes Forge's version to a new Claude Code session; the old one is untouched on each side. The daemon routes return `diverged: true` and the desktop and phone toasts say so.
 
 ### Fixed
+- Terminal `/import`: picks hidden by the search or agent filter are now counted in the header (`N selected (M hidden by filter)`) and still imported, matching the Import screen in the app.
+- `forge board` no longer keeps its first-seen and was-busy bookkeeping for sessions that left the fleet.
+- The session strip keeps the current session's slot fully visible on a narrow terminal: the window of slots slides with the width, and Alt+N follows the numbers drawn.
+- The app's chat shows the watch-match job notice (`[background job N matched "pattern"]`, its matching line and tail) instead of leaving it as raw text.
 - Terminal UI: the session strip slides to keep this session on screen when more than nine are running (Alt+1-9 follow it); `/jobs` keeps your place in a log when it reloads and no longer reopens a log after Esc; the board re-reads the fleet as soon as its socket reconnects after a daemon restart; `/access` closes instead of showing a deleted key when nothing is left and keeps your place after a Delete.
 - CI no longer aborts with a stack overflow in the CLI parse tests: the growing command tree overflowed the 2 MiB test-thread stack in debug builds, so the test workflows now run with a 16 MiB minimum stack.
 - The scheduled flake hunt now closes its tracking issue on a clean run instead of leaving it open after the flake is fixed.
@@ -75,6 +79,7 @@ All notable changes to Forge are documented here. The format follows
 - A `.forge/ci.toml` include/exclude selector or a workflow path filter with many `*` (for example `a*a*a*a*a*a*a*a*a*a*b` against a long run of `a`) no longer takes exponential time and pins a CPU. Both matchers now share one linear-time implementation with the same results.
 - The CLI no longer depends on the platform's default thread stack: parsing the clap command tree needs a frame of about 1.7 MiB in a debug build, more than Windows' 1 MiB main thread or a 2 MiB test thread, so `forge` now runs its work on a thread with an explicit 16 MiB stack (panic output and exit status unchanged), and the CLI parse tests parse on such a thread instead of needing `RUST_MIN_STACK`.
 - `forge serve` with a `config.toml` that does not parse now exits with code 78 (the permanent-failure code the service unit already refuses to restart on) after printing the file and line, instead of exit 1 and a restart loop; the failing-daemon marker records the same message. The config file is left untouched.
+- Timing-bound tests no longer fail on a busy machine: the turn-retry and pinned-model tests (`overload_retry_after_sets_the_wait`, `a_pinned_model_nobody_serves_fails_at_once_in_one_plain_line`, `an_unknown_pin_fails_on_its_first_instant_rejection`, the permanent-exclusion drill) now run on tokio's paused clock, the stalled-diagnosis and heartbeat tests assert against the code's own 12 s and idle bounds, and the three CPU-budget tests (terminal grid feed, 20k-row picker, long-line edit diagnostics) measure thread CPU time instead of wall time.
 
 ### Security
 - The promo video project (`scripts/promo`) now resolves `ws` to 8.23.0 through an npm override, closing the unbounded-pong memory-exhaustion advisory (Dependabot alert 108). Remotion pins 8.21.0 exactly and has no newer release; Forge never ships this tooling.
@@ -84,6 +89,7 @@ All notable changes to Forge are documented here. The format follows
 - Git route paths written with backslashes (`a\..\..\b`) no longer slip past the `..` check; the separators are normalised before the path is checked.
 - Forge no longer signals a process chosen by a repository. A background-job record in the workspace's legacy `.forge/jobs/` is shown but never trusted: stopping it is refused while its process is alive, and a tunnel it names is ignored, so a crafted record cannot make Forge kill an unrelated process group.
 - Git commands the daemon runs in a client-named or untrusted folder (`status`, `diff`, `worktrees`, `worktrees/pull`, project clone and init, the git routes) no longer run programs from the repository's own config: `core.fsmonitor`, `core.hooksPath` (outside commit and switch, which keep their hooks), `diff.external`, textconv drivers and a repository `credential.helper` are neutralised.
+- The remaining git commands the daemon runs in a client-named or untrusted folder (the merge queue and its branch update, the merge-to-base path, worktree start and its setup marker, PR base refresh, session git figures, branch lookups, local-CI head) now get the same hardening: a repository's `core.fsmonitor`, external diff or textconv driver, and pager no longer run, hooks are dropped for reads and kept where the user relies on them (commit, merge, push), and fetch/push ignore the repository's own credential helper.
 
 ## [2.31.0] - 2026-12-02
 

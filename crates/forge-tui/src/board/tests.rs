@@ -777,6 +777,17 @@ fn fleet_drops_snapshots_for_ids_that_vanished() {
 }
 
 #[test]
+fn fleet_prunes_first_seen_and_was_busy_for_vanished_sessions() {
+    let mut a = app();
+    a.apply(BoardEvent::Fleet(vec![row("s1"), row("s2")]));
+    assert!(a.first_seen.contains_key("s2") && a.was_busy.contains_key("s2"));
+    a.apply(BoardEvent::Fleet(vec![row("s1")]));
+    assert!(a.first_seen.contains_key("s1") && a.was_busy.contains_key("s1"));
+    assert!(!a.first_seen.contains_key("s2"));
+    assert!(!a.was_busy.contains_key("s2"));
+}
+
+#[test]
 fn move_in_column_clamps_at_both_ends() {
     let mut a = app();
     a.apply(BoardEvent::Fleet(vec![

@@ -56,7 +56,7 @@ fn table() -> &'static Table {
 }
 
 fn head_of(root: &Path) -> Option<String> {
-    let out = std::process::Command::new("git")
+    let out = forge_core::git_guard::command(false)
         .arg("-C")
         .arg(root)
         .args(["rev-parse", "HEAD"])

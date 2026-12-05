@@ -10194,7 +10194,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn provider_activity_keeps_a_buffered_stream_alive() {
         let store = Arc::new(Store::open_in_memory().unwrap());
         let mut config = Config::default();
@@ -13727,7 +13727,7 @@ mod tests {
         };
         let events = capture.events.clone();
         session.presenter = Box::new(capture);
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let result = session.run_turn("fix the bug").await.map(|o| o.text);
         let elapsed = started.elapsed();
         let events = events.lock().unwrap().clone();
@@ -13818,7 +13818,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn overload_retry_after_sets_the_wait() {
         let (result, _, elapsed) = overload_run(2, 1500, 600, true).await;
         assert!(result.is_ok());
@@ -13965,7 +13965,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_unknown_pin_fails_on_its_first_instant_rejection() {
         // `forge chat --model nonexistent-model-xyz`: startup already warned that no catalog lists
         // the id, so one instant refusal is the answer. Waiting the first outage backoff step
@@ -13987,7 +13987,7 @@ mod tests {
         };
         let events = capture.events.clone();
         session.presenter = Box::new(capture);
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let err = session.run_turn("fix the bug").await.unwrap_err();
         assert!(
             started.elapsed() < std::time::Duration::from_secs(3),
@@ -14016,7 +14016,7 @@ mod tests {
     /// silent outage backoff, then a second identical refusal) and then showed three stacked
     /// messages in provider and config jargon. A permanent "no such model" answer fails the turn
     /// on the first call, with one line that names the model and says `/model`.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_pinned_model_nobody_serves_fails_at_once_in_one_plain_line() {
         for (model, why) in [
             ("ollama::llama-9", "not available on this account"),
@@ -14038,7 +14038,7 @@ mod tests {
             };
             let events = capture.events.clone();
             session.presenter = Box::new(capture);
-            let started = std::time::Instant::now();
+            let started = tokio::time::Instant::now();
             let err = session.run_turn("fix the bug").await.unwrap_err();
             assert!(
                 started.elapsed() < std::time::Duration::from_secs(2),
