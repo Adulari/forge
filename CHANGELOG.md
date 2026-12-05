@@ -18,6 +18,14 @@ All notable changes to Forge are documented here. The format follows
 - Pinning a model or provider that is disabled is now refused straight away, and the message names the command that re-enables it, instead of failing the turn with "disabled or has no API key".
 
 ### Fixed
+- The message composer writes a draft that was typed in the last 300 ms when you switch session, leave the screen or hide the page, instead of losing it.
+- The browser-tab badge setting is no longer overwritten by the stored value if you toggle it before storage has answered.
+- A transcript window opened around a jumped-to message no longer comes back when you return to that session later.
+- The server status row no longer fails when a server has no fleet poll yet; it shows as pending.
+- Import: with filters on, the selection line says how many chosen conversations are hidden by the filters (they are still imported).
+- A session the host closed stays "closed" when the app goes to the background and returns, instead of showing "paused".
+- The desktop failing-daemon check no longer overlaps itself on a slow answer, and a late answer after the notice unmounts is ignored.
+- A slow history refresh that lands after a newer one no longer removes the newest rows from the transcript until the next refresh.
 - CI no longer aborts with a stack overflow in the CLI parse tests: the growing command tree overflowed the 2 MiB test-thread stack in debug builds, so the test workflows now run with a 16 MiB minimum stack.
 - The scheduled flake hunt now closes its tracking issue on a clean run instead of leaving it open after the flake is fixed.
 - Forge Desktop on Linux with no display (no `DISPLAY` or `WAYLAND_DISPLAY`, an SSH or headless session) now prints a one-line explanation and exits with status 1 instead of panicking with "Failed to initialize gtk backend!", and that panic is no longer filed as an automatic bug report (#1855).
