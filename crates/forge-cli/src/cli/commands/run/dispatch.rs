@@ -602,9 +602,10 @@ and keep going."
             // downloading a Whisper model: uploaded/file transcription still works in this build,
             // but a local recording can never start until microphone support is compiled in.
             if !forge_voice::Recorder::is_supported() {
-                app.voice = Some(forge_tui::VoiceOverlay::error(
-                    forge_voice::VoiceError::MicrophoneUnavailable.to_string(),
-                ));
+                show_voice_error(
+                    app,
+                    &forge_voice::VoiceError::MicrophoneUnavailable.to_string(),
+                );
                 return Ok(DispatchOutcome::PendingVoice(VoiceStart::Error));
             }
             let config = forge_config::load().unwrap_or_default();
@@ -632,7 +633,7 @@ and keep going."
                         }));
                     }
                     Err(e) => {
-                        app.voice = Some(forge_tui::VoiceOverlay::error(e.to_string()));
+                        show_voice_error(app, &e.to_string());
                         return Ok(DispatchOutcome::PendingVoice(VoiceStart::Error));
                     }
                 }
