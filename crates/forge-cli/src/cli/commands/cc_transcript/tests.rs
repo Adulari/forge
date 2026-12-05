@@ -454,3 +454,43 @@ fn results_are_pulled_ahead_of_text_typed_mid_turn() {
         (0, 0)
     );
 }
+
+fn progress(uuid: &str, parent: &str) -> String {
+    line(json!({
+        "type": "progress", "uuid": uuid, "parentUuid": parent, "isSidechain": false,
+        "data": {"type": "bash_progress", "output": "..."}, "toolUseID": "bash-progress-0",
+    }))
+}
+
+#[test]
+fn legacy_progress_entries_in_the_parent_chain_do_not_cut_off_earlier_turns() {
+    let lines = vec![
+        user("u1", None, json!("first question")),
+        assistant(
+            "a1",
+            "u1",
+            "m1",
+            "claude-opus-5-5",
+            json!([{"type": "tool_use", "id": "toolu_0123456789abcdef", "name": "Bash", "input": {"command": "ls"}}]),
+        ),
+        progress("p1", "a1"),
+        progress("p2", "p1"),
+        tool_result("r1", "p2", "toolu_0123456789abcdef", "files"),
+        assistant(
+            "a2",
+            "r1",
+            "m2",
+            "claude-opus-5-5",
+            json!([{"type": "text", "text": "done"}]),
+        ),
+    ];
+    let (_d, path) = write(&lines);
+    let t = Transcript::scan(&path).unwrap();
+    assert_eq!(
+        t.root_parent, None,
+        "the chain reaches the start of the file"
+    );
+    let m = collect(&t);
+    let texts: Vec<&str> = m.iter().map(|m| m.content.as_str()).collect();
+    assert_eq!(texts, ["first question", "", "files", "done"]);
+}

@@ -17,6 +17,8 @@ pub(crate) struct Continued {
     /// True the first time (a new Forge session), false when an existing one was synced.
     pub(crate) imported: bool,
     pub(crate) appended: usize,
+    /// Why the hop was not clean (both sides changed, Claude Code rewound), when it was not.
+    pub(crate) warning: Option<String>,
 }
 
 pub(crate) fn continue_claude_session(
@@ -52,6 +54,7 @@ pub(crate) fn continue_claude_session(
             session_id,
             imported: true,
             appended: outcome.messages,
+            warning: None,
         });
     };
     let own = PathBuf::from(&link.cc_path);
@@ -70,6 +73,7 @@ pub(crate) fn continue_claude_session(
         session_id: report.forge_id,
         imported,
         appended,
+        warning: report.warning,
     })
 }
 

@@ -142,6 +142,9 @@ impl Transcript {
         reader.seek(SeekFrom::Start(start))?;
         let mut nodes: Vec<Node> = Vec::new();
         let mut by_uuid: HashMap<String, usize> = HashMap::new();
+        // Older Claude Code versions chained messages through `progress` entries; they carry no
+        // message, so a link to one stands for the entry it hangs off.
+        let mut bridge: HashMap<String, String> = HashMap::new();
         let (mut cwd, mut custom_title, mut ai_title) = (None, None, None);
         let (mut lines, mut skipped) = (0usize, 0usize);
         let mut offset = start;
@@ -189,6 +192,12 @@ impl Transcript {
                 (Some("assistant"), _) => Kind::Assistant,
                 (Some("system"), Some("compact_boundary")) => Kind::Boundary,
                 (Some("system" | "attachment"), _) => Kind::Other,
+                (Some("progress"), _) => {
+                    if let Some(parent) = slim.parent {
+                        bridge.insert(uuid, parent);
+                    }
+                    continue;
+                }
                 _ => continue,
             };
             if cwd.is_none() {
@@ -230,14 +239,15 @@ impl Transcript {
                 .parent
                 .as_ref()
                 .or(n.logical_parent.as_ref())
-                .and_then(|u| by_uuid.get(u).copied());
+                .and_then(|u| by_uuid.get(bridged(&bridge, u)).copied());
         }
         chain.reverse();
         let root_parent = chain.first().and_then(|&i| {
             nodes[i]
                 .parent
-                .clone()
-                .or_else(|| nodes[i].logical_parent.clone())
+                .as_ref()
+                .or(nodes[i].logical_parent.as_ref())
+                .map(|u| bridged(&bridge, u).to_string())
         });
         let last_uuid = nodes.last().map(|n| n.uuid.clone());
         recover_parallel_results(&nodes, &mut chain);
@@ -517,6 +527,17 @@ impl Transcript {
         out.finish(&mut emit)?;
         Ok(out.stats)
     }
+}
+
+/// The entry a link really leads to once `progress` entries (see `scan_from`) are skipped over.
+fn bridged<'a>(bridge: &'a HashMap<String, String>, mut uuid: &'a str) -> &'a str {
+    for _ in 0..bridge.len() {
+        match bridge.get(uuid) {
+            Some(next) => uuid = next,
+            None => break,
+        }
+    }
+    uuid
 }
 
 /// Claude Code records each parallel tool call's result as its own branch, so the walk from the

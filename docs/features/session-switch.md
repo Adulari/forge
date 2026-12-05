@@ -30,9 +30,12 @@ The line is printed once, then this process is replaced by `forge chat --resume 
 Interactive Claude Code sessions of this directory are found under
 `$CLAUDE_CONFIG_DIR/projects` (default `~/.claude/projects`), in the directory named after the
 working directory with every non-alphanumeric character replaced by `-`. A session counts as
-interactive when its first entry says `entrypoint` other than `sdk-*` and it never names an
-`mcp__forge__*` tool: Forge's own claude-cli bridge writes `sdk-cli` transcripts into that same
-directory and they are never taken for your session.
+interactive when its first entry says `entrypoint` other than `sdk-*` and it never calls one of the
+bridge's `mcp__forge__shell`, `read_file`, `write_file`, `edit_file`, `glob`, `search`, `web_fetch`
+or `web_search` tools: Forge's own claude-cli bridge writes `sdk-cli` transcripts into that same
+directory and they are never taken for your session. (A transcript Forge itself exports spells those
+tools Claude's way and may still name Forge-only ones, `mcp__forge__spawn_agents` for instance, so
+it stays a session you can switch back to.)
 
 * Only one tool has a session here: that one is the source.
 * Both, and unrelated: the more recently active is the source.

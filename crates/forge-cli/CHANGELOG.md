@@ -13,6 +13,9 @@ All notable changes to Forge are documented here. The format follows
 - Recovery-phrase encoding uses bip39 3.0.0; the 24-word phrases for existing recovery keys are unchanged (checked against the BIP39 reference vectors).
 
 ### Fixed
+- A session Forge exported to Claude Code that used a Forge-only tool (such as `spawn_agents`) was taken for one of Forge's own headless bridge runs, so `forge switch` with no argument, the continue-from-Claude-Code routes and the `/continue-claude` picker could no longer find it to carry the conversation back. Only the bridge's own `mcp__forge__shell`, `read_file`, `write_file`, `edit_file`, `glob`, `search`, `web_fetch` and `web_search` calls now mark a transcript as headless, and a first prompt longer than 256 KB no longer hides a session from the picker.
+- Importing or syncing a Claude Code transcript whose messages were chained through older `progress` entries no longer stops at the first of them: the earlier conversation is kept instead of being cut off or re-imported as a rewind.
+- `/continue-claude` in the terminal chat now shows the "both sides changed" and "Claude Code rewound" warnings that `forge switch` prints.
 - The scheduled flake hunt now closes its tracking issue on a clean run instead of leaving it open after the flake is fixed.
 - Forge Desktop on Linux with no display (no `DISPLAY` or `WAYLAND_DISPLAY`, an SSH or headless session) now prints a one-line explanation and exits with status 1 instead of panicking with "Failed to initialize gtk backend!", and that panic is no longer filed as an automatic bug report (#1855).
 - Forge Desktop no longer risks the Windows "cannot move state from Destroyed" panic on quit: the tray icon and global shortcut are removed before the event loop shuts down, and background update tasks stop touching the app once shutdown has begun (#1856).

@@ -94,12 +94,18 @@ impl ImportMenuDriver {
                     .map_err(|e| format!("{e:#}"))
                 })
                 .map(|c| ContinueDone {
-                    note: if c.imported {
-                        "imported from Claude Code".to_string()
-                    } else if c.appended == 0 {
-                        "already up to date with Claude Code".to_string()
-                    } else {
-                        format!("synced {} new turns from Claude Code", c.appended)
+                    note: {
+                        let note = if c.imported {
+                            "imported from Claude Code".to_string()
+                        } else if c.appended == 0 {
+                            "already up to date with Claude Code".to_string()
+                        } else {
+                            format!("synced {} new turns from Claude Code", c.appended)
+                        };
+                        match c.warning {
+                            Some(w) => format!("{note} (warning: {w})"),
+                            None => note,
+                        }
                     },
                     session_id: c.session_id,
                 });

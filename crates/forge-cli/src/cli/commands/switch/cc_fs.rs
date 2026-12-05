@@ -15,6 +15,19 @@ const HEAD_BYTES: u64 = 256 * 1024;
 const TAIL_BYTES: u64 = 4 * 1024 * 1024;
 /// A transcript written this recently while a `claude` runs in its directory is taken as open.
 const HOT_WINDOW: Duration = Duration::from_secs(5);
+/// Tools only Forge's claude-cli bridge calls under their `mcp__forge__` names. A transcript Forge
+/// exports spells these Claude's way (`Bash`, `Read`, ...) and keeps `mcp__forge__<name>` for
+/// Forge-only tools such as `spawn_agents`, so those alone must not disqualify it.
+const BRIDGE_ONLY_TOOLS: [&str; 8] = [
+    "mcp__forge__shell",
+    "mcp__forge__read_file",
+    "mcp__forge__write_file",
+    "mcp__forge__edit_file",
+    "mcp__forge__glob",
+    "mcp__forge__search",
+    "mcp__forge__web_fetch",
+    "mcp__forge__web_search",
+];
 const FALLBACK_VERSION: &str = "2.1.296";
 
 /// `~/.claude/projects`, or `$CLAUDE_CONFIG_DIR/projects` when the variable is set (the `claude`
@@ -82,13 +95,18 @@ pub(crate) fn is_interactive(path: &Path) -> bool {
     let mut entrypoint: Option<String> = None;
     let mut bridge_tools = false;
     while reader.read_line(&mut line).unwrap_or(0) > 0 {
-        if line.contains("mcp__forge__") {
+        if BRIDGE_ONLY_TOOLS.iter().any(|t| line.contains(t)) {
             bridge_tools = true;
         }
         if entrypoint.is_none() && line.contains("\"entrypoint\"") {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
-                entrypoint = v["entrypoint"].as_str().map(str::to_string);
-            }
+            entrypoint = match serde_json::from_str::<serde_json::Value>(line.trim()) {
+                Ok(v) => v["entrypoint"].as_str().map(str::to_string),
+                // A line longer than the window (a big pasted prompt) is cut off, but the field
+                // sits in front of the message body.
+                Err(_) => line
+                    .split_once("\"entrypoint\":\"")
+                    .and_then(|(_, rest)| rest.split_once('"').map(|(value, _)| value.to_string())),
+            };
         }
         line.clear();
     }
@@ -381,6 +399,27 @@ mod tests {
         let found = interactive_sessions(root.path(), "/w/proj");
         let ids: Vec<&str> = found.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, vec!["human"]);
+    }
+
+    #[test]
+    fn a_first_prompt_longer_than_the_head_window_is_still_an_interactive_session() {
+        let root = tempfile::tempdir().unwrap();
+        let pasted = "x".repeat(HEAD_BYTES as usize + 10);
+        let line = format!(
+            r#"{{"parentUuid":null,"isSidechain":false,"userType":"external","entrypoint":"cli","cwd":"/w","type":"user","uuid":"u","message":{{"role":"user","content":"{pasted}"}}}}"#
+        );
+        let p = write(root.path(), "big.jsonl", &[line.as_str()]);
+        assert!(is_interactive(&p));
+        let bridge = format!(
+            r#"{{"entrypoint":"cli","type":"assistant","uuid":"a","message":{{"content":[{{"type":"tool_use","name":"mcp__forge__shell","input":{{"x":"{pasted}"}}}}]}}}}"#
+        );
+        let p = write(root.path(), "bridge.jsonl", &[bridge.as_str()]);
+        assert!(!is_interactive(&p), "the bridge marker is still seen");
+        let headless = format!(
+            r#"{{"entrypoint":"sdk-cli","type":"user","uuid":"u","message":{{"role":"user","content":"{pasted}"}}}}"#
+        );
+        let p = write(root.path(), "headless.jsonl", &[headless.as_str()]);
+        assert!(!is_interactive(&p));
     }
 
     #[test]
