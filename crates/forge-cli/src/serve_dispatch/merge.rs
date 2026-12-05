@@ -259,7 +259,7 @@ pub(super) fn commit_message(
 
 /// Commit whatever the merge staged. `Ok(None)` when nothing is staged (an empty branch).
 fn commit_staged(root: &Path, subject: &str, body: &str) -> Result<Option<String>, String> {
-    let nothing_staged = std::process::Command::new("git")
+    let nothing_staged = forge_core::git_guard::command(false)
         .args([
             "-C",
             root.to_str().unwrap_or("."),

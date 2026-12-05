@@ -75,10 +75,10 @@ fn parse_numstat(raw: &str) -> (u32, u32) {
 }
 
 fn git_output(cwd: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
+    let out = forge_core::git_guard::command(false)
         .arg("-C")
         .arg(cwd)
-        .args(args)
+        .args(forge_core::git_guard::with_diff_flags(args))
         .env("GIT_OPTIONAL_LOCKS", "0")
         .output()
         .ok()?;
@@ -254,5 +254,17 @@ mod tests {
         }
         let seen = seen.expect("background refresh finished");
         assert_eq!((seen.added, seen.removed), (1, 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn measuring_a_hostile_repository_runs_nothing_from_its_config() {
+        let (dir, marker) = crate::serve_git::test_support::hostile_repo();
+        let figures = measure(dir.path().to_str().unwrap()).expect("measured");
+        assert_eq!((figures.added, figures.removed), (1, 1));
+        assert!(
+            !marker.exists(),
+            "git ran a program from the repository config"
+        );
     }
 }

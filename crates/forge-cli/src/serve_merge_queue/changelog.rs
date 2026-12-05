@@ -38,8 +38,8 @@ fn leftover_markers(text: &str, inputs: &[&str]) -> bool {
 }
 
 fn deletions(dir: &Path, from: &str, to: &str) -> Result<u64, String> {
-    let out = Command::new("git")
-        .args(["diff", "--no-index", "--numstat", from, to])
+    let out = forge_core::git_guard::command(false)
+        .args(["diff", "--no-ext-diff", "--no-index", "--numstat", from, to])
         .current_dir(dir)
         .output()
         .map_err(|e| e.to_string())?;
@@ -81,7 +81,7 @@ fn resolve_inner(base: &str, ours: &str, theirs: &str) -> Result<Resolution, Str
             )));
         }
     }
-    let out = Command::new("git")
+    let out = forge_core::git_guard::command(false)
         .args(["merge-file", "-p", "--union", "ours", "base", "theirs"])
         .current_dir(dir.path())
         .output()

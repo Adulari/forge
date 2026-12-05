@@ -284,7 +284,7 @@ fn valid_branch_name(root: &Path, raw: &str) -> Result<String, String> {
 }
 
 fn ref_exists(root: &Path, full_ref: &str) -> bool {
-    std::process::Command::new("git")
+    forge_core::git_guard::command(false)
         .args([
             "-C",
             root.to_str().unwrap_or("."),

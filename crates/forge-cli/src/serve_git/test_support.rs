@@ -36,6 +36,30 @@ pub(crate) fn git_out(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+/// A repository whose own config names programs for git to run (`core.fsmonitor`, `diff.external`),
+/// with `a.txt` modified. The marker file appears if either ever runs.
+#[cfg(unix)]
+pub(crate) fn hostile_repo() -> (tempfile::TempDir, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = repo_with(&[("a.txt", "one\n")]);
+    git_in(dir.path(), &["config", "user.email", "t@example.com"]);
+    git_in(dir.path(), &["config", "user.name", "T"]);
+    let marker = dir.path().join(".git/PWNED");
+    let script = dir.path().join(".git/evil.sh");
+    std::fs::write(&script, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    git_in(
+        dir.path(),
+        &["config", "core.fsmonitor", script.to_str().unwrap()],
+    );
+    git_in(
+        dir.path(),
+        &["config", "diff.external", script.to_str().unwrap()],
+    );
+    std::fs::write(dir.path().join("a.txt"), "two\n").unwrap();
+    (dir, marker)
+}
+
 /// A repository with `files` committed.
 pub(crate) fn repo_with(files: &[(&str, &str)]) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();

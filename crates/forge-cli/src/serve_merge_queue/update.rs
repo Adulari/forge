@@ -52,10 +52,16 @@ struct Out {
 }
 
 fn git(root: &Path, args: &[&str]) -> Out {
-    let result = Command::new("git")
+    let networked = matches!(args.first(), Some(&("fetch" | "push" | "pull")));
+    let mut command = if networked {
+        forge_core::git_guard::network_command()
+    } else {
+        forge_core::git_guard::command(true)
+    };
+    let result = command
         .arg("-C")
         .arg(root)
-        .args(args)
+        .args(forge_core::git_guard::with_diff_flags(args))
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_EDITOR", "true")
@@ -212,7 +218,7 @@ fn resolve_changelogs(root: &Path, paths: &[String]) -> Result<(), Vec<String>> 
     let mut unresolved = Vec::new();
     for path in paths {
         let raw = |n: u8| -> Option<String> {
-            let out = Command::new("git")
+            let out = forge_core::git_guard::command(false)
                 .arg("-C")
                 .arg(root)
                 .args(["show", &format!(":{n}:{path}")])
@@ -441,5 +447,32 @@ mod tests {
         assert!(!err.starts_with("timed out"), "{err}");
         assert!(err.trim_end().ends_with("err"), "{}", tail(&err));
         assert_eq!(err.matches("line\n").count(), 20000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hostile_repository_config_runs_nothing_but_commit_hooks_still_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, marker) = crate::serve_git::test_support::hostile_repo();
+        let root = dir.path();
+        assert!(git(root, &["status", "--porcelain"]).ok);
+        let diff = git(root, &["diff", "--name-only", "--diff-filter=U"]);
+        assert!(diff.ok, "{}", diff.stderr);
+        assert!(
+            !marker.exists(),
+            "git ran a program from the repository config"
+        );
+
+        let hook = root.join(".git/hooks/pre-commit");
+        std::fs::write(
+            &hook,
+            format!("#!/bin/sh\ntouch {}\n", root.join("HOOK").display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(git(root, &["add", "a.txt"]).ok);
+        let commit = git(root, &["commit", "-qm", "two"]);
+        assert!(commit.ok, "{}", commit.stderr);
+        assert!(root.join("HOOK").exists(), "commit must still run its hook");
     }
 }
