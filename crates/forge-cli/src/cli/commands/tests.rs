@@ -9,13 +9,14 @@ use crate::*;
 
 #[test]
 fn bare_forge_parses_to_no_subcommand_instead_of_a_usage_error() {
-    let cli = Cli::try_parse_from(["forge"]).expect("bare `forge` must parse");
+    let cli = crate::cli::try_parse_cli(["forge"]).expect("bare `forge` must parse");
     assert!(cli.command.is_none());
 }
 
 #[test]
 fn serve_prefers_tunnel_and_retains_deprecated_anywhere_flag() {
-    let tunnel = Cli::try_parse_from(["forge", "serve", "--tunnel"]).expect("new tunnel flag");
+    let tunnel =
+        crate::cli::try_parse_cli(["forge", "serve", "--tunnel"]).expect("new tunnel flag");
     assert!(matches!(
         tunnel.command.unwrap(),
         Command::Serve {
@@ -25,7 +26,8 @@ fn serve_prefers_tunnel_and_retains_deprecated_anywhere_flag() {
         }
     ));
 
-    let legacy = Cli::try_parse_from(["forge", "serve", "--anywhere"]).expect("deprecated alias");
+    let legacy =
+        crate::cli::try_parse_cli(["forge", "serve", "--anywhere"]).expect("deprecated alias");
     assert!(matches!(
         legacy.command.unwrap(),
         Command::Serve {
@@ -34,7 +36,7 @@ fn serve_prefers_tunnel_and_retains_deprecated_anywhere_flag() {
             ..
         }
     ));
-    assert!(Cli::try_parse_from(["forge", "serve", "--tunnel", "--anywhere"]).is_err());
+    assert!(crate::cli::try_parse_cli(["forge", "serve", "--tunnel", "--anywhere"]).is_err());
 }
 
 #[test]
@@ -42,8 +44,8 @@ fn service_install_prefers_tunnel_and_retains_deprecated_anywhere_flag() {
     // `forge serve` was renamed `--anywhere` -> `--tunnel`; `forge service install` was not, so
     // its only name for "open a cloudflared quick tunnel" was the name of an unrelated product
     // feature. Installing what read as the Anywhere daemon opened a public tunnel instead.
-    let tunnel =
-        Cli::try_parse_from(["forge", "service", "install", "--tunnel"]).expect("new tunnel flag");
+    let tunnel = crate::cli::try_parse_cli(["forge", "service", "install", "--tunnel"])
+        .expect("new tunnel flag");
     assert!(matches!(
         tunnel.command.unwrap(),
         Command::Service {
@@ -55,7 +57,7 @@ fn service_install_prefers_tunnel_and_retains_deprecated_anywhere_flag() {
         }
     ));
 
-    let legacy = Cli::try_parse_from(["forge", "service", "install", "--anywhere"])
+    let legacy = crate::cli::try_parse_cli(["forge", "service", "install", "--anywhere"])
         .expect("deprecated alias");
     assert!(matches!(
         legacy.command.unwrap(),
@@ -68,7 +70,8 @@ fn service_install_prefers_tunnel_and_retains_deprecated_anywhere_flag() {
         }
     ));
     assert!(
-        Cli::try_parse_from(["forge", "service", "install", "--tunnel", "--anywhere"]).is_err()
+        crate::cli::try_parse_cli(["forge", "service", "install", "--tunnel", "--anywhere"])
+            .is_err()
     );
 }
 
@@ -77,7 +80,7 @@ fn anywhere_lists_pending_approvals() {
     // The wizard promises the request "appears automatically in the Approval inbox" of an enrolled
     // device. When none does, there was no supported way to even see that the request had arrived.
     let approvals =
-        Cli::try_parse_from(["forge", "anywhere", "approvals"]).expect("approvals command");
+        crate::cli::try_parse_cli(["forge", "anywhere", "approvals"]).expect("approvals command");
     assert!(matches!(
         approvals.command.unwrap(),
         Command::Anywhere {
@@ -88,7 +91,7 @@ fn anywhere_lists_pending_approvals() {
 
 #[test]
 fn anywhere_exposes_approval_and_explicit_recovery_fallback() {
-    let approve = Cli::try_parse_from(["forge", "anywhere", "approve", "challenge"])
+    let approve = crate::cli::try_parse_cli(["forge", "anywhere", "approve", "challenge"])
         .expect("approval command");
     assert!(matches!(
         approve.command.unwrap(),
@@ -97,7 +100,7 @@ fn anywhere_exposes_approval_and_explicit_recovery_fallback() {
         } if challenge == "challenge"
     ));
 
-    let unattended = Cli::try_parse_from([
+    let unattended = crate::cli::try_parse_cli([
         "forge",
         "anywhere",
         "approve",
@@ -113,7 +116,7 @@ fn anywhere_exposes_approval_and_explicit_recovery_fallback() {
         } if key == "key"
     ));
 
-    let setup = Cli::try_parse_from(["forge", "anywhere", "setup", "--recovery"])
+    let setup = crate::cli::try_parse_cli(["forge", "anywhere", "setup", "--recovery"])
         .expect("setup recovery fallback");
     assert!(matches!(
         setup.command.unwrap(),
@@ -122,7 +125,7 @@ fn anywhere_exposes_approval_and_explicit_recovery_fallback() {
         }
     ));
 
-    let login = Cli::try_parse_from(["forge", "anywhere", "login", "--recovery"])
+    let login = crate::cli::try_parse_cli(["forge", "anywhere", "login", "--recovery"])
         .expect("login recovery fallback");
     assert!(matches!(
         login.command.unwrap(),
@@ -134,8 +137,8 @@ fn anywhere_exposes_approval_and_explicit_recovery_fallback() {
 
 #[test]
 fn provider_azure_requires_exactly_one_endpoint_source() {
-    assert!(Cli::try_parse_from(["forge", "provider", "azure"]).is_err());
-    assert!(Cli::try_parse_from([
+    assert!(crate::cli::try_parse_cli(["forge", "provider", "azure"]).is_err());
+    assert!(crate::cli::try_parse_cli([
         "forge",
         "provider",
         "azure",
@@ -145,8 +148,10 @@ fn provider_azure_requires_exactly_one_endpoint_source() {
         "https://example.test"
     ])
     .is_err());
-    assert!(Cli::try_parse_from(["forge", "provider", "azure", "--resource", "example"]).is_ok());
-    assert!(Cli::try_parse_from([
+    assert!(
+        crate::cli::try_parse_cli(["forge", "provider", "azure", "--resource", "example"]).is_ok()
+    );
+    assert!(crate::cli::try_parse_cli([
         "forge",
         "provider",
         "azure",
@@ -158,7 +163,7 @@ fn provider_azure_requires_exactly_one_endpoint_source() {
 
 #[test]
 fn mcp_add_preserves_transport_and_stdio_command_tail() {
-    let cli = Cli::try_parse_from([
+    let cli = crate::cli::try_parse_cli([
         "forge",
         "mcp",
         "add",
@@ -185,7 +190,7 @@ fn mcp_add_preserves_transport_and_stdio_command_tail() {
         } if env == ["KEY=value"] && command == ["node", "server.js", "--watch"]
     ));
 
-    let cli = Cli::try_parse_from([
+    let cli = crate::cli::try_parse_cli([
         "forge",
         "mcp",
         "add",
@@ -214,7 +219,7 @@ fn mcp_add_preserves_transport_and_stdio_command_tail() {
 #[test]
 fn mcp_add_accepts_claude_mcp_add_syntax() {
     // `claude mcp add --transport http sentry https://mcp.sentry.dev/mcp --header "..."`.
-    let cli = Cli::try_parse_from([
+    let cli = crate::cli::try_parse_cli([
         "forge",
         "mcp",
         "add",
@@ -242,7 +247,7 @@ fn mcp_add_accepts_claude_mcp_add_syntax() {
             && header == &["Authorization: Bearer abc"]
     ));
     // Short flags `-t`, `-H`, and a positional stdio command without `--`.
-    let cli = Cli::try_parse_from([
+    let cli = crate::cli::try_parse_cli([
         "forge",
         "mcp",
         "add",
@@ -264,7 +269,7 @@ fn mcp_add_accepts_claude_mcp_add_syntax() {
             })
         } if header == &["X-Key: 1"]
     ));
-    let cli = Cli::try_parse_from(["forge", "mcp", "add", "fs", "npx", "server"]).unwrap();
+    let cli = crate::cli::try_parse_cli(["forge", "mcp", "add", "fs", "npx", "server"]).unwrap();
     assert!(matches!(
         cli.command.unwrap(),
         Command::Mcp {
@@ -276,7 +281,7 @@ fn mcp_add_accepts_claude_mcp_add_syntax() {
 #[test]
 fn mcp_list_and_add_json_parse() {
     for list in ["list", "ls"] {
-        let cli = Cli::try_parse_from(["forge", "mcp", list]).unwrap();
+        let cli = crate::cli::try_parse_cli(["forge", "mcp", list]).unwrap();
         assert!(matches!(
             cli.command.unwrap(),
             Command::Mcp {
@@ -284,7 +289,7 @@ fn mcp_list_and_add_json_parse() {
             }
         ));
     }
-    let cli = Cli::try_parse_from([
+    let cli = crate::cli::try_parse_cli([
         "forge",
         "mcp",
         "add-json",
@@ -308,19 +313,20 @@ fn mcp_list_and_add_json_parse() {
 
 #[test]
 fn chat_takes_a_first_prompt() {
-    let cli = Cli::try_parse_from(["forge", "chat", "--mock", "explain", "this repo"]).unwrap();
+    let cli =
+        crate::cli::try_parse_cli(["forge", "chat", "--mock", "explain", "this repo"]).unwrap();
     assert!(matches!(
         cli.command.unwrap(),
         Command::Chat { ref prompt, mock: true, .. } if prompt == &["explain", "this repo"]
     ));
-    let cli = Cli::try_parse_from(["forge", "chat"]).unwrap();
+    let cli = crate::cli::try_parse_cli(["forge", "chat"]).unwrap();
     assert!(matches!(cli.command.unwrap(), Command::Chat { ref prompt, .. } if prompt.is_empty()));
-    let cli = Cli::try_parse_from(["forge", "chat", "--prompt", "hi there"]).unwrap();
+    let cli = crate::cli::try_parse_cli(["forge", "chat", "--prompt", "hi there"]).unwrap();
     assert!(matches!(
         cli.command.unwrap(),
         Command::Chat { ref prompt, prompt_flag: Some(ref p), .. } if prompt.is_empty() && p == "hi there"
     ));
-    assert!(Cli::try_parse_from(["forge", "chat", "--prompt", "a", "b"]).is_err());
+    assert!(crate::cli::try_parse_cli(["forge", "chat", "--prompt", "a", "b"]).is_err());
 }
 
 #[test]
@@ -830,10 +836,12 @@ fn continue_names_the_escape_hatch_when_only_other_directories_have_sessions() {
 
 #[test]
 fn all_dirs_needs_continue() {
-    assert!(Cli::try_parse_from(["forge", "run", "task", "--all-dirs"]).is_err());
-    assert!(Cli::try_parse_from(["forge", "chat", "--all-dirs"]).is_err());
-    assert!(Cli::try_parse_from(["forge", "run", "task", "--continue", "--all-dirs"]).is_ok());
-    assert!(Cli::try_parse_from(["forge", "chat", "--continue", "--all-dirs"]).is_ok());
+    assert!(crate::cli::try_parse_cli(["forge", "run", "task", "--all-dirs"]).is_err());
+    assert!(crate::cli::try_parse_cli(["forge", "chat", "--all-dirs"]).is_err());
+    assert!(
+        crate::cli::try_parse_cli(["forge", "run", "task", "--continue", "--all-dirs"]).is_ok()
+    );
+    assert!(crate::cli::try_parse_cli(["forge", "chat", "--continue", "--all-dirs"]).is_ok());
 }
 
 #[test]
@@ -858,27 +866,29 @@ fn resume_mode_bare_resume_plain_gives_error() {
 // Pure clap parse tests — no filesystem/network/timing, so they're cross-platform.
 // ---------------------------------------------------------------------------
 
-use clap::{CommandFactory, Parser};
+use clap::CommandFactory;
 
 /// The whole clap tree must be internally valid — catches duplicate flags, bad aliases,
 /// conflicting `conflicts_with` references, etc. across every subcommand.
 #[test]
 fn cli_command_tree_is_internally_valid() {
-    <Cli as CommandFactory>::command().debug_assert();
+    crate::cli::on_main_stack(|| <Cli as CommandFactory>::command().debug_assert());
 }
 
 /// `forge --help` and every subcommand's `--help` must render without panicking.
 #[test]
 fn help_renders_for_every_subcommand() {
-    let mut cmd = <Cli as CommandFactory>::command();
-    let _ = cmd.render_long_help();
-    for sub in cmd.get_subcommands_mut() {
-        let _ = sub.render_long_help();
-        // One level deeper (mcp/skill/plugin/import all have nested subcommands).
-        for inner in sub.get_subcommands_mut() {
-            let _ = inner.render_long_help();
+    crate::cli::on_main_stack(|| {
+        let mut cmd = <Cli as CommandFactory>::command();
+        let _ = cmd.render_long_help();
+        for sub in cmd.get_subcommands_mut() {
+            let _ = sub.render_long_help();
+            // One level deeper (mcp/skill/plugin/import all have nested subcommands).
+            for inner in sub.get_subcommands_mut() {
+                let _ = inner.render_long_help();
+            }
         }
-    }
+    });
 }
 
 /// The shared `--scope` resolves to a project-vs-user boolean; `--scope` wins over legacy `--project`.
@@ -900,7 +910,8 @@ fn mcp_add_scope_enum_parses_with_default_local() {
         ("project", Scope::Project),
         ("user", Scope::User),
     ] {
-        let cli = Cli::try_parse_from(["forge", "mcp", "add", "srv", "--scope", arg]).unwrap();
+        let cli =
+            crate::cli::try_parse_cli(["forge", "mcp", "add", "srv", "--scope", arg]).unwrap();
         match cli.command.unwrap() {
             Command::Mcp {
                 cmd: Some(McpCmd::Add { scope, .. }),
@@ -909,7 +920,7 @@ fn mcp_add_scope_enum_parses_with_default_local() {
         }
     }
     // Default is `local`; `-s` short flag is preserved.
-    let cli = Cli::try_parse_from(["forge", "mcp", "add", "srv"]).unwrap();
+    let cli = crate::cli::try_parse_cli(["forge", "mcp", "add", "srv"]).unwrap();
     assert!(matches!(
         cli.command.unwrap(),
         Command::Mcp {
@@ -919,7 +930,7 @@ fn mcp_add_scope_enum_parses_with_default_local() {
             })
         }
     ));
-    let cli = Cli::try_parse_from(["forge", "mcp", "add", "srv", "-s", "user"]).unwrap();
+    let cli = crate::cli::try_parse_cli(["forge", "mcp", "add", "srv", "-s", "user"]).unwrap();
     assert!(matches!(
         cli.command.unwrap(),
         Command::Mcp {
@@ -934,7 +945,8 @@ fn mcp_add_scope_enum_parses_with_default_local() {
 #[test]
 fn import_claude_scope_and_legacy_project_alias() {
     // New canonical form.
-    let cli = Cli::try_parse_from(["forge", "import", "claude", "--scope", "project"]).unwrap();
+    let cli =
+        crate::cli::try_parse_cli(["forge", "import", "claude", "--scope", "project"]).unwrap();
     assert!(matches!(
         cli.command.unwrap(),
         Command::Import {
@@ -945,7 +957,7 @@ fn import_claude_scope_and_legacy_project_alias() {
         }
     ));
     // Legacy `--project` still parses (back-compat).
-    let cli = Cli::try_parse_from(["forge", "import", "claude", "--project"]).unwrap();
+    let cli = crate::cli::try_parse_cli(["forge", "import", "claude", "--project"]).unwrap();
     assert!(matches!(
         cli.command.unwrap(),
         Command::Import {
@@ -957,7 +969,7 @@ fn import_claude_scope_and_legacy_project_alias() {
         }
     ));
     // Hooks are opt-in.
-    let cli = Cli::try_parse_from(["forge", "import", "claude", "--hooks"]).unwrap();
+    let cli = crate::cli::try_parse_cli(["forge", "import", "claude", "--hooks"]).unwrap();
     assert!(matches!(
         cli.command.unwrap(),
         Command::Import {
@@ -965,7 +977,8 @@ fn import_claude_scope_and_legacy_project_alias() {
         }
     ));
     // The plan and the replace switch are explicit.
-    let cli = Cli::try_parse_from(["forge", "import", "claude", "--dry-run", "--force"]).unwrap();
+    let cli =
+        crate::cli::try_parse_cli(["forge", "import", "claude", "--dry-run", "--force"]).unwrap();
     assert!(matches!(
         cli.command.unwrap(),
         Command::Import {
@@ -978,7 +991,7 @@ fn import_claude_scope_and_legacy_project_alias() {
         }
     ));
     // Default (neither flag) → user scope: scope None + project false.
-    let cli = Cli::try_parse_from(["forge", "import", "codex"]).unwrap();
+    let cli = crate::cli::try_parse_cli(["forge", "import", "codex"]).unwrap();
     assert!(matches!(
         cli.command.unwrap(),
         Command::Import {
@@ -989,14 +1002,20 @@ fn import_claude_scope_and_legacy_project_alias() {
         }
     ));
     // `--scope` and legacy `--project` are mutually exclusive.
-    assert!(
-        Cli::try_parse_from(["forge", "import", "claude", "--scope", "user", "--project"]).is_err()
-    );
+    assert!(crate::cli::try_parse_cli([
+        "forge",
+        "import",
+        "claude",
+        "--scope",
+        "user",
+        "--project"
+    ])
+    .is_err());
 }
 
 #[test]
 fn skill_normalize_scope_and_legacy_project_alias() {
-    let cli = Cli::try_parse_from(["forge", "skill", "normalize", "--project"]).unwrap();
+    let cli = crate::cli::try_parse_cli(["forge", "skill", "normalize", "--project"]).unwrap();
     assert!(matches!(
         cli.command.unwrap(),
         Command::Skill {
@@ -1006,7 +1025,8 @@ fn skill_normalize_scope_and_legacy_project_alias() {
             }
         }
     ));
-    let cli = Cli::try_parse_from(["forge", "skill", "normalize", "--scope", "project"]).unwrap();
+    let cli =
+        crate::cli::try_parse_cli(["forge", "skill", "normalize", "--scope", "project"]).unwrap();
     assert!(matches!(
         cli.command.unwrap(),
         Command::Skill {
@@ -1021,8 +1041,8 @@ fn skill_normalize_scope_and_legacy_project_alias() {
 #[test]
 fn skill_import_load_alias_and_scope_values() {
     // `load` is an alias for `skill import`; `local` is accepted (maps to project).
-    let cli =
-        Cli::try_parse_from(["forge", "skill", "load", "/tmp/b", "--scope", "local"]).unwrap();
+    let cli = crate::cli::try_parse_cli(["forge", "skill", "load", "/tmp/b", "--scope", "local"])
+        .unwrap();
     assert!(matches!(
         cli.command.unwrap(),
         Command::Skill {
@@ -1033,7 +1053,7 @@ fn skill_import_load_alias_and_scope_values() {
         }
     ));
     // Default scope is `user`.
-    let cli = Cli::try_parse_from(["forge", "skill", "import", "/tmp/b"]).unwrap();
+    let cli = crate::cli::try_parse_cli(["forge", "skill", "import", "/tmp/b"]).unwrap();
     assert!(matches!(
         cli.command.unwrap(),
         Command::Skill {
@@ -1047,7 +1067,7 @@ fn skill_import_load_alias_and_scope_values() {
 
 #[test]
 fn plugin_grammar_preserves_marketplace_and_optional_arguments() {
-    let cli = Cli::try_parse_from([
+    let cli = crate::cli::try_parse_cli([
         "forge",
         "plugin",
         "install",
@@ -1062,7 +1082,7 @@ fn plugin_grammar_preserves_marketplace_and_optional_arguments() {
             cmd: PluginCmd::Install { ref plugin, marketplace: Some(ref marketplace) }
         } if plugin == "package" && marketplace == "community"
     ));
-    let cli = Cli::try_parse_from([
+    let cli = crate::cli::try_parse_cli([
         "forge",
         "plugin",
         "marketplace",
@@ -1079,7 +1099,7 @@ fn plugin_grammar_preserves_marketplace_and_optional_arguments() {
             cmd: PluginCmd::Marketplace { cmd: PluginMarketplaceCmd::Add { ref name, ref source, ref ref_ } }
         } if name == "community" && source == "owner/repo" && ref_.as_deref() == Some("main")
     ));
-    let cli = Cli::try_parse_from(["forge", "plugin", "list", "--available"])
+    let cli = crate::cli::try_parse_cli(["forge", "plugin", "list", "--available"])
         .expect("plugin list available grammar");
     assert!(matches!(
         cli.command.unwrap(),
@@ -1087,7 +1107,7 @@ fn plugin_grammar_preserves_marketplace_and_optional_arguments() {
             cmd: PluginCmd::List { available: true }
         }
     ));
-    let cli = Cli::try_parse_from(["forge", "plugin", "update"])
+    let cli = crate::cli::try_parse_cli(["forge", "plugin", "update"])
         .expect("plugin update without a package");
     assert!(matches!(
         cli.command.unwrap(),
@@ -1095,7 +1115,7 @@ fn plugin_grammar_preserves_marketplace_and_optional_arguments() {
             cmd: PluginCmd::Update { plugin: None }
         }
     ));
-    let cli = Cli::try_parse_from(["forge", "plugin", "marketplace", "remove", "community"])
+    let cli = crate::cli::try_parse_cli(["forge", "plugin", "marketplace", "remove", "community"])
         .expect("marketplace removal grammar");
     assert!(matches!(
         cli.command.unwrap(),
@@ -1108,7 +1128,7 @@ fn plugin_grammar_preserves_marketplace_and_optional_arguments() {
 #[test]
 fn plugin_add_alias_and_plugins_top_alias() {
     // `plugin add` is an alias for `plugin install`.
-    let cli = Cli::try_parse_from(["forge", "plugin", "add", "owner/repo"]).unwrap();
+    let cli = crate::cli::try_parse_cli(["forge", "plugin", "add", "owner/repo"]).unwrap();
     assert!(matches!(
         cli.command.unwrap(),
         Command::Plugin {
@@ -1116,14 +1136,15 @@ fn plugin_add_alias_and_plugins_top_alias() {
         }
     ));
     // `plugins` (top-level) is an alias for `plugin`.
-    let cli = Cli::try_parse_from(["forge", "plugins", "list"]).unwrap();
+    let cli = crate::cli::try_parse_cli(["forge", "plugins", "list"]).unwrap();
     assert!(matches!(cli.command.unwrap(), Command::Plugin { .. }));
 }
 
 #[test]
 fn run_gains_unified_continuity_and_surface_flags() {
     // --continue
-    let cli = Cli::try_parse_from(["forge", "run", "do", "a", "thing", "--continue"]).unwrap();
+    let cli =
+        crate::cli::try_parse_cli(["forge", "run", "do", "a", "thing", "--continue"]).unwrap();
     assert!(matches!(
         cli.command.unwrap(),
         Command::Run {
@@ -1132,13 +1153,13 @@ fn run_gains_unified_continuity_and_surface_flags() {
         }
     ));
     // --resume <id>
-    let cli = Cli::try_parse_from(["forge", "run", "task", "--resume", "abc"]).unwrap();
+    let cli = crate::cli::try_parse_cli(["forge", "run", "task", "--resume", "abc"]).unwrap();
     match cli.command.unwrap() {
         Command::Run { resume, .. } => assert_eq!(resume, Some(Some("abc".to_string()))),
         _ => panic!("expected run"),
     }
     // bare --resume → Some(None) (picker intent, resolved at dispatch)
-    let cli = Cli::try_parse_from(["forge", "run", "task", "--resume"]).unwrap();
+    let cli = crate::cli::try_parse_cli(["forge", "run", "task", "--resume"]).unwrap();
     assert!(matches!(
         cli.command.unwrap(),
         Command::Run {
@@ -1147,16 +1168,18 @@ fn run_gains_unified_continuity_and_surface_flags() {
         }
     ));
     // --plain and --tui both accepted on run
-    assert!(Cli::try_parse_from(["forge", "run", "task", "--plain"]).is_ok());
-    assert!(Cli::try_parse_from(["forge", "run", "task", "--tui"]).is_ok());
+    assert!(crate::cli::try_parse_cli(["forge", "run", "task", "--plain"]).is_ok());
+    assert!(crate::cli::try_parse_cli(["forge", "run", "task", "--tui"]).is_ok());
     // mutually exclusive surfaces / continuity flags
-    assert!(Cli::try_parse_from(["forge", "run", "task", "--plain", "--tui"]).is_err());
-    assert!(Cli::try_parse_from(["forge", "run", "task", "--continue", "--resume", "a"]).is_err());
+    assert!(crate::cli::try_parse_cli(["forge", "run", "task", "--plain", "--tui"]).is_err());
+    assert!(
+        crate::cli::try_parse_cli(["forge", "run", "task", "--continue", "--resume", "a"]).is_err()
+    );
 }
 
 #[test]
 fn run_accepts_role_separated_system_prompts() {
-    let cli = Cli::try_parse_from([
+    let cli = crate::cli::try_parse_cli([
         "forge",
         "run",
         "How many tasks are due today?",
@@ -1184,19 +1207,19 @@ fn run_accepts_role_separated_system_prompts() {
 #[test]
 fn chat_gains_symmetric_tui_flag() {
     // --tui accepted on chat (default surface anyway), symmetric with run.
-    assert!(Cli::try_parse_from(["forge", "chat", "--tui"]).is_ok());
-    assert!(Cli::try_parse_from(["forge", "chat", "--plain"]).is_ok());
+    assert!(crate::cli::try_parse_cli(["forge", "chat", "--tui"]).is_ok());
+    assert!(crate::cli::try_parse_cli(["forge", "chat", "--plain"]).is_ok());
     // still mutually exclusive
-    assert!(Cli::try_parse_from(["forge", "chat", "--plain", "--tui"]).is_err());
+    assert!(crate::cli::try_parse_cli(["forge", "chat", "--plain", "--tui"]).is_err());
     // existing continuity flags unchanged
-    assert!(Cli::try_parse_from(["forge", "chat", "--continue"]).is_ok());
-    assert!(Cli::try_parse_from(["forge", "chat", "--resume", "abc"]).is_ok());
-    assert!(Cli::try_parse_from(["forge", "chat", "--resume"]).is_ok());
+    assert!(crate::cli::try_parse_cli(["forge", "chat", "--continue"]).is_ok());
+    assert!(crate::cli::try_parse_cli(["forge", "chat", "--resume", "abc"]).is_ok());
+    assert!(crate::cli::try_parse_cli(["forge", "chat", "--resume"]).is_ok());
 }
 
 #[test]
 fn oauth_headless_flags_use_optional_paste_value() {
-    let cli = Cli::try_parse_from(["forge", "auth", "codex-oauth", "--device"]).unwrap();
+    let cli = crate::cli::try_parse_cli(["forge", "auth", "codex-oauth", "--device"]).unwrap();
     assert!(matches!(
         cli.command.unwrap(),
         Command::Auth {
@@ -1206,13 +1229,13 @@ fn oauth_headless_flags_use_optional_paste_value() {
         }
     ));
 
-    let cli = Cli::try_parse_from(["forge", "auth", "codex-oauth", "--paste"]).unwrap();
+    let cli = crate::cli::try_parse_cli(["forge", "auth", "codex-oauth", "--paste"]).unwrap();
     assert!(matches!(
         cli.command.unwrap(),
         Command::Auth { paste: Some(ref value), .. } if value.is_empty()
     ));
 
-    let cli = Cli::try_parse_from([
+    let cli = crate::cli::try_parse_cli([
         "forge",
         "auth",
         "codex-oauth",
@@ -1226,7 +1249,8 @@ fn oauth_headless_flags_use_optional_paste_value() {
     ));
 
     let cli =
-        Cli::try_parse_from(["forge", "mcp", "login", "srv", "--paste", "code=c&state=s"]).unwrap();
+        crate::cli::try_parse_cli(["forge", "mcp", "login", "srv", "--paste", "code=c&state=s"])
+            .unwrap();
     assert!(matches!(
         cli.command.unwrap(),
         Command::Mcp { cmd: Some(McpCmd::Login { paste: Some(ref value), .. }) } if value.contains("state=s")
@@ -1235,8 +1259,8 @@ fn oauth_headless_flags_use_optional_paste_value() {
 
 #[test]
 fn auth_remove_takes_a_key_suffix() {
-    let cli =
-        Cli::try_parse_from(["forge", "auth", "openai", "--remove", "--key", "…ab12"]).unwrap();
+    let cli = crate::cli::try_parse_cli(["forge", "auth", "openai", "--remove", "--key", "…ab12"])
+        .unwrap();
     assert!(matches!(
         cli.command.unwrap(),
         Command::Auth { remove: true, key: Some(ref key), .. } if key == "…ab12"
@@ -1245,17 +1269,19 @@ fn auth_remove_takes_a_key_suffix() {
 
 #[test]
 fn auth_key_needs_remove() {
-    assert!(Cli::try_parse_from(["forge", "auth", "openai", "--key", "ab12"]).is_err());
+    assert!(crate::cli::try_parse_cli(["forge", "auth", "openai", "--key", "ab12"]).is_err());
 }
 
 #[test]
 fn auth_disable_and_enable_exclude_each_other_and_remove() {
-    assert!(Cli::try_parse_from(["forge", "auth", "openai", "--disable"]).is_ok());
-    assert!(Cli::try_parse_from(["forge", "auth", "openai", "--remove", "--disable"]).is_err());
+    assert!(crate::cli::try_parse_cli(["forge", "auth", "openai", "--disable"]).is_ok());
+    assert!(
+        crate::cli::try_parse_cli(["forge", "auth", "openai", "--remove", "--disable"]).is_err()
+    );
 }
 
 #[test]
 fn models_disabled_lists_and_excludes_enable() {
-    assert!(Cli::try_parse_from(["forge", "models", "--disabled"]).is_ok());
-    assert!(Cli::try_parse_from(["forge", "models", "--disabled", "--enable", "x"]).is_err());
+    assert!(crate::cli::try_parse_cli(["forge", "models", "--disabled"]).is_ok());
+    assert!(crate::cli::try_parse_cli(["forge", "models", "--disabled", "--enable", "x"]).is_err());
 }

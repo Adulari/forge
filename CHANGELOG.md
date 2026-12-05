@@ -18,6 +18,9 @@ All notable changes to Forge are documented here. The format follows
 - Pinning a model or provider that is disabled is now refused straight away, and the message names the command that re-enables it, instead of failing the turn with "disabled or has no API key".
 
 ### Fixed
+- A `.forge/ci.toml` include/exclude selector or a workflow path filter with many `*` (for example `a*a*a*a*a*a*a*a*a*a*b` against a long run of `a`) no longer takes exponential time and pins a CPU. Both matchers now share one linear-time implementation with the same results.
+- The CLI no longer depends on the platform's default thread stack: parsing the clap command tree needs a frame of about 1.7 MiB in a debug build, more than Windows' 1 MiB main thread or a 2 MiB test thread, so `forge` now runs its work on a thread with an explicit 16 MiB stack (panic output and exit status unchanged), and the CLI parse tests parse on such a thread instead of needing `RUST_MIN_STACK`.
+- `forge serve` with a `config.toml` that does not parse now exits with code 78 (the permanent-failure code the service unit already refuses to restart on) after printing the file and line, instead of exit 1 and a restart loop; the failing-daemon marker records the same message. The config file is left untouched.
 - CI no longer aborts with a stack overflow in the CLI parse tests: the growing command tree overflowed the 2 MiB test-thread stack in debug builds, so the test workflows now run with a 16 MiB minimum stack.
 - The scheduled flake hunt now closes its tracking issue on a clean run instead of leaving it open after the flake is fixed.
 - Forge Desktop on Linux with no display (no `DISPLAY` or `WAYLAND_DISPLAY`, an SSH or headless session) now prints a one-line explanation and exits with status 1 instead of panicking with "Failed to initialize gtk backend!", and that panic is no longer filed as an automatic bug report (#1855).

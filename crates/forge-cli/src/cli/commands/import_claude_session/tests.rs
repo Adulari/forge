@@ -163,8 +163,7 @@ fn a_session_id_resolves_under_the_projects_dir_and_a_bad_path_errors() {
 
 #[test]
 fn the_subcommand_parses() {
-    use clap::Parser;
-    let cli = Cli::try_parse_from([
+    let cli = crate::cli::try_parse_cli([
         "forge",
         "import",
         "claude-session",
