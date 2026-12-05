@@ -46,6 +46,15 @@ pub struct JobExit {
     pub code: i64,
     /// The last lines of the job's log, for a one-glance summary.
     pub tail: String,
+    /// Set when this is a `watch` match on a running job, not an exit; `code` is then meaningless.
+    pub matched: Option<JobMatch>,
+}
+
+/// A line of a running job's log that matched the `watch` pattern its shell call registered.
+#[derive(Debug, Clone)]
+pub struct JobMatch {
+    pub pattern: String,
+    pub line: String,
 }
 
 /// Called once when a job started under [`scope_job_exit_sink`] exits on its own.
@@ -292,6 +301,7 @@ pub(super) async fn start_with(
                 command: command_for_task,
                 code,
                 tail,
+                matched: None,
             });
         }
     });
@@ -745,20 +755,39 @@ pub(super) async fn start_background(
     cwd: &str,
     workspace: Option<&Path>,
     policy: &SandboxPolicy,
+    watch: Option<&str>,
 ) -> String {
     match start(command, cwd, workspace, policy).await {
-        Ok(job) => format!(
-            "shell: started background job {} (pid {})\n  log: {}\n  \
-             {JOB_HINT}{{\"action\": \"log\", \"id\": {}}}, stop it with \
-             {{\"action\": \"stop\", \"id\": {}}}. It keeps running until stopped.",
-            job.pid,
-            job.pid,
-            job.log.display(),
-            job.pid,
-            job.pid
-        ),
+        Ok(job) => {
+            if let (Some(pattern), Ok(sink)) = (watch, JOB_EXIT_SINK.try_with(Clone::clone)) {
+                let (workspace, cwd, pid) =
+                    (workspace.map(Path::to_path_buf), cwd.to_string(), job.pid);
+                super::watch::spawn(
+                    pid,
+                    job.command.clone(),
+                    job.log.clone(),
+                    pattern.to_string(),
+                    sink,
+                    move || get(workspace.as_deref(), &cwd, pid).is_some_and(|j| j.is_running()),
+                );
+            }
+            started_text(&job)
+        }
         Err(error) => format!("shell: could not start background job: {error}"),
     }
+}
+
+fn started_text(job: &Job) -> String {
+    format!(
+        "shell: started background job {} (pid {})\n  log: {}\n  \
+             {JOB_HINT}{{\"action\": \"log\", \"id\": {}}}, stop it with \
+             {{\"action\": \"stop\", \"id\": {}}}. It keeps running until stopped.",
+        job.pid,
+        job.pid,
+        job.log.display(),
+        job.pid,
+        job.pid
+    )
 }
 
 #[cfg(test)]

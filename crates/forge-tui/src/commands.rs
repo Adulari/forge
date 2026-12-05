@@ -1052,6 +1052,30 @@ mod tests {
     }
 
     #[test]
+    fn loop_with_a_leading_interval_is_a_heartbeat() {
+        assert_eq!(
+            parse_command("/loop 5m check the deploy"),
+            CommandAction::Heartbeat(HeartbeatAction::Every {
+                interval: "5m".into(),
+                prompt: "check the deploy".into()
+            })
+        );
+        assert_eq!(
+            parse_command("/loop 1h   watch CI"),
+            CommandAction::Heartbeat(HeartbeatAction::Every {
+                interval: "1h".into(),
+                prompt: "watch CI".into()
+            })
+        );
+        for plain in ["/loop 5m", "/loop 5 apples", "/loop 5x go", "/loop m5 go"] {
+            assert!(
+                matches!(parse_command(plain), CommandAction::Loop { .. }),
+                "{plain}"
+            );
+        }
+    }
+
+    #[test]
     fn parses_heartbeat_command_and_subactions() {
         assert_eq!(
             parse_command("/heartbeat every 5m check the CI status"),

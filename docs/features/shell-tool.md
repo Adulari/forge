@@ -105,6 +105,15 @@ this design — a shell tool that isn't safe is worse than no shell tool.
 - This feature does **not** persist shell state (cwd, env, shell variables) between separate
   `shell` calls. Each invocation is a fresh process unless it is a background job being polled.
 
+### Waking on a matching output line (`watch`)
+
+`shell{background:true, watch:"<pattern>"}` also wakes the session the first time a new line of the
+job's log matches `<pattern>` (a regex, or plain text when it does not compile): `[background job
+<pid> matched "<pattern>"]`, the matching line (cut at 300 characters) and the last lines of the
+log. One match per call, so a chatty log cannot storm the session; the exit notice below still
+arrives. Match notices are not yet recognised by `parse_job_notices`, so surfaces show them as a
+plain message rather than a `⚙` line.
+
 ### Background-job exit notices
 
 When a background job exits, the model is told through a user-role message

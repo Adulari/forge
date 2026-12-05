@@ -50,7 +50,8 @@ pub use live::{scope_live_tail, LiveTail, LIVE_TAIL_LINES};
 mod poll;
 mod proc_util;
 mod wait;
-pub use background::{scope_job_exit_sink, JobExit, JobExitSink};
+mod watch;
+pub use background::{scope_job_exit_sink, JobExit, JobExitSink, JobMatch};
 use poll::{run_poll, watched_jobs, PollJobs};
 use wait::refuse_fixed_wait;
 mod preview;
@@ -185,7 +186,8 @@ impl Tool for ShellTool {
                 "pty": { "type": "boolean", "description": "Run under a pseudo-terminal so interactive/tty-detecting programs work (default false). Stdin is still closed (EOF) so prompts won't hang forever. Refused when the shell sandbox is enabled (the PTY path can't be confined by Landlock)." },
                 "poll_until_exit_zero": { "type": "boolean", "description": "Poll mode (default false): re-run command every poll_interval_secs until it exits 0 or the per-call budget elapses. On budget exhaustion returns a resumable 'call again to keep waiting' result (NOT a killed timeout). Use to wait for a long external job (CI/release build); call repeatedly until ready. Not supported with pty:true." },
                 "poll_interval_secs": { "type": "integer", "minimum": 1, "description": "Gap between poll attempts in poll mode (default 5, max 60)." },
-                "background": { "type": "boolean", "description": "Start the command as a long-lived background job (default false) and return immediately with its job id. The job runs in its own session with output on a log file, so it survives this call, later calls, and Forge itself — use it for anything that must keep running (emulator, dev server, tunnel, daemon). Manage it with the `shell_job` tool. Not supported with pty or poll mode." }
+                "background": { "type": "boolean", "description": "Start the command as a long-lived background job (default false) and return immediately with its job id. The job runs in its own session with output on a log file, so it survives this call, later calls, and Forge itself — use it for anything that must keep running (emulator, dev server, tunnel, daemon). Manage it with the `shell_job` tool. Not supported with pty or poll mode." },
+                "watch": { "type": "string", "description": "With background:true only: a regex (or plain text) that wakes you with the matching line the first time a new line of the job's output matches it, in addition to the wake on exit (once per call, e.g. \"listening on|ERROR\")." }
             }
         })
     }
@@ -290,8 +292,16 @@ impl Tool for ShellTool {
                 ));
             }
             return Ok(crate::ToolRun::from(
-                background::start_background(command, &cwd, workspace.as_deref(), &self.policy)
-                    .await,
+                background::start_background(
+                    command,
+                    &cwd,
+                    workspace.as_deref(),
+                    &self.policy,
+                    args.get("watch")
+                        .and_then(Value::as_str)
+                        .filter(|w| !w.is_empty()),
+                )
+                .await,
             ));
         }
         let poll = args
