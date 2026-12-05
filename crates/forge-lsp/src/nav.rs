@@ -1,8 +1,8 @@
 //! Code navigation (definition, hover, references) over the same server pool diagnostics uses.
 //!
-//! v0 serves Python only. ty and pyright analyse source without executing project code, so a
-//! read-only tool may start them; rust-analyzer and gopls run cargo/go tooling that honours repo
-//! config and need a project-trust gate before they can join [`NAV_LANGS`].
+//! Serves Python and Rust. ty and pyright analyse source without executing project code, so a
+//! read-only tool may start them. rust-analyzer runs build scripts and proc-macros, so Rust only
+//! starts for a trusted project (`project_trust::is_trusted`); gopls is not served.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -11,15 +11,16 @@ use serde_json::{json, Value};
 use tokio::time::timeout_at;
 use tracing::{debug, warn};
 
+use crate::nav_rust;
 use crate::position::{locate_symbol, uri_to_path};
 use crate::registry::{
-    arm_idle_timer, global_permits, lang_from_ext, path_to_uri, repo_root, stderr_clause, which,
-    LspRegistry,
+    arm_idle_timer, global_permits, initialization_options_for, lang_from_ext, path_to_uri,
+    repo_root, stderr_clause, uses_rust_analyzer_profile, which, LspRegistry,
 };
 use crate::server::{LspServer, NavError};
 
 /// Languages `lsp` serves. Other languages answer "unavailable" instead of spawning a server.
-pub const NAV_LANGS: [&str; 1] = ["python"];
+pub const NAV_LANGS: [&str; 2] = ["python", "rust"];
 /// Everything a `definition` or `hover` call may spend: lock wait, spawn, initialize, resync, request.
 const SHORT_BUDGET: Duration = Duration::from_secs(10);
 /// The same for `references`, which walks the whole project.
@@ -121,6 +122,13 @@ impl LspRegistry {
                 ))
             };
         }
+        if lang == "rust" {
+            return if which("rust-analyzer").is_some() {
+                Ok(("rust-analyzer".to_string(), vec![]))
+            } else {
+                Err(nav_rust::MISSING_MSG.to_string())
+            };
+        }
         if self.nav && lang == "python" {
             for (command, args) in PYTHON_CANDIDATES {
                 if which(command).is_some() {
@@ -166,7 +174,7 @@ impl LspRegistry {
     ) -> Result<NavResult, NavFailure> {
         let lang = lang_from_ext(req.path)
             .filter(|lang| NAV_LANGS.contains(lang))
-            .ok_or_else(|| NavFailure::Unavailable("only Python files are supported".into()))?;
+            .ok_or_else(|| NavFailure::Unavailable(nav_rust::UNSUPPORTED_MSG.into()))?;
         let text = std::fs::read_to_string(req.path).map_err(|error| {
             NavFailure::Failed(format!("cannot read {}: {error}", req.path.display()))
         })?;
@@ -178,12 +186,15 @@ impl LspRegistry {
                 ))
             })?;
 
+        let root = nav_root(req.path, req.workspace);
+        nav_rust::gate(lang, &root, forge_config::project_trust::is_trusted)
+            .map_err(NavFailure::Unavailable)?;
         let (cmd, args) = self.nav_server(lang).map_err(NavFailure::Unavailable)?;
         let server_name = Path::new(&cmd)
             .file_stem()
             .map_or_else(|| cmd.clone(), |stem| stem.to_string_lossy().into_owned());
-        let root = nav_root(req.path, req.workspace);
         let ttl = self.idle_ttl();
+        let rust_profile = uses_rust_analyzer_profile(lang, &cmd);
         let Some(entry) = self.slot_for((lang.to_string(), root.clone()), ttl).await else {
             return Err(NavFailure::Unavailable(
                 "all language-server slots are busy".into(),
@@ -217,7 +228,7 @@ impl LspRegistry {
                 &cmd,
                 &args,
                 self.memory_limit_bytes(),
-                false,
+                rust_profile,
             )
             .await
             {
@@ -230,7 +241,9 @@ impl LspRegistry {
                 }
             };
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if let Err(error) = server.initialize_nav(&path_to_uri(&root), remaining).await {
+            let root_uri = path_to_uri(&root);
+            let options = initialization_options_for(rust_profile);
+            if let Err(error) = server.initialize_nav(&root_uri, remaining, options).await {
                 let cause = server.stderr_summary().await;
                 slot.record_failure(now);
                 warn!(
@@ -280,7 +293,11 @@ impl LspRegistry {
             }
         };
         let mut value = value;
-        if req.op == NavOp::References && parse_locations(&value).is_empty() {
+        let empty = |value: &Value| match req.op {
+            NavOp::Hover => parse_hover(value).is_none(),
+            _ => parse_locations(value).is_empty(),
+        };
+        if (req.op == NavOp::References || lang == "rust") && empty(&value) {
             let server = slot.server.as_mut().expect("server set above");
             while server.is_indexing() && tokio::time::Instant::now() < deadline {
                 tokio::time::sleep(INDEX_POLL).await;
@@ -288,11 +305,14 @@ impl LspRegistry {
                     Ok(next) => value = next,
                     Err(_) => break,
                 }
-                if !parse_locations(&value).is_empty() {
+                if !empty(&value) {
                     break;
                 }
             }
-            if parse_locations(&value).is_empty() && server.is_indexing() {
+            if empty(&value) && server.is_indexing() && lang == "rust" {
+                return Err(NavFailure::Unavailable(nav_rust::INDEXING_MSG.into()));
+            }
+            if empty(&value) && server.is_indexing() {
                 note = Some("server still indexing; results may be incomplete".to_string());
             }
         }
@@ -549,8 +569,8 @@ mod tests {
     async fn unsupported_files_and_missing_servers_are_unavailable() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().canonicalize().unwrap();
-        let rust = workspace.join("lib.rs");
-        std::fs::write(&rust, "fn a() {}\n").unwrap();
+        let rust = workspace.join("main.go");
+        std::fs::write(&rust, "func a() {}\n").unwrap();
         let registry = LspRegistry::from_config_nav(&LspConfig::default());
         let err = registry
             .navigate(&NavRequest {
@@ -564,7 +584,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(&err, NavFailure::Unavailable(m) if m.contains("Python")),
+            matches!(&err, NavFailure::Unavailable(m) if m.contains("Python and Rust")),
             "{err:?}"
         );
 

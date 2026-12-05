@@ -8,12 +8,18 @@
 //! [background job <pid> `<command>` exited <code>]
 //! last lines:
 //! <tail>
+//! [background job <pid> matched "<pattern>"]
+//! <the matching line>
+//! last lines:
+//! <tail>
 //! [<n> earlier background-job notice(s) were dropped; check `shell_job` list]
 //! ```
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobNotice {
     Exit(JobExitNotice),
+    /// A `shell` watch pattern matched a line of a still-running job.
+    Match(JobMatchNotice),
     /// Notices lost to the inbox cap before delivery.
     Dropped(usize),
 }
@@ -25,6 +31,24 @@ pub struct JobExitNotice {
     /// -1 when a signal killed the job.
     pub code: i64,
     pub tail: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobMatchNotice {
+    pub pid: u32,
+    pub pattern: String,
+    pub line: String,
+    pub tail: Vec<String>,
+}
+
+impl JobMatchNotice {
+    /// `job 7 matched "READY" · server READY`
+    pub fn summary(&self) -> String {
+        format!(
+            "job {} matched \"{}\" · {}",
+            self.pid, self.pattern, self.line
+        )
+    }
 }
 
 impl JobExitNotice {
@@ -55,23 +79,50 @@ pub fn parse_job_notices(text: &str) -> Option<Vec<JobNotice>> {
             out.push(JobNotice::Dropped(n));
             continue;
         }
-        let mut exit = parse_header(line)?;
+        let mut notice = if let Some((pid, pattern)) = parse_match_header(line) {
+            let hit = lines.next()?;
+            JobNotice::Match(JobMatchNotice {
+                pid,
+                pattern,
+                line: hit.to_string(),
+                tail: Vec::new(),
+            })
+        } else {
+            JobNotice::Exit(parse_header(line)?)
+        };
         if lines.peek() == Some(&"last lines:") {
             lines.next();
+            let tail = match &mut notice {
+                JobNotice::Exit(exit) => &mut exit.tail,
+                JobNotice::Match(hit) => &mut hit.tail,
+                JobNotice::Dropped(_) => unreachable!(),
+            };
             while let Some(next) = lines.peek() {
-                if parse_header(next).is_some() || parse_dropped(next).is_some() {
+                if is_header(next) {
                     break;
                 }
-                exit.tail.push((*next).to_string());
+                tail.push((*next).to_string());
                 lines.next();
             }
-            while exit.tail.last().is_some_and(|l| l.trim().is_empty()) {
-                exit.tail.pop();
+            while tail.last().is_some_and(|l| l.trim().is_empty()) {
+                tail.pop();
             }
         }
-        out.push(JobNotice::Exit(exit));
+        out.push(notice);
     }
     (!out.is_empty()).then_some(out)
+}
+
+fn is_header(line: &str) -> bool {
+    parse_header(line).is_some()
+        || parse_match_header(line).is_some()
+        || parse_dropped(line).is_some()
+}
+
+fn parse_match_header(line: &str) -> Option<(u32, String)> {
+    let rest = line.strip_prefix("[background job ")?.strip_suffix("\"]")?;
+    let (pid, pattern) = rest.split_once(" matched \"")?;
+    Some((pid.parse().ok()?, pattern.to_string()))
 }
 
 fn parse_header(line: &str) -> Option<JobExitNotice> {
@@ -123,6 +174,34 @@ mod tests {
                 0,
                 &[]
             )])
+        );
+    }
+
+    #[test]
+    fn watch_match_notice_with_tail_then_an_exit() {
+        let text = "[background job 7 matched \"READY \"x\"\"]\nserver READY\nlast lines:\none\ntwo\n\n[background job 8 `ls` exited 0]";
+        assert_eq!(
+            parse_job_notices(text),
+            Some(vec![
+                JobNotice::Match(JobMatchNotice {
+                    pid: 7,
+                    pattern: "READY \"x\"".into(),
+                    line: "server READY".into(),
+                    tail: vec!["one".into(), "two".into()],
+                }),
+                exit(8, "ls", 0, &[]),
+            ])
+        );
+        assert_eq!(
+            parse_job_notices("[background job 7 matched \"A\"]\nline")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(parse_job_notices("[background job 7 matched \"A\"]"), None);
+        assert_eq!(
+            parse_job_notices("[background job x matched \"A\"]\nl"),
+            None
         );
     }
 

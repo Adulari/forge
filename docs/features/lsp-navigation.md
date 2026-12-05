@@ -1,6 +1,6 @@
 # Feature: `lsp` navigation tool
 
-> Status: **v0, opt-in** (`[harness] lsp_nav = true`, default off). Code:
+> Status: **v0, opt-in; Python, and Rust in a trusted project** (`[harness] lsp_nav = true`, default off). Code:
 > `crates/forge-lsp/src/{nav,position}.rs`, `crates/forge-tools/src/lsp_tool.rs`, wiring in
 > `crates/forge-cli/src/cli/commands/run/lsp_nav.rs`.
 
@@ -31,9 +31,19 @@ nothing is inlined.
 
 ## Servers and roots
 
-- v0 serves Python only (`NAV_LANGS`). ty and pyright analyse source without executing project
-  code, so a read-only tool may start them. rust-analyzer and gopls run cargo/go tooling that
-  honours repo config; they need a `project_trust::is_trusted` gate before they can join.
+- `NAV_LANGS` is Python and Rust. ty and pyright analyse source without executing project
+  code, so a read-only tool may start them. rust-analyzer runs build scripts and proc-macros, so
+  Rust navigation only starts when `project_trust::is_trusted` holds for the project root; an
+  untrusted project gets a one-line `[lsp:unavailable]` that names `forge trust`. gopls is not
+  served.
+- Rust: `rust-analyzer` from `PATH` (or `[lsp.servers.rust]`), started lazily on first use with the
+  same resource profile diagnostics uses. It is keyed by `(rust, project root)`, so a server that
+  post-edit diagnostics already started is reused, never doubled. While it is still indexing, an
+  empty answer is retried within the budget and then returns `[lsp:unavailable] rust-analyzer is
+  still indexing this project; try again`. A missing binary says so and names
+  `rustup component add rust-analyzer`.
+- The flag stays default off: the single live-server permit (`MAX_LIVE_SERVERS = 1`, see below) is
+  not yet LRU-evicted, so a default-on tool could starve post-edit diagnostics.
 - Server choice: `[lsp.servers.python]` if set, else the first of `ty server`,
   `pyright-langserver --stdio`, `basedpyright-langserver --stdio` found on `PATH`.
   `forge doctor` prints the resolved choice.
@@ -59,6 +69,6 @@ nothing is inlined.
 
 ## Not in v0
 
-`rename_symbol`, `symbols`, other languages, a Lattice fallback, prewarm, a prompt line, `[lsp]`
+`rename_symbol`, `symbols`, Go and TypeScript, a Lattice fallback, prewarm, a prompt line, `[lsp]`
 nav knobs, and LRU eviction of the single live-server permit (needed before this can default on).
 Promote the tool to the always-advertised set with `mesh.lean_core_extra = ["lsp"]`.

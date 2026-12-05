@@ -41,6 +41,32 @@ impl App {
                     self.flush.extend(rows);
                     self.seal_flush_origins(&LineOrigin::job(None));
                 }
+                JobNotice::Match(hit) => {
+                    let tail: Vec<String> = hit
+                        .tail
+                        .iter()
+                        .skip(hit.tail.len().saturating_sub(TAIL_SHOWN))
+                        .map(|l| truncate(&shorten_in(l), width_cap(width, 8, 40)))
+                        .collect();
+                    let head = vec![Span::styled(
+                        truncate(&hit.summary(), width_cap(width, 6, 30)),
+                        styles::fg(),
+                    )];
+                    let mut rows =
+                        notice::notice_with(NoticeKind::Info, false, head, &tail).into_iter();
+                    if let Some(first) = rows.next() {
+                        self.flush.push(first);
+                    }
+                    let rows = rows.map(|mut row| {
+                        if let Some(last) = row.spans.last_mut() {
+                            last.style = styles::faint();
+                        }
+                        row
+                    });
+                    self.seal_flush_origins(&LineOrigin::job(Some("ok")));
+                    self.flush.extend(rows);
+                    self.seal_flush_origins(&LineOrigin::job(Some("tail")));
+                }
                 JobNotice::Exit(exit) => {
                     let skipped = exit.tail.len().saturating_sub(TAIL_SHOWN);
                     let tail: Vec<String> = exit

@@ -58,6 +58,19 @@ pub(crate) fn record(request: &PushRequest) -> u64 {
     LOG.lock().unwrap_or_else(|e| e.into_inner()).push(request)
 }
 
+/// Random per daemon start, so a client can tell a restarted log (whose sequence numbers began
+/// again at 1 and may already have passed the client's cursor) from a continuing one.
+pub(crate) fn boot() -> &'static str {
+    static BOOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BOOT.get_or_init(|| {
+        format!(
+            "{:x}-{:x}",
+            jiff::Timestamp::now().as_nanosecond(),
+            std::process::id()
+        )
+    })
+}
+
 /// Notices newer than `after`, oldest first, and the latest sequence number.
 pub(crate) fn since(after: u64) -> (Vec<Notice>, u64) {
     let log = LOG.lock().unwrap_or_else(|e| e.into_inner());

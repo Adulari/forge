@@ -122,6 +122,37 @@ describe("syncHost", () => {
     expect(result.fresh).toHaveLength(1);
   });
 
+  it("re-reads from zero when the boot id changes even though latest passed the cursor", async () => {
+    const calls: number[] = [];
+    const host = mergeNotices(emptyHost(), { ...response([notice(2)]), boot: "a" }, NOW).host;
+    expect(host.boot).toBe("a");
+    const result = await syncHost(
+      host,
+      async (after) => {
+        calls.push(after);
+        return { notices: [notice(1, { at: NOW + 5, title: "one" }), notice(2, { at: NOW + 6, title: "two" }), notice(3, { at: NOW + 7, title: "three" })], latest: 3, boot: "b" };
+      },
+      NOW + 7,
+    );
+    expect(calls).toEqual([2, 0]);
+    expect(result.host.items.map((n) => n.title).sort()).toEqual(["one", "three", "two"]);
+    expect(result.host.boot).toBe("b");
+  });
+
+  it("keeps the cursor when the boot id is unchanged or the daemon sends none", async () => {
+    const calls: number[] = [];
+    const host = mergeNotices(emptyHost(), { ...response([notice(2)]), boot: "a" }, NOW).host;
+    await syncHost(host, async (after) => (calls.push(after), { notices: [], latest: 2, boot: "a" }), NOW);
+    await syncHost(host, async (after) => (calls.push(after), { notices: [], latest: 2 }), NOW);
+    expect(calls).toEqual([2, 2]);
+  });
+
+  it("parses an optional boot id", () => {
+    expect(parseNoticesResponse({ notices: [], latest: 0, boot: "x1" }).boot).toBe("x1");
+    expect(parseNoticesResponse({ notices: [], latest: 0 }).boot).toBeUndefined();
+    expect(parseNoticesResponse({ notices: [], latest: 0, boot: 5 }).boot).toBeUndefined();
+  });
+
   it("propagates a fetch failure so the store can retry later", async () => {
     await expect(syncHost(emptyHost(), async () => { throw new Error("offline"); }, NOW)).rejects.toThrow("offline");
   });

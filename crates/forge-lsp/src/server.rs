@@ -176,8 +176,10 @@ impl LspServer {
         &mut self,
         root_uri: &str,
         timeout: Duration,
+        initialization_options: Option<Value>,
     ) -> std::io::Result<()> {
-        self.initialize_inner(root_uri, timeout, None, true).await
+        self.initialize_inner(root_uri, timeout, initialization_options, true)
+            .await
     }
 
     async fn initialize_inner(
