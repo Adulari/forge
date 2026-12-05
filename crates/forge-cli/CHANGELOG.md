@@ -16,6 +16,7 @@ All notable changes to Forge are documented here. The format follows
 - `read_file` now reads PDFs: a `.pdf` path (single or in `paths`) returns the text extracted by `pdftotext -layout` (poppler), bounded to 512 KiB and 30 seconds, with `start_line`/`end_line` paging through it. When `pdftotext` is not installed it says so in one line and names the package; scanned PDFs with no text layer say that instead of returning nothing.
 - `/loop 5m check the deploy` now works the way it does in Claude Code: a leading `<N>[smhd]` interval makes it `/heartbeat every 5m check the deploy`. Every other `/loop` form (`/loop <task>`, `--gate`, `--max-tokens`, `--max-minutes`) is unchanged.
 - `shell` with `background: true` takes an optional `watch` pattern (regex, or plain text if it is not a valid regex). The first time a new line of the job's output matches, the agent is woken with `[background job N matched "<pattern>"]`, the matching line and the last lines of the log, once per call and in addition to the wake on exit.
+- The `lsp` navigation tool (`[harness] lsp_nav`, still default off) now serves Rust as well as Python: definition, hover and references through rust-analyzer, started lazily and shared with post-edit diagnostics. It only starts for a trusted project (`forge trust`), because rust-analyzer runs build scripts and proc-macros; otherwise, when rust-analyzer is missing, or while it is still indexing, the tool returns a one-line `[lsp:unavailable]` saying what to do instead of hanging.
 
 ### Changed
 - Recovery-phrase encoding uses bip39 3.0.0; the 24-word phrases for existing recovery keys are unchanged (checked against the BIP39 reference vectors).
@@ -68,6 +69,8 @@ All notable changes to Forge are documented here. The format follows
 - The desktop failing-daemon check no longer overlaps itself on a slow answer, and a late answer after the notice unmounts is ignored.
 - A slow history refresh that lands after a newer one no longer removes the newest rows from the transcript until the next refresh.
 - `forge serve` no longer leaves the whole session store in the page cache after its start-up integrity check: on a 1.5 GB store the service's cgroup memory peak at start dropped from 1570 MB to 116 MB while the daemon's own resident memory was unchanged (the "2.2 GB memory peak" systemd reported was file cache, not heap).
+- The notices sync in the app no longer skips notices after a daemon restart: `/api/notices` now carries a per-start `boot` id, and the app re-reads the log from the start when it changes, instead of trusting a cursor the restarted daemon may already have passed. Older daemons and apps ignore the field.
+- A background-job watch match (`[background job N matched "<pattern>"]`) now shows as a job line in the transcript instead of a user-role message, because the shared notice parser recognises it.
 
 ### Security
 - The promo video project (`scripts/promo`) now resolves `ws` to 8.23.0 through an npm override, closing the unbounded-pong memory-exhaustion advisory (Dependabot alert 108). Remotion pins 8.21.0 exactly and has no newer release; Forge never ships this tooling.

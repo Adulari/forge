@@ -234,6 +234,9 @@ async fn notify_endpoint_validates_dedupes_records_and_serves_the_inbox() {
         1,
         "the suppressed duplicate is not recorded"
     );
+    let boot = body["boot"].as_str().expect("reply carries a boot id");
+    assert!(!boot.is_empty());
+    assert_eq!(boot, notices::boot(), "stable for the life of the process");
 }
 
 #[tokio::test]

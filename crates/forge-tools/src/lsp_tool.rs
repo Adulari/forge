@@ -1,4 +1,4 @@
-//! The `lsp` tool: definition, hover and references from a language server (Python in v0).
+//! The `lsp` tool: definition, hover and references from a language server (Python; Rust in a trusted project).
 //!
 //! `ReadOnly`. The model names a position as path + 1-based line + the identifier as written;
 //! Forge works out the UTF-16 column. A definition that lands outside the workspace (installed
@@ -239,7 +239,7 @@ impl Tool for LspTool {
     }
 
     fn description(&self) -> &str {
-        "Semantic code navigation via the language server (Python). Symbol questions — where is it \
+        "Semantic code navigation via the language server (Python, and Rust in a trusted project). Symbol questions — where is it \
          defined, who uses it, what is its type/signature → lsp; literal text/regex → search. Give \
          path + line + symbol (the identifier exactly as written on that line); never a column. \
          definition and hover also resolve into installed libraries and the stdlib and return the \

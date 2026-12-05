@@ -192,6 +192,9 @@ fn event_notification(
                         forge_types::JobNotice::Exit(e) => Some(serde_json::json!({
                             "pid": e.pid, "command": e.command, "code": e.code, "tail": e.tail,
                         })),
+                        forge_types::JobNotice::Match(m) => Some(serde_json::json!({
+                            "pid": m.pid, "pattern": m.pattern, "line": m.line, "tail": m.tail,
+                        })),
                         forge_types::JobNotice::Dropped(_) => None,
                     }).collect::<Vec<_>>(),
                 }),

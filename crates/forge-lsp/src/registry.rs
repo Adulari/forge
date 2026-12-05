@@ -498,14 +498,14 @@ impl LspRegistry {
     }
 }
 
-fn uses_rust_analyzer_profile(lang: &str, command: &str) -> bool {
+pub(crate) fn uses_rust_analyzer_profile(lang: &str, command: &str) -> bool {
     lang == "rust"
         && Path::new(command)
             .file_name()
             .is_some_and(|name| name.to_string_lossy().contains("rust-analyzer"))
 }
 
-fn initialization_options_for(rust_resource_profile: bool) -> Option<Value> {
+pub(crate) fn initialization_options_for(rust_resource_profile: bool) -> Option<Value> {
     rust_resource_profile.then(|| {
         json!({
             // Forge requests diagnostics after edits; an additional full-workspace `cargo check`

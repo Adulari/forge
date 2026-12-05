@@ -28,7 +28,7 @@ pub use harness_notice::{
     format_heartbeat_delivery, format_wakeup_delivery, format_wakeup_prompt, parse_harness_notice,
     HarnessNotice, PEER_BODY_SEPARATOR, PEER_MESSAGE_PREFIX, WAKEUP_PREFIX,
 };
-pub use job_notice::{parse_job_notices, JobExitNotice, JobNotice};
+pub use job_notice::{parse_job_notices, JobExitNotice, JobMatchNotice, JobNotice};
 pub use permission_mode::PermissionMode;
 
 pub use interaction::{

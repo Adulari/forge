@@ -75,8 +75,9 @@ The app (`mobile/src/lib/notices/`) reads `GET /api/notices?after=<seq>` (Anywhe
 tapped, and every 30 s for the active host while the app is in front. It keeps the held list in
 memory and persists only two marks per host (last alerted, last seen) in AsyncStorage, so a
 relaunch neither replays banners nor forgets what was read. Marks compare `seq` and `at`, and a
-`latest` below the cursor means the daemon restarted (the log is in memory) so the log is re-read
-from the start. Notices older than 15 minutes when first fetched are listed but not announced.
+`latest` below the cursor, or a different `boot` id (random per daemon start, sent with every
+`/api/notices` reply; absent from older daemons), means the daemon restarted (the log is in
+memory) so the log is re-read from the start even when it has already grown past the old cursor. Notices older than 15 minutes when first fetched are listed but not announced.
 
 New notices raise a banner (inside the app lock) and fill **Inbox > Notices**; tapping opens the
 notice's session. On web and desktop an OS notification carries the text when the window is in the
