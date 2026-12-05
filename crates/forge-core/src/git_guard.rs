@@ -116,6 +116,11 @@ fn parse_scoped_helpers(listing: &str) -> Vec<(String, String)> {
             continue;
         }
         let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+        // `-c` splits at the first `=`, so a URL with a query string cannot be passed that way.
+        // Dropping that one helper beats failing every fetch and push.
+        if key.contains('=') {
+            continue;
+        }
         found.push((key.to_string(), value.to_string()));
     }
     found
@@ -144,6 +149,7 @@ mod tests {
         let listing = "global\0credential.https://github.com.helper\n\0\
                        global\0credential.https://github.com.helper\n!gh auth git-credential\0\
                        local\0credential.helper\n!evil\0\
+                       global\0credential.https://h.example/p?a=b.helper\nstore\0\
                        system\0credential.helper\nstore\0";
         assert_eq!(
             parse_scoped_helpers(listing),

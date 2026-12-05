@@ -25,6 +25,7 @@ All notable changes to Forge are documented here. The format follows
 - When both Forge and Claude Code have turns the other has not seen, `forge switch`, `/claude`, `/continue-claude` and the daemon routes no longer hop in place and leave each side without the other's turns. Going to Forge imports Claude Code's version as a new linked Forge session; going to Claude Code writes Forge's version to a new Claude Code session; the old one is untouched on each side. The daemon routes return `diverged: true` and the desktop and phone toasts say so.
 
 ### Fixed
+- A git credential section whose URL contains `=` (a query string) no longer makes every push, pull and fetch through the daemon fail with "unable to parse command-line config"; that one helper is skipped.
 - Terminal `/import`: picks hidden by the search or agent filter are now counted in the header (`N selected (M hidden by filter)`) and still imported, matching the Import screen in the app.
 - `forge board` no longer keeps its first-seen and was-busy bookkeeping for sessions that left the fleet.
 - The session strip keeps the current session's slot fully visible on a narrow terminal: the window of slots slides with the width, and Alt+N follows the numbers drawn.
