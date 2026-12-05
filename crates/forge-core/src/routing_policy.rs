@@ -621,7 +621,7 @@ Rules:\n\
                 let fut =
                     provider.complete_with(&model, &planner_msgs, &[], &completion_opts, &mut sink);
                 let first_event =
-                    crate::model_request::side_call_first_event(&model, stream_idle, &planner_msgs);
+                    crate::final_answer::side_call_first_event(&model, stream_idle, &planner_msgs);
                 stream_with_first_event_timeout(fut, &activity, None, stream_idle, first_event)
                     .await
             };
