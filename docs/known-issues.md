@@ -298,7 +298,7 @@ without deleting its key from the terminal, and the TUI had no menu for any of i
 and subagents), `forge models --disable/--enable`, `forge models --clear`, and the daemon's provider
 enable switch and key removal on the desktop and phone Providers page.
 
-**Fixed (PR #PRNUM):** `forge auth <provider> --remove --key <suffix>` deletes one stored key chosen
+**Fixed (PR #1919):** `forge auth <provider> --remove --key <suffix>` deletes one stored key chosen
 by its masked suffix (`forge_config::remove_api_key_by_suffix`); `forge auth <provider>
 --disable/--enable` and `forge models --disabled` cover provider switching and listing; the `/access`
 TUI menu does all of it interactively; pinning a disabled model is refused up front, and the
