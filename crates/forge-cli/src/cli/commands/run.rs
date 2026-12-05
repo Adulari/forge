@@ -2878,9 +2878,8 @@ pub(crate) async fn run_chat_tui(
                                 Err(e) => {
                                     voice_started_at = None;
                                     voice_model_path = None;
-                                    app.voice = Some(forge_tui::VoiceOverlay::error(e.to_string()));
                                     voice_error_until =
-                                        Some(Instant::now() + Duration::from_secs(2));
+                                        Some(show_voice_error(&mut app, &e.to_string()));
                                 }
                             }
                             dirty = true;
@@ -5577,8 +5576,7 @@ pub(crate) async fn run_chat_tui(
                     dirty = true;
                 }
                 Ok(Err(e)) => {
-                    app.voice = Some(forge_tui::VoiceOverlay::error(format!("voice: {e}")));
-                    voice_error_until = Some(Instant::now() + Duration::from_secs(2));
+                    voice_error_until = Some(show_voice_error(&mut app, &e.to_string()));
                     voice_model_path = None;
                     voice_download_progress_rx = None;
                     voice_download_done_rx = None;
@@ -5586,7 +5584,10 @@ pub(crate) async fn run_chat_tui(
                 }
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                    app.voice = None;
+                    voice_error_until = Some(show_voice_error(
+                        &mut app,
+                        "the model download stopped unexpectedly",
+                    ));
                     voice_download_progress_rx = None;
                     voice_download_done_rx = None;
                     dirty = true;
@@ -5614,14 +5615,16 @@ pub(crate) async fn run_chat_tui(
                 }
                 Ok(Err(e)) => {
                     voice_transcript_rx = None;
-                    app.voice = Some(forge_tui::VoiceOverlay::error(format!("voice: {e}")));
-                    voice_error_until = Some(Instant::now() + Duration::from_secs(2));
+                    voice_error_until = Some(show_voice_error(&mut app, &e.to_string()));
                     dirty = true;
                 }
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                     voice_transcript_rx = None;
-                    app.voice = None;
+                    voice_error_until = Some(show_voice_error(
+                        &mut app,
+                        "transcription stopped unexpectedly",
+                    ));
                     dirty = true;
                 }
             }

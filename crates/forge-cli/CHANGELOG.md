@@ -6,6 +6,10 @@ All notable changes to Forge are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Voice input errors no longer flash by unread. The `/voice` error card (for example "no Linux microphone recorder found; install PipeWire tools...") stayed up for two seconds and was recorded nowhere; it now stays for six and is also written to the transcript. A transcription or model-download worker that ended without a result used to close the card silently and now says so. `docs/features/voice.md` documents the requirements per surface, and a WAV-to-transcript test covers the decode and recognition path.
+
 ## [2.31.0] - 2026-12-02
 
 ### Added
