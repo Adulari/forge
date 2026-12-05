@@ -268,9 +268,8 @@ fn main() {
     unsafe {
         libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
     }
-    // Parsing the clap command tree needs a ~1.7 MiB frame in a debug build (measured on
-    // `Command::augment_subcommands`), and Windows gives the main thread 1 MiB, so the real work
-    // runs on a thread whose stack is explicit instead of the platform's default.
+    // Parsing the clap command tree needs a ~1.7 MiB frame in a debug build and Windows gives the
+    // main thread 1 MiB, so the real work runs on a thread with an explicit stack.
     let worker = std::thread::Builder::new()
         .name("forge-main".into())
         .stack_size(MAIN_STACK_BYTES)
@@ -282,7 +281,6 @@ fn main() {
                 .block_on(run_cli(login_path_added));
         })
         .expect("spawn the main worker thread");
-    // Re-raising keeps a panic's exit status (101) and the panic hook output the same as before.
     if let Err(panic) = worker.join() {
         std::panic::resume_unwind(panic);
     }
@@ -423,13 +421,10 @@ fn exit_code_for(e: &anyhow::Error) -> i32 {
     // A config file that does not parse (or fails validation) stays that way until someone edits
     // it, so a restart loop only hides the one-line cause in the journal.
     let bad_config = e.chain().any(|c| {
-        c.downcast_ref::<forge_config::ConfigError>()
-            .is_some_and(|c| {
-                matches!(
-                    c,
-                    forge_config::ConfigError::Load(_) | forge_config::ConfigError::Invalid(_)
-                )
-            })
+        matches!(
+            c.downcast_ref::<forge_config::ConfigError>(),
+            Some(forge_config::ConfigError::Load(_) | forge_config::ConfigError::Invalid(_))
+        )
     });
     if bad_config
         || e.chain().any(|c| {
