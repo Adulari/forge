@@ -1,4 +1,4 @@
-use super::status::status_response;
+use super::status::{parse_status_z, status_response};
 use super::*;
 
 fn git(dir: &Path, args: &[&str]) -> std::process::Output {
@@ -104,4 +104,11 @@ fn ahead_and_behind_count_against_the_upstream() {
     assert_eq!(status.upstream.as_deref(), Some("origin/main"));
     assert_eq!((status.ahead, status.behind), (1, 1));
     assert!(status.has_remote);
+}
+
+#[test]
+fn malformed_porcelain_records_are_skipped_not_panicked_on() {
+    // Four bytes, but byte 3 sits inside the second two-byte character.
+    let parsed = parse_status_z("\u{e9}\u{e9}\0 M ok.rs\0\u{e9}\0");
+    assert_eq!(parsed, vec![(' ', 'M', "ok.rs".to_string(), None)]);
 }

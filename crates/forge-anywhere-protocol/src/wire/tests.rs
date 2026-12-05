@@ -240,3 +240,32 @@ fn the_encryption_envelope_is_identical_across_wire_versions() {
         "v2 should be well over 2.5x smaller on JSON bodies: {sizes:?}"
     );
 }
+
+#[test]
+fn garbage_and_truncated_bridge_json_is_an_error_not_a_panic() {
+    for wire in [Wire::V1, Wire::V2] {
+        let good = encode_request(&request(vec![1, 2, 3]), wire).unwrap();
+        for len in 0..good.len() {
+            let _ = serde_json::from_slice::<BridgeRequest>(&good[..len]);
+            let _ = advertised(&good[..len]);
+        }
+    }
+    for text in [
+        "",
+        "null",
+        "[]",
+        "{}",
+        r#"{"request_id":"!!!","body":"@@"}"#,
+        r#"{"request_id":[1,2,3],"route":"nope"}"#,
+        r#"{"request_id":[999999999999],"body":[-1]}"#,
+        r#"{"request_id":"AAAAAAAAAAAAAAAAAAAAAA","body":"éé","route":"upload","method":"GET","parameters":[],"headers":[]}"#,
+        r#"{"wire":300}"#,
+        r#"{"wire":-1}"#,
+    ] {
+        let _ = serde_json::from_str::<BridgeRequest>(text);
+        let _ = serde_json::from_str::<BridgeResponse>(text);
+        let _ = serde_json::from_str::<WebSocketFrame>(text);
+        let _ = serde_json::from_str::<SyncRecord>(text);
+        let _ = advertised(text.as_bytes());
+    }
+}

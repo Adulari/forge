@@ -15,6 +15,7 @@ All notable changes to Forge are documented here. The format follows
 - Pinning a model or provider that is disabled is now refused straight away, and the message names the command that re-enables it, instead of failing the turn with "disabled or has no API key".
 
 ### Fixed
+- A CI workflow file containing a stray `}` inside a flow sequence (`branches: [}]`) made the workflow parser allocate until the process was killed, taking the whole daemon down with it; it is now a normal parse error. A panic while restoring the previous fleet at startup no longer stops the drain and dispatch supervisors from starting, and the Hosts job table, MCP auto-classifier cache, router dead-model set and inline-shell pid list keep working after another thread panicked while holding their lock.
 - Two crafted inputs could panic a daemon request task: a workspace content search over a file with characters whose lowercase form has a different byte length (such as `İ`), and a schedule `every` value ending in a multi-byte character (`30é`). Both now return a normal result or a validation error.
 - CI no longer aborts with a stack overflow in the CLI parse tests: the growing command tree overflowed the 2 MiB test-thread stack in debug builds, so the test workflows now run with a 16 MiB minimum stack.
 - The scheduled flake hunt now closes its tracking issue on a clean run instead of leaving it open after the flake is fixed.

@@ -383,4 +383,46 @@ mod tests {
             Err(EnvelopeError::InvalidSignature)
         );
     }
+
+    #[test]
+    fn decode_rejects_truncated_oversized_and_garbage_input_without_panicking() {
+        let signing_key = SigningKey::from_bytes(&[0x55; 32]);
+        let good = Envelope::seal(metadata(), b"payload", &[0x66; 32], &signing_key)
+            .expect("seal fixture")
+            .encode()
+            .expect("encode fixture");
+        for len in 0..good.len() {
+            assert!(Envelope::decode(&good[..len]).is_err(), "prefix {len}");
+        }
+        for extra in 1..8 {
+            let mut longer = good.clone();
+            longer.extend(std::iter::repeat_n(0xAA, extra));
+            assert_eq!(
+                Envelope::decode(&longer),
+                Err(EnvelopeError::InvalidCiphertextLength)
+            );
+        }
+        for declared in [0u32, 1, 15, 16, u32::MAX, u32::MAX - 100, 1 << 31] {
+            let mut forged = good.clone();
+            forged[101..105].copy_from_slice(&declared.to_be_bytes());
+            assert!(Envelope::decode(&forged).is_err(), "declared {declared}");
+        }
+        for byte in 0..=255u8 {
+            for at in [4, 5, 40] {
+                let mut mutated = good.clone();
+                mutated[at] = byte;
+                let _ = Envelope::decode(&mutated);
+            }
+        }
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for size in [0, 1, 104, 105, 185, 186, 300, 4096] {
+            let junk: Vec<u8> = (0..size)
+                .map(|_| {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    (state >> 33) as u8
+                })
+                .collect();
+            let _ = Envelope::decode(&junk);
+        }
+    }
 }
