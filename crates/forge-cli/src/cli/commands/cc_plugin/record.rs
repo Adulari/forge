@@ -18,9 +18,13 @@ pub(crate) struct Record {
     pub(crate) commands: Vec<String>,
     pub(crate) agents: Vec<String>,
     pub(crate) hooks: Vec<HookRecord>,
+    /// Written before the first file is; cleared once the install finished. `remove` undoes a
+    /// partial install from the same lists.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) incomplete: bool,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub(crate) struct Registry {
     pub(crate) plugins: BTreeMap<String, Record>,
 }
@@ -39,7 +43,7 @@ pub(crate) fn load(config_dir: &Path) -> Result<Registry> {
 
 pub(crate) fn save(config_dir: &Path, registry: &Registry) -> Result<()> {
     std::fs::create_dir_all(config_dir)?;
-    std::fs::write(
+    forge_config::write_atomic(
         path(config_dir),
         serde_json::to_string_pretty(registry)? + "\n",
     )
@@ -61,8 +65,13 @@ pub(crate) fn print_installed(config_dir: &Path) -> Result<()> {
             .as_deref()
             .map(|v| format!(" v{v}"))
             .unwrap_or_default();
+        let partial = if r.incomplete {
+            "  [incomplete install]"
+        } else {
+            ""
+        };
         println!(
-            "  {name}{v}  ←  {}  ({} skill(s), {} command(s), {} agent(s), {} hook(s))",
+            "  {name}{v}  ←  {}  ({} skill(s), {} command(s), {} agent(s), {} hook(s)){partial}",
             r.source,
             r.skills.len(),
             r.commands.len(),
@@ -103,8 +112,56 @@ fn remove_hook(rec: &HookRecord) -> Result<()> {
     if hooks.is_empty() {
         doc.as_object_mut().map(|o| o.remove("hooks"));
     }
-    std::fs::write(&rec.dst, serde_json::to_string_pretty(&doc)? + "\n")
+    forge_config::write_atomic(&rec.dst, serde_json::to_string_pretty(&doc)? + "\n")
         .with_context(|| format!("writing {}", rec.dst.display()))
+}
+
+/// Existing entries an install with `--force` replaces. They are moved here first so a failed
+/// install can put them back.
+pub(crate) struct Aside {
+    root: std::path::PathBuf,
+    moved: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+}
+
+impl Aside {
+    pub(crate) fn new(config_dir: &Path, name: &str) -> Self {
+        Self {
+            root: config_dir
+                .join(".cc-plugin-aside")
+                .join(name)
+                .join(forge_types::new_id()),
+            moved: Vec::new(),
+        }
+    }
+
+    pub(crate) fn take(&mut self, orig: std::path::PathBuf) -> Result<()> {
+        std::fs::create_dir_all(&self.root)?;
+        let aside = self.root.join(self.moved.len().to_string());
+        std::fs::rename(&orig, &aside)
+            .with_context(|| format!("moving {} aside", orig.display()))?;
+        self.moved.push((orig, aside));
+        Ok(())
+    }
+
+    pub(crate) fn restore(self) -> Result<()> {
+        for (orig, aside) in self.moved.iter().rev() {
+            rm(orig)?;
+            if let Some(parent) = orig.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::rename(aside, orig)
+                .with_context(|| format!("restoring {}", orig.display()))?;
+        }
+        self.discard();
+        Ok(())
+    }
+
+    pub(crate) fn discard(self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+        for ancestor in self.root.ancestors().skip(1).take(2) {
+            let _ = std::fs::remove_dir(ancestor);
+        }
+    }
 }
 
 fn rm(path: &Path) -> Result<()> {
